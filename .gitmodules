@@ -1,3 +1,3 @@
-[submodule "iced_x86"]
-	path = iced_x86
-	url = https://github.com/binsnake/iced-cpp
+[submodule "vendor/seven-emulator"]
+	path = vendor/seven-emulator
+	url = https://github.com/binsnake/seven-emulator.git

@@ -109,32 +109,34 @@ if(SEVEN_ENABLE_LTO)
   endif()
 endif()
 
+set(SEVEN_VENDOR_DIR "${CMAKE_CURRENT_SOURCE_DIR}/vendor/seven-emulator")
+
 set(ICED_X86_SOURCES
-  ${CMAKE_CURRENT_SOURCE_DIR}/iced_x86/src/iced_x86/src/block_encoder.cpp
-  ${CMAKE_CURRENT_SOURCE_DIR}/iced_x86/src/iced_x86/src/decoder.cpp
-  ${CMAKE_CURRENT_SOURCE_DIR}/iced_x86/src/iced_x86/src/encoder.cpp
-  ${CMAKE_CURRENT_SOURCE_DIR}/iced_x86/src/iced_x86/src/encoder_handlers.cpp
-  ${CMAKE_CURRENT_SOURCE_DIR}/iced_x86/src/iced_x86/src/encoder_methods.cpp
-  ${CMAKE_CURRENT_SOURCE_DIR}/iced_x86/src/iced_x86/src/encoder_ops.cpp
-  ${CMAKE_CURRENT_SOURCE_DIR}/iced_x86/src/iced_x86/src/fastfmt.cpp
-  ${CMAKE_CURRENT_SOURCE_DIR}/iced_x86/src/iced_x86/src/gas_formatter.cpp
-  ${CMAKE_CURRENT_SOURCE_DIR}/iced_x86/src/iced_x86/src/handlers.cpp
-  ${CMAKE_CURRENT_SOURCE_DIR}/iced_x86/src/iced_x86/src/instruction.cpp
-  ${CMAKE_CURRENT_SOURCE_DIR}/iced_x86/src/iced_x86/src/instruction_create.cpp
-  ${CMAKE_CURRENT_SOURCE_DIR}/iced_x86/src/iced_x86/src/instruction_info.cpp
-  ${CMAKE_CURRENT_SOURCE_DIR}/iced_x86/src/iced_x86/src/intel_formatter.cpp
-  ${CMAKE_CURRENT_SOURCE_DIR}/iced_x86/src/iced_x86/src/masm_formatter.cpp
-  ${CMAKE_CURRENT_SOURCE_DIR}/iced_x86/src/iced_x86/src/memory_size_info.cpp
-  ${CMAKE_CURRENT_SOURCE_DIR}/iced_x86/src/iced_x86/src/mvex_info_data.cpp
-  ${CMAKE_CURRENT_SOURCE_DIR}/iced_x86/src/iced_x86/src/nasm_formatter.cpp
-  ${CMAKE_CURRENT_SOURCE_DIR}/iced_x86/src/iced_x86/src/op_code_info.cpp
-  ${CMAKE_CURRENT_SOURCE_DIR}/iced_x86/src/iced_x86/src/register_info.cpp
-  ${CMAKE_CURRENT_SOURCE_DIR}/iced_x86/src/iced_x86/src/table_deserializer.cpp
-  ${CMAKE_CURRENT_SOURCE_DIR}/iced_x86/src/iced_x86/src/tables.cpp
+  ${SEVEN_VENDOR_DIR}/iced_x86/src/iced_x86/src/block_encoder.cpp
+  ${SEVEN_VENDOR_DIR}/iced_x86/src/iced_x86/src/decoder.cpp
+  ${SEVEN_VENDOR_DIR}/iced_x86/src/iced_x86/src/encoder.cpp
+  ${SEVEN_VENDOR_DIR}/iced_x86/src/iced_x86/src/encoder_handlers.cpp
+  ${SEVEN_VENDOR_DIR}/iced_x86/src/iced_x86/src/encoder_methods.cpp
+  ${SEVEN_VENDOR_DIR}/iced_x86/src/iced_x86/src/encoder_ops.cpp
+  ${SEVEN_VENDOR_DIR}/iced_x86/src/iced_x86/src/fastfmt.cpp
+  ${SEVEN_VENDOR_DIR}/iced_x86/src/iced_x86/src/gas_formatter.cpp
+  ${SEVEN_VENDOR_DIR}/iced_x86/src/iced_x86/src/handlers.cpp
+  ${SEVEN_VENDOR_DIR}/iced_x86/src/iced_x86/src/instruction.cpp
+  ${SEVEN_VENDOR_DIR}/iced_x86/src/iced_x86/src/instruction_create.cpp
+  ${SEVEN_VENDOR_DIR}/iced_x86/src/iced_x86/src/instruction_info.cpp
+  ${SEVEN_VENDOR_DIR}/iced_x86/src/iced_x86/src/intel_formatter.cpp
+  ${SEVEN_VENDOR_DIR}/iced_x86/src/iced_x86/src/masm_formatter.cpp
+  ${SEVEN_VENDOR_DIR}/iced_x86/src/iced_x86/src/memory_size_info.cpp
+  ${SEVEN_VENDOR_DIR}/iced_x86/src/iced_x86/src/mvex_info_data.cpp
+  ${SEVEN_VENDOR_DIR}/iced_x86/src/iced_x86/src/nasm_formatter.cpp
+  ${SEVEN_VENDOR_DIR}/iced_x86/src/iced_x86/src/op_code_info.cpp
+  ${SEVEN_VENDOR_DIR}/iced_x86/src/iced_x86/src/register_info.cpp
+  ${SEVEN_VENDOR_DIR}/iced_x86/src/iced_x86/src/table_deserializer.cpp
+  ${SEVEN_VENDOR_DIR}/iced_x86/src/iced_x86/src/tables.cpp
 )
 
 add_library(iced_x86 STATIC ${ICED_X86_SOURCES})
-target_include_directories(iced_x86 PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/iced_x86/include")
+target_include_directories(iced_x86 PUBLIC "${SEVEN_VENDOR_DIR}/iced_x86/include")
 if(MSVC)
   target_compile_options(iced_x86 PRIVATE /WX-)
 endif()
@@ -146,12 +148,12 @@ target_compile_definitions(
 )
 
 file(GLOB_RECURSE SEVEN_CORE_SOURCES CONFIGURE_DEPENDS
-  "${CMAKE_CURRENT_SOURCE_DIR}/seven_core/src/*.cpp"
+  "${SEVEN_VENDOR_DIR}/seven_core/src/*.cpp"
 )
 
 add_library(seven_core STATIC ${SEVEN_CORE_SOURCES})
-target_include_directories(seven_core PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/seven_core/include")
-target_include_directories(seven_core PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
+target_include_directories(seven_core PUBLIC "${SEVEN_VENDOR_DIR}/seven_core/include")
+target_include_directories(seven_core PUBLIC "${SEVEN_VENDOR_DIR}")
 target_link_libraries(seven_core PUBLIC iced_x86 softfloat)
 target_compile_definitions(seven_core PUBLIC
   SEVEN_SIMD_PROFILE_${SEVEN_SIMD_PROFILE}=1
@@ -186,13 +188,13 @@ endif()
 gtest_discover_tests(seven_tests)
 
 add_library(seven_core_bmi2 STATIC
-  seven_core/src/memory.cpp
-  seven_core/src/handler_helpers.cpp
-  seven_core/src/handlers/bmi.cpp
+  ${SEVEN_VENDOR_DIR}/seven_core/src/memory.cpp
+  ${SEVEN_VENDOR_DIR}/seven_core/src/handler_helpers.cpp
+  ${SEVEN_VENDOR_DIR}/seven_core/src/handlers/bmi.cpp
   tests/kubera_bmi2_executor.cpp
 )
-target_include_directories(seven_core_bmi2 PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/seven_core/include")
-target_include_directories(seven_core_bmi2 PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
+target_include_directories(seven_core_bmi2 PUBLIC "${SEVEN_VENDOR_DIR}/seven_core/include")
+target_include_directories(seven_core_bmi2 PUBLIC "${SEVEN_VENDOR_DIR}")
 target_link_libraries(seven_core_bmi2 PUBLIC iced_x86 softfloat)
 target_compile_definitions(seven_core_bmi2 PUBLIC
   SEVEN_SIMD_PROFILE_${SEVEN_SIMD_PROFILE}=1
