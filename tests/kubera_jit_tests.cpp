@@ -110,6 +110,54 @@ TEST(KuberaJit, AluChainMatchesInterpreter) {
   EXPECT_EQ(jit_state.rflags & kAluStatusFlagsMask, interp_state.rflags & kAluStatusFlagsMask);
 }
 
+TEST(KuberaJit, ImmediateFormsMatchInterpreter) {
+  // Covers every immediate-operand shape BlockCompiler classifies: RM32,imm8 (sign-extended);
+  // RM32,imm32; RM64,imm8 (sign-extended -- and rcx,-1 exercises the negative case); RM64,imm32
+  // (sign-extended to 64); and the no-ModRM accumulator forms (EAX,imm32 / RAX,imm32).
+  const std::vector<std::uint8_t> bytes = {
+      0x83, 0xC0, 0x05,                          // add eax, 5            (RM32_IMM8)
+      0x81, 0xEB, 0x00, 0x00, 0x10, 0x00,        // sub ebx, 0x00100000   (RM32_IMM32)
+      0x48, 0x83, 0xE1, 0xFF,                    // and rcx, -1           (RM64_IMM8)
+      0x48, 0x81, 0xCA, 0x78, 0x56, 0x34, 0x12,  // or rdx, 0x12345678    (RM64_IMM32)
+      0x81, 0xF0, 0xFF, 0x00, 0x00, 0x00,        // xor eax, 0xFF         (RM32_IMM32)
+      0x48, 0x05, 0x44, 0x33, 0x22, 0x11,        // add rax, 0x11223344   (RAX_IMM32)
+      0x3D, 0x64, 0x00, 0x00, 0x00,              // cmp eax, 0x64         (EAX_IMM32)
+  };
+  const auto instrs = decode_all(bytes);
+  ASSERT_EQ(instrs.size(), 7u);
+
+  std::vector<const iced_x86::Instruction*> instr_ptrs;
+  std::vector<std::uint64_t> dead_masks;
+  liveness_for(instrs, instr_ptrs, dead_masks);
+
+  seven_jit::BlockCompiler compiler;
+  const auto compiled = compiler.compile(instr_ptrs, dead_masks);
+  ASSERT_TRUE(compiled.has_value());
+  EXPECT_EQ(compiled->instructions_compiled(), instrs.size());
+
+  // rcx has high bits set specifically so "and rcx, -1" can distinguish correct sign-extension
+  // (a true no-op, all ones) from an accidental zero-extension of the 8-bit immediate (which
+  // would mask rcx down to 0xFF and silently clear everything above it).
+  seven::CpuState jit_state = seed_state();
+  jit_state.gpr[1] = 0x1234'5678'9ABC'DE11ull;
+  compiled->run(jit_state);
+
+  seven::CpuState interp_state = seed_state();
+  interp_state.gpr[1] = 0x1234'5678'9ABC'DE11ull;
+  seven::Memory memory{};
+  seven::Executor executor{};
+  memory.map(kBase, 0x1000);
+  ASSERT_TRUE(memory.write(kBase, bytes.data(), bytes.size()));
+  const auto result = executor.run(interp_state, memory, instrs.size());
+  ASSERT_EQ(result.reason, seven::StopReason::execution_limit);
+
+  for (std::size_t i = 0; i < 8; ++i) {
+    EXPECT_EQ(jit_state.gpr[i], interp_state.gpr[i]) << "gpr[" << i << "]";
+  }
+  EXPECT_EQ(jit_state.rflags & kAluStatusFlagsMask, interp_state.rflags & kAluStatusFlagsMask);
+  EXPECT_EQ(jit_state.gpr[1], 0x1234'5678'9ABC'DE11ull);
+}
+
 TEST(KuberaJit, PartialPrefixStopsAtUnsupportedInstruction) {
   // add eax, ecx ; imul eax, ecx -- IMUL is unsupported in v1; the compiler must still compile
   // the supported prefix rather than fail outright.
