@@ -9,17 +9,34 @@
 
 #include "seven/types.hpp"
 
+namespace seven {
+class Memory;
+}
+
 namespace seven_jit {
 
-// Native-code-compiled prefix of a lifted basic block. Running `entry` executes the effects of
-// the first `instructions_compiled()` instructions of whatever span was passed to
-// BlockCompiler::compile, in program order, directly against the CpuState passed in -- register
-// values and rflags only. Nothing else (memory, rip, control flow, traps) is touched; the caller
-// advances rip by the compiled instructions' total byte length and falls back to the interpreter
-// for anything the compiler didn't cover (which may be the whole rest of the block).
+// Native-code-compiled prefix of a lifted basic block. Running `entry` executes the effects of up
+// to `instructions_compiled()` instructions of whatever span was passed to BlockCompiler::compile,
+// in program order, directly against the CpuState and Memory passed in. A memory-operand
+// instruction can fault partway through -- run() reports exactly how many instructions actually
+// completed and, on a fault, the guest address that faulted, mirroring what the interpreter's own
+// ExceptionInfo would say closely enough for the caller to build one. Every earlier instruction's
+// effects (including any flag write) are already committed to CpuState at that point, exactly as
+// far as running the interpreter instruction-by-instruction would have gotten -- see
+// BlockCompiler's doc comment for why that ordering matters. Nothing else (rip, control flow,
+// traps) is touched; the caller advances rip by the completed instructions' byte length and falls
+// back to the interpreter for the fault itself plus anything the compiler didn't cover.
 class CompiledBlock {
  public:
-  using EntryFn = void (*)(seven::CpuState*);
+  // Returns the number of instructions that fully completed (0..instructions_compiled()). If
+  // that's less than instructions_compiled(), the instruction at that index faulted on a memory
+  // access and *fault_address_out holds the guest address it faulted on.
+  using EntryFn = std::uint64_t (*)(seven::CpuState* state, seven::Memory* memory, std::uint64_t* fault_address_out);
+
+  struct RunResult {
+    std::size_t instructions_completed = 0;
+    std::optional<std::uint64_t> fault_address;
+  };
 
   CompiledBlock() noexcept = default;
   CompiledBlock(EntryFn entry, std::size_t instructions_compiled, std::shared_ptr<void> runtime_keepalive) noexcept
@@ -28,7 +45,14 @@ class CompiledBlock {
   [[nodiscard]] bool valid() const noexcept { return entry_ != nullptr; }
   [[nodiscard]] std::size_t instructions_compiled() const noexcept { return instructions_compiled_; }
 
-  void run(seven::CpuState& state) const noexcept { entry_(&state); }
+  [[nodiscard]] RunResult run(seven::CpuState& state, seven::Memory& memory) const noexcept {
+    std::uint64_t fault_address = 0;
+    const std::uint64_t completed = entry_(&state, &memory, &fault_address);
+    RunResult result;
+    result.instructions_completed = static_cast<std::size_t>(completed);
+    if (result.instructions_completed < instructions_compiled_) result.fault_address = fault_address;
+    return result;
+  }
 
  private:
   EntryFn entry_ = nullptr;
@@ -40,11 +64,13 @@ class CompiledBlock {
 };
 
 // Compiles a supported PREFIX of a lifted, already-decoded basic block into native x86-64 code.
-// Scope (deliberately small for the first cut -- see Phase 2 notes): ADD/SUB/AND/OR/XOR/CMP/ADC/SBB
-// with a register or immediate source; SHL/SHR/SAR/ROL/ROR by 1 or an imm8 count (CL-form and
-// RCL/RCR are out of scope); register destination only, 32-bit and 64-bit widths only. No memory
-// operands, no CL-form shifts, no control flow -- all of that is future work, not a soundness gap
-// in what IS compiled.
+// Scope (deliberately small -- see Phase 2 notes): ADD/SUB/AND/OR/XOR/CMP/ADC/SBB with a register,
+// immediate, or memory operand; SHL/SHR/SAR/ROL/ROR by 1 or an imm8 count, register operand only
+// (CL-form, RCL/RCR, and memory forms of shifts/rotates are all out of scope). 32-bit and 64-bit
+// widths only. Memory operands are restricted to base-register-plus-disp32 addressing -- no
+// SIB/index*scale, no RIP-relative, no absolute (no-base) addressing. At most one operand per
+// instruction can be memory (matches the actual x86 encodings: these forms never have two memory
+// operands). No control flow -- that's future work, not a soundness gap in what IS compiled.
 //
 // Correctness relies on seven::kFlag{CF,PF,AF,ZF,SF,OF} occupying the exact same bit positions as
 // real x86-64 EFLAGS (they do, see types.hpp) -- compiled code executes the REAL native
@@ -53,6 +79,9 @@ class CompiledBlock {
 // seven::compute_flag_liveness, same table Phase 1 built) lets the compiler skip emitting the
 // flag-merge sequence entirely for an instruction whose flag write is provably dead -- a
 // compile-time, zero-runtime-cost realization of the same optimization Phase 1's masking targets.
+// That same liveness pass already treats any fault-capable (memory-operand) instruction as reading
+// every flag, which is what keeps flag elision sound now that a compiled block can stop partway
+// through -- see compute_flag_liveness's can_fault() classifier, unchanged by this compiler.
 class BlockCompiler {
  public:
   BlockCompiler();

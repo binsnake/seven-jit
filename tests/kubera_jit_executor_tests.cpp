@@ -162,3 +162,52 @@ TEST(KuberaJitExecutor, PartialPrefixFallsBackAndStillMatchesInterpreter) {
   EXPECT_EQ(jit_state.gpr[0], interp_state.gpr[0]);
   EXPECT_EQ(jit_state.rflags & kAluStatusFlagsMask, interp_state.rflags & kAluStatusFlagsMask);
 }
+
+TEST(KuberaJitExecutor, MemoryFaultMidBlockMatchesInterpreterAddressRetiredCountAndRip) {
+  // add eax, ecx ; add eax, [rbx+0x7F] -- rbx points at unmapped memory, so the whole two-
+  // instruction span compiles (BlockCompiler doesn't touch memory at compile time), but the
+  // second instruction faults at runtime. Checks the same things Executor::step_impl guarantees
+  // on a fault: rip stays at the faulting instruction, retired only counts what actually
+  // completed, and the reported exception/code match the interpreter exactly.
+  const std::vector<std::uint8_t> bytes = {
+      0x01, 0xC8,        // add eax, ecx
+      0x03, 0x43, 0x7F,  // add eax, [rbx+0x7F]
+  };
+  constexpr std::uint64_t kUnmappedRbx = 0x9000;
+
+  seven::Memory jit_memory{};
+  jit_memory.map(kBase, 0x1000);
+  ASSERT_TRUE(jit_memory.write(kBase, bytes.data(), bytes.size()));
+  seven::CpuState jit_state = seed_state();
+  jit_state.gpr[3] = kUnmappedRbx;  // rbx
+  seven_jit::JitExecutor jit_executor;
+  const auto jit_result = jit_executor.run(jit_state, jit_memory, 10);
+
+  seven::Memory interp_memory{};
+  interp_memory.map(kBase, 0x1000);
+  ASSERT_TRUE(interp_memory.write(kBase, bytes.data(), bytes.size()));
+  seven::CpuState interp_state = seed_state();
+  interp_state.gpr[3] = kUnmappedRbx;  // rbx
+  seven::Executor interpreter{};
+  const auto interp_result = interpreter.run(interp_state, interp_memory, 10);
+
+  ASSERT_EQ(jit_result.reason, seven::StopReason::page_fault);
+  ASSERT_EQ(interp_result.reason, seven::StopReason::page_fault);
+  EXPECT_EQ(jit_result.retired, interp_result.retired);
+  EXPECT_EQ(jit_result.retired, 1u);
+  EXPECT_EQ(jit_state.rip, interp_state.rip);
+
+  ASSERT_TRUE(jit_result.exception.has_value());
+  ASSERT_TRUE(interp_result.exception.has_value());
+  EXPECT_EQ(jit_result.exception->address, interp_result.exception->address);
+
+  ASSERT_TRUE(jit_result.code.has_value());
+  ASSERT_TRUE(interp_result.code.has_value());
+  EXPECT_EQ(*jit_result.code, *interp_result.code);
+
+  // The first instruction's effect (eax += ecx) has to have committed even though the block as a
+  // whole didn't finish.
+  EXPECT_EQ(jit_state.gpr[0], interp_state.gpr[0]);
+
+  EXPECT_GT(jit_executor.cache_size(), 0u);
+}

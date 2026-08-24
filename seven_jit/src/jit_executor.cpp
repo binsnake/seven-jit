@@ -55,10 +55,22 @@ JitExecutor::CacheEntry JitExecutor::compile_at(std::uint64_t rip, seven::Memory
 
   const std::size_t compiled_count = probe->instructions_compiled();
 
+  const auto fill_lengths_and_codes = [&](std::size_t count) {
+    entry.instr_lengths.clear();
+    entry.instr_codes.clear();
+    entry.instr_lengths.reserve(count);
+    entry.instr_codes.reserve(count);
+    for (std::size_t i = 0; i < count; ++i) {
+      entry.instr_lengths.push_back(static_cast<std::uint32_t>(instrs[i].length()));
+      entry.instr_codes.push_back(instrs[i].code());
+    }
+  };
+
   const auto adopt_probe = [&] {
     entry.byte_length = 0;
     for (std::size_t i = 0; i < compiled_count; ++i) entry.byte_length += instrs[i].length();
     entry.instructions_covered = compiled_count;
+    fill_lengths_and_codes(compiled_count);
     entry.block = std::move(*probe);
   };
 
@@ -96,6 +108,7 @@ JitExecutor::CacheEntry JitExecutor::compile_at(std::uint64_t rip, seven::Memory
   entry.byte_length = 0;
   for (const auto& instr : instrs) entry.byte_length += instr.length();
   entry.instructions_covered = instrs.size();
+  fill_lengths_and_codes(instrs.size());
   entry.block = std::move(*compiled);
   return entry;
 }
@@ -105,8 +118,17 @@ seven::ExecutionResult JitExecutor::run(seven::CpuState& state, seven::Memory& m
   while (retired < max_instructions) {
     if (!interpreter_.jit_bypass_eligible(state, memory)) {
       const auto result = interpreter_.step(state, memory);
+      if (result.reason != seven::StopReason::none) {
+        // Executor::step()'s own retired count is 0/1 for this single call, same shape as
+        // seven::Executor::run()'s own step_impl loop -- patch it to the count of instructions
+        // that actually retired across this whole run() call before returning, the same way
+        // Executor::run() does (`last.retired += i`), so JitExecutor::run() genuinely has "the
+        // same contract as seven::Executor::run()" rather than just resembling it.
+        auto patched = result;
+        patched.retired = static_cast<std::uint64_t>(retired);
+        return patched;
+      }
       ++retired;
-      if (result.reason != seven::StopReason::none) return result;
       continue;
     }
 
@@ -118,14 +140,31 @@ seven::ExecutionResult JitExecutor::run(seven::CpuState& state, seven::Memory& m
 
     if (it->second.instructions_covered == 0 || retired + it->second.instructions_covered > max_instructions) {
       const auto result = interpreter_.step(state, memory);
+      if (result.reason != seven::StopReason::none) {
+        auto patched = result;
+        patched.retired = static_cast<std::uint64_t>(retired);
+        return patched;
+      }
       ++retired;
-      if (result.reason != seven::StopReason::none) return result;
       continue;
     }
 
-    it->second.block.run(state);
-    state.rip = rip + it->second.byte_length;
-    retired += it->second.instructions_covered;
+    const auto run_result = it->second.block.run(state, memory);
+
+    std::uint64_t completed_bytes = 0;
+    for (std::size_t i = 0; i < run_result.instructions_completed; ++i) completed_bytes += it->second.instr_lengths[i];
+    state.rip = rip + completed_bytes;
+    retired += run_result.instructions_completed;
+
+    if (run_result.instructions_completed < it->second.instructions_covered) {
+      // A memory operand faulted partway through -- rip is left at the faulting instruction
+      // (matches Executor::step_impl, which only advances rip on the success path), and every
+      // earlier instruction's effects, including any flag write, are already committed.
+      const auto fault_index = run_result.instructions_completed;
+      const seven::ExceptionInfo exception{seven::StopReason::page_fault, run_result.fault_address.value_or(0), 0};
+      return seven::ExecutionResult{seven::StopReason::page_fault, static_cast<std::uint64_t>(retired), exception,
+                                     it->second.instr_codes[fault_index]};
+    }
   }
 
   return seven::ExecutionResult{seven::StopReason::execution_limit, static_cast<std::uint64_t>(retired)};

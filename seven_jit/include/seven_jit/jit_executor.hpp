@@ -3,6 +3,9 @@
 #include <cstddef>
 #include <cstdint>
 #include <unordered_map>
+#include <vector>
+
+#include <iced_x86/instruction.hpp>
 
 #include "seven/executor.hpp"
 #include "seven/memory.hpp"
@@ -24,13 +27,16 @@ namespace seven_jit {
 // used for a cache entry that compiles its ENTIRE decoded/lifted span, never a partial one. A
 // masked write is only sound if the later instruction that "covers" it is guaranteed to actually
 // run before anything external observes rflags -- when the whole span compiles, that guarantee
-// holds trivially, because the compiled function is a single straight-line native call with no
-// memory operands, no faults, and nothing that can be interrupted mid-way: it always runs to
-// completion atomically. When only a PREFIX compiles (something later in the span isn't
-// supported), the compiler is asked to compile that prefix again with no elision at all --
-// otherwise a masked write's cover could be an interpreter-fallback instruction that never gets a
-// chance to run if the caller's instruction budget happens to run out right after the compiled
-// prefix, the same soundness gap Phase 1 hit for the plain interpreter.
+// holds for anything that can't fault (register/immediate ALU and shift/rotate ops), because the
+// compiled function runs those to completion atomically. A memory-operand instruction CAN fault
+// partway through, but compute_flag_liveness already treats any fault-capable instruction as
+// reading every flag (see its can_fault() classifier) -- that forces every earlier write in the
+// same span to stay live across it, so a fault can never strand an elided write whose cover never
+// ran. When only a PREFIX compiles (something later in the span isn't supported at all), the
+// compiler is asked to compile that prefix again with no elision at all -- otherwise a masked
+// write's cover could be an interpreter-fallback instruction that never gets a chance to run if
+// the caller's instruction budget happens to run out right after the compiled prefix, the same
+// soundness gap Phase 1 hit for the plain interpreter.
 class JitExecutor {
  public:
   JitExecutor();
@@ -55,6 +61,12 @@ class JitExecutor {
     // this address into something compilable).
     std::size_t instructions_covered = 0;
     CompiledBlock block;
+    // Parallel to instructions_covered -- needed because a memory-operand instruction can now
+    // fault partway through a compiled block, so rip has to advance by exactly the completed
+    // instructions' bytes (not the whole block's), and a fault needs the failing instruction's own
+    // Code for ExecutionResult.code, matching what the interpreter would report.
+    std::vector<std::uint32_t> instr_lengths;
+    std::vector<iced_x86::Code> instr_codes;
   };
 
   [[nodiscard]] CacheEntry compile_at(std::uint64_t rip, seven::Memory& memory, seven::ExecutionMode mode);

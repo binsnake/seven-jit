@@ -1,3 +1,4 @@
+#include <array>
 #include <cstdint>
 #include <span>
 #include <vector>
@@ -94,7 +95,9 @@ TEST(KuberaJit, AluChainMatchesInterpreter) {
   EXPECT_EQ(compiled->instructions_compiled(), instrs.size());
 
   seven::CpuState jit_state = seed_state();
-  compiled->run(jit_state);
+  seven::Memory jit_memory{};
+  const auto jit_result = compiled->run(jit_state, jit_memory);
+  EXPECT_EQ(jit_result.instructions_completed, compiled->instructions_compiled());
 
   seven::CpuState interp_state = seed_state();
   seven::Memory memory{};
@@ -140,7 +143,9 @@ TEST(KuberaJit, ImmediateFormsMatchInterpreter) {
   // would mask rcx down to 0xFF and silently clear everything above it).
   seven::CpuState jit_state = seed_state();
   jit_state.gpr[1] = 0x1234'5678'9ABC'DE11ull;
-  compiled->run(jit_state);
+  seven::Memory jit_memory{};
+  const auto jit_result = compiled->run(jit_state, jit_memory);
+  EXPECT_EQ(jit_result.instructions_completed, compiled->instructions_compiled());
 
   seven::CpuState interp_state = seed_state();
   interp_state.gpr[1] = 0x1234'5678'9ABC'DE11ull;
@@ -196,7 +201,9 @@ TEST(KuberaJit, AdcSbbUseCarryInFromPriorInstruction) {
   };
 
   seven::CpuState jit_state = seed();
-  compiled->run(jit_state);
+  seven::Memory jit_memory{};
+  const auto jit_result = compiled->run(jit_state, jit_memory);
+  EXPECT_EQ(jit_result.instructions_completed, compiled->instructions_compiled());
 
   seven::CpuState interp_state = seed();
   seven::Memory memory{};
@@ -261,7 +268,9 @@ TEST(KuberaJit, ShiftRotateChainMatchesInterpreter) {
   EXPECT_EQ(compiled->instructions_compiled(), instrs.size());
 
   seven::CpuState jit_state = seed_state();
-  compiled->run(jit_state);
+  seven::Memory jit_memory{};
+  const auto jit_result = compiled->run(jit_state, jit_memory);
+  EXPECT_EQ(jit_result.instructions_completed, compiled->instructions_compiled());
 
   seven::CpuState interp_state = seed_state();
   seven::Memory memory{};
@@ -321,7 +330,9 @@ TEST(KuberaJit, RotateByMoreThanOnePreservesOtherFlags) {
 
   seven::CpuState jit_state = seed_state();
   jit_state.rflags |= kAluStatusFlagsMask;
-  compiled->run(jit_state);
+  seven::Memory jit_memory{};
+  const auto jit_result = compiled->run(jit_state, jit_memory);
+  EXPECT_EQ(jit_result.instructions_completed, compiled->instructions_compiled());
 
   seven::CpuState interp_state = seed_state();
   interp_state.rflags |= kAluStatusFlagsMask;
@@ -339,6 +350,125 @@ TEST(KuberaJit, RotateByMoreThanOnePreservesOtherFlags) {
       seven::kFlagPF | seven::kFlagAF | seven::kFlagZF | seven::kFlagSF | seven::kFlagOF;
   EXPECT_EQ(jit_state.rflags & kUntouched, kUntouched)
       << "ROL by masked count > 1 must leave ZF/SF/PF/AF/OF untouched";
+}
+
+TEST(KuberaJit, MemoryOperandsMatchInterpreter) {
+  // Covers all four memory-operand shapes BlockCompiler now describes: memory source (add
+  // eax,[rbx+8]), memory destination with a register source (add [rbx+8],eax), memory source with
+  // no write-back (cmp eax,[rbx+8]), and memory destination with an immediate source
+  // (add dword [rbx+8],5) -- then the same register-vs-memory pair again at 64-bit width. rbx holds
+  // the base address throughout; base+disp8 addressing only (no SIB, no RIP-relative -- out of
+  // scope).
+  constexpr std::uint64_t kDataBase = 0x2000;
+  const std::vector<std::uint8_t> bytes = {
+      0x03, 0x43, 0x08,        // add eax, [rbx+8]
+      0x01, 0x43, 0x08,        // add [rbx+8], eax
+      0x3B, 0x43, 0x08,        // cmp eax, [rbx+8]
+      0x83, 0x43, 0x08, 0x05,  // add dword [rbx+8], 5
+      0x48, 0x03, 0x43, 0x08,  // add rax, [rbx+8]
+      0x48, 0x01, 0x43, 0x08,  // add [rbx+8], rax
+  };
+  const auto instrs = decode_all(bytes);
+  ASSERT_EQ(instrs.size(), 6u);
+
+  std::vector<const iced_x86::Instruction*> instr_ptrs;
+  std::vector<std::uint64_t> dead_masks;
+  liveness_for(instrs, instr_ptrs, dead_masks);
+
+  seven_jit::BlockCompiler compiler;
+  const auto compiled = compiler.compile(instr_ptrs, dead_masks);
+  ASSERT_TRUE(compiled.has_value());
+  EXPECT_EQ(compiled->instructions_compiled(), instrs.size());
+
+  const std::vector<std::uint8_t> data_seed = {
+      0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88,  // bytes 0-7, adjacent to the +8 accesses below
+      0x64, 0x00, 0x00, 0x00, 0xAA, 0xBB, 0xCC, 0xDD,  // bytes 8-15: dword@+8 == 100, rest a filler pattern
+  };
+
+  seven::CpuState jit_state = seed_state();
+  jit_state.gpr[3] = kDataBase;  // rbx
+  seven::Memory jit_memory{};
+  // read|write, not map()'s default (which includes execute) -- this is a data page, and
+  // Memory::write()'s fast path bumps the global code_epoch_ on any write to an
+  // executable-flagged page, which would needlessly thrash the interpreter's decode cache below.
+  jit_memory.map(kDataBase, 0x1000, seven::kMemoryPermissionReadWrite);
+  ASSERT_TRUE(jit_memory.write(kDataBase, data_seed.data(), data_seed.size()));
+  const auto jit_result = compiled->run(jit_state, jit_memory);
+  EXPECT_EQ(jit_result.instructions_completed, compiled->instructions_compiled());
+
+  seven::CpuState interp_state = seed_state();
+  interp_state.gpr[3] = kDataBase;  // rbx
+  seven::Memory memory{};
+  seven::Executor executor{};
+  memory.map(kBase, 0x1000);
+  ASSERT_TRUE(memory.write(kBase, bytes.data(), bytes.size()));
+  memory.map(kDataBase, 0x1000, seven::kMemoryPermissionReadWrite);
+  ASSERT_TRUE(memory.write(kDataBase, data_seed.data(), data_seed.size()));
+  const auto result = executor.run(interp_state, memory, instrs.size());
+  ASSERT_EQ(result.reason, seven::StopReason::execution_limit);
+
+  EXPECT_EQ(jit_state.gpr[0], interp_state.gpr[0]) << "eax/rax";
+  EXPECT_EQ(jit_state.rflags & kAluStatusFlagsMask, interp_state.rflags & kAluStatusFlagsMask);
+
+  std::array<std::uint8_t, 16> jit_data{};
+  std::array<std::uint8_t, 16> interp_data{};
+  ASSERT_TRUE(jit_memory.read(kDataBase, jit_data.data(), jit_data.size()));
+  ASSERT_TRUE(memory.read(kDataBase, interp_data.data(), interp_data.size()));
+  EXPECT_EQ(jit_data, interp_data) << "memory write-back must match the interpreter byte for byte";
+}
+
+TEST(KuberaJit, MidBlockMemoryFaultPreservesEarlierEffectsAndReportsFaultingAddress) {
+  // add eax, ecx ; add eax, [rbx+0x7F] -- rbx points at an address that's never mapped, so the
+  // second instruction faults. The point: the FIRST instruction's flag write must already be
+  // committed when the block stops (compute_flag_liveness's can_fault() classifier is what keeps
+  // it live instead of eliding it as "covered" by the second instruction -- see the dead_masks
+  // assertion below), and run() must report exactly 1 instruction completed plus the faulting
+  // guest address, not silently succeed or corrupt state.
+  const std::vector<std::uint8_t> bytes = {
+      0x01, 0xC8,        // add eax, ecx
+      0x03, 0x43, 0x7F,  // add eax, [rbx+0x7F]
+  };
+  const auto instrs = decode_all(bytes);
+  ASSERT_EQ(instrs.size(), 2u);
+
+  std::vector<const iced_x86::Instruction*> instr_ptrs;
+  std::vector<std::uint64_t> dead_masks;
+  liveness_for(instrs, instr_ptrs, dead_masks);
+  // The fault-capable second instruction must keep the first instruction's flag write live --
+  // compute_flag_liveness's can_fault() classifier is what BlockCompiler relies on for soundness
+  // here (see block_compiler.hpp's doc comment), not anything BlockCompiler itself does.
+  EXPECT_NE(dead_masks[0] & kAluStatusFlagsMask, kAluStatusFlagsMask)
+      << "a fault-capable instruction must not let an earlier flag write be elided";
+
+  seven_jit::BlockCompiler compiler;
+  const auto compiled = compiler.compile(instr_ptrs, dead_masks);
+  ASSERT_TRUE(compiled.has_value());
+  EXPECT_EQ(compiled->instructions_compiled(), 2u);
+
+  constexpr std::uint64_t kUnmappedRbx = 0x9000;
+  constexpr std::uint64_t kFaultAddress = kUnmappedRbx + 0x7F;
+
+  seven::CpuState jit_state = seed_state();
+  jit_state.gpr[3] = kUnmappedRbx;  // rbx
+  seven::Memory jit_memory{};
+  const auto jit_result = compiled->run(jit_state, jit_memory);
+  ASSERT_EQ(jit_result.instructions_completed, 1u);
+  ASSERT_TRUE(jit_result.fault_address.has_value());
+  EXPECT_EQ(*jit_result.fault_address, kFaultAddress);
+
+  // Run just the first instruction through the interpreter for a direct comparison -- the second
+  // never gets far enough to affect state either way (it's checked separately below).
+  seven::CpuState interp_state = seed_state();
+  interp_state.gpr[3] = kUnmappedRbx;
+  seven::Memory memory{};
+  seven::Executor executor{};
+  memory.map(kBase, 0x1000);
+  ASSERT_TRUE(memory.write(kBase, bytes.data(), bytes.size()));
+  const auto step_result = executor.step(interp_state, memory);
+  ASSERT_EQ(step_result.reason, seven::StopReason::none);
+
+  EXPECT_EQ(jit_state.gpr[0], interp_state.gpr[0]) << "eax";
+  EXPECT_EQ(jit_state.rflags & kAluStatusFlagsMask, interp_state.rflags & kAluStatusFlagsMask);
 }
 
 TEST(KuberaJit, PartialPrefixStopsAtUnsupportedInstruction) {
@@ -396,7 +526,9 @@ TEST(KuberaJit, DeadFlagWriteIsElidedButLiveOneIsNotObservablyWrong) {
   EXPECT_EQ(compiled->instructions_compiled(), 2u);
 
   seven::CpuState jit_state = seed_state();
-  compiled->run(jit_state);
+  seven::Memory jit_memory{};
+  const auto jit_result = compiled->run(jit_state, jit_memory);
+  EXPECT_EQ(jit_result.instructions_completed, compiled->instructions_compiled());
 
   seven::CpuState interp_state = seed_state();
   seven::Memory memory{};
