@@ -221,6 +221,126 @@ TEST(KuberaJit, AdcSbbUseCarryInFromPriorInstruction) {
   EXPECT_EQ(jit_state.gpr[0], 95ull);                            // rax
 }
 
+TEST(KuberaJit, ShiftRotateChainMatchesInterpreter) {
+  // SHL/SHR/SAR/ROL/ROR, both widths, both count-1 and count-imm8 forms. The imm8 forms are chosen
+  // so ROL/ROR's masked count comes out to 3/4/9/2 -- specifically to exercise the "OF preserved,
+  // not written" path documented on DescribedShift, since masked count == 1 (the register-by-1
+  // forms above) is the only case where rotates write OF at all.
+  const std::vector<std::uint8_t> bytes = {
+      0xD1, 0xE0,              // shl eax, 1
+      0xD1, 0xEB,              // shr ebx, 1
+      0xD1, 0xF9,              // sar ecx, 1
+      0xD1, 0xC2,              // rol edx, 1
+      0xD1, 0xCE,              // ror esi, 1
+      0xC1, 0xE7, 0x05,        // shl edi, 5
+      0xC1, 0xE8, 0x03,        // shr eax, 3
+      0xC1, 0xFB, 0x02,        // sar ebx, 2
+      0xC1, 0xC1, 0x03,        // rol ecx, 3
+      0xC1, 0xCA, 0x04,        // ror edx, 4
+      0x48, 0xD1, 0xE0,        // shl rax, 1
+      0x48, 0xD1, 0xEB,        // shr rbx, 1
+      0x48, 0xD1, 0xF9,        // sar rcx, 1
+      0x48, 0xD1, 0xC2,        // rol rdx, 1
+      0x48, 0xD1, 0xCE,        // ror rsi, 1
+      0x48, 0xC1, 0xE7, 0x07,  // shl rdi, 7
+      0x48, 0xC1, 0xE8, 0x06,  // shr rax, 6
+      0x48, 0xC1, 0xFB, 0x05,  // sar rbx, 5
+      0x48, 0xC1, 0xC1, 0x09,  // rol rcx, 9
+      0x48, 0xC1, 0xCA, 0x02,  // ror rdx, 2
+  };
+  const auto instrs = decode_all(bytes);
+  ASSERT_EQ(instrs.size(), 20u);
+
+  std::vector<const iced_x86::Instruction*> instr_ptrs;
+  std::vector<std::uint64_t> dead_masks;
+  liveness_for(instrs, instr_ptrs, dead_masks);
+
+  seven_jit::BlockCompiler compiler;
+  const auto compiled = compiler.compile(instr_ptrs, dead_masks);
+  ASSERT_TRUE(compiled.has_value());
+  EXPECT_EQ(compiled->instructions_compiled(), instrs.size());
+
+  seven::CpuState jit_state = seed_state();
+  compiled->run(jit_state);
+
+  seven::CpuState interp_state = seed_state();
+  seven::Memory memory{};
+  seven::Executor executor{};
+  memory.map(kBase, 0x1000);
+  ASSERT_TRUE(memory.write(kBase, bytes.data(), bytes.size()));
+  const auto result = executor.run(interp_state, memory, instrs.size());
+  ASSERT_EQ(result.reason, seven::StopReason::execution_limit);
+
+  for (std::size_t i = 0; i < 8; ++i) {
+    EXPECT_EQ(jit_state.gpr[i], interp_state.gpr[i]) << "gpr[" << i << "]";
+  }
+  EXPECT_EQ(jit_state.rflags & kAluStatusFlagsMask, interp_state.rflags & kAluStatusFlagsMask);
+}
+
+TEST(KuberaJit, ShiftMaskedCountZeroStopsCompilation) {
+  // shl eax, 32 masks to a count of 0 for a 32-bit destination (mask is 0x1F, not width-1) --
+  // architecturally the value and flags are unaffected, but the write-back still has to happen for
+  // 32-bit zero-extension (see shift_rm's comment in shift.cpp). BlockCompiler doesn't special-case
+  // that no-op path; it just declines this one instruction, same as any other unsupported one, and
+  // lets the interpreter -- which already handles it correctly -- take it.
+  const std::vector<std::uint8_t> bytes = {
+      0x01, 0xC8,        // add eax, ecx
+      0xC1, 0xE0, 0x20,  // shl eax, 32  (32 & 31 == 0)
+  };
+  const auto instrs = decode_all(bytes);
+  ASSERT_EQ(instrs.size(), 2u);
+
+  std::vector<const iced_x86::Instruction*> instr_ptrs;
+  std::vector<std::uint64_t> dead_masks;
+  liveness_for(instrs, instr_ptrs, dead_masks);
+
+  seven_jit::BlockCompiler compiler;
+  const auto compiled = compiler.compile(instr_ptrs, dead_masks);
+  ASSERT_TRUE(compiled.has_value());
+  EXPECT_EQ(compiled->instructions_compiled(), 1u);
+}
+
+TEST(KuberaJit, RotateByMoreThanOnePreservesOtherFlags) {
+  // rol edx, 3 -- masked count is 3, so per DescribedShift only CF is written; ZF/SF/PF/AF/OF must
+  // pass through completely untouched, not zeroed and not recomputed. Seeding every ALU status flag
+  // to 1 before the rotate and checking they're all still 1 afterward (aside from CF, which the
+  // rotate does define) exercises writable_flags_mask directly, rather than relying on some other
+  // instruction in a longer chain happening to leave the right value behind.
+  const std::vector<std::uint8_t> bytes = {0xC1, 0xC2, 0x03};  // rol edx, 3
+  const auto instrs = decode_all(bytes);
+  ASSERT_EQ(instrs.size(), 1u);
+
+  std::vector<const iced_x86::Instruction*> instr_ptrs;
+  std::vector<std::uint64_t> dead_masks;
+  liveness_for(instrs, instr_ptrs, dead_masks);
+
+  seven_jit::BlockCompiler compiler;
+  const auto compiled = compiler.compile(instr_ptrs, dead_masks);
+  ASSERT_TRUE(compiled.has_value());
+  EXPECT_EQ(compiled->instructions_compiled(), 1u);
+
+  seven::CpuState jit_state = seed_state();
+  jit_state.rflags |= kAluStatusFlagsMask;
+  compiled->run(jit_state);
+
+  seven::CpuState interp_state = seed_state();
+  interp_state.rflags |= kAluStatusFlagsMask;
+  seven::Memory memory{};
+  seven::Executor executor{};
+  memory.map(kBase, 0x1000);
+  ASSERT_TRUE(memory.write(kBase, bytes.data(), bytes.size()));
+  const auto result = executor.run(interp_state, memory, instrs.size());
+  ASSERT_EQ(result.reason, seven::StopReason::execution_limit);
+
+  EXPECT_EQ(jit_state.gpr[2], interp_state.gpr[2]) << "edx";
+  EXPECT_EQ(jit_state.rflags & kAluStatusFlagsMask, interp_state.rflags & kAluStatusFlagsMask);
+
+  constexpr std::uint64_t kUntouched =
+      seven::kFlagPF | seven::kFlagAF | seven::kFlagZF | seven::kFlagSF | seven::kFlagOF;
+  EXPECT_EQ(jit_state.rflags & kUntouched, kUntouched)
+      << "ROL by masked count > 1 must leave ZF/SF/PF/AF/OF untouched";
+}
+
 TEST(KuberaJit, PartialPrefixStopsAtUnsupportedInstruction) {
   // add eax, ecx ; imul eax, ecx -- IMUL is unsupported in v1; the compiler must still compile
   // the supported prefix rather than fail outright.

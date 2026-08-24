@@ -41,8 +41,9 @@ class CompiledBlock {
 
 // Compiles a supported PREFIX of a lifted, already-decoded basic block into native x86-64 code.
 // Scope (deliberately small for the first cut -- see Phase 2 notes): ADD/SUB/AND/OR/XOR/CMP/ADC/SBB
-// with a register or immediate source, register destination only, 32-bit and 64-bit widths only.
-// No memory operands, no shifts, no control flow -- all of that is future work, not a soundness gap
+// with a register or immediate source; SHL/SHR/SAR/ROL/ROR by 1 or an imm8 count (CL-form and
+// RCL/RCR are out of scope); register destination only, 32-bit and 64-bit widths only. No memory
+// operands, no CL-form shifts, no control flow -- all of that is future work, not a soundness gap
 // in what IS compiled.
 //
 // Correctness relies on seven::kFlag{CF,PF,AF,ZF,SF,OF} occupying the exact same bit positions as

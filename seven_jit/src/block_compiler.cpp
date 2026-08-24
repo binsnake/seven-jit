@@ -233,6 +233,105 @@ bool describe(const iced_x86::Instruction& instr, DescribedInstr& out) {
   return true;
 }
 
+// Shift-by-CL is deliberately out of scope: the masked count isn't known until runtime, which
+// would need a branch (skip the flag write entirely when it masks to 0) that nothing else in this
+// compiler emits yet, and ROL/ROR's OF-write rule for CL-form differs from the immediate-form rule
+// below (see the note above classify_shift). Shift-by-1 and shift-by-imm8 only.
+enum class ShiftRotateOp { kShl, kShr, kSar, kRol, kRor };
+
+bool classify_shift(iced_x86::Code code, ShiftRotateOp& op, int& width, bool& count_is_one) {
+  using Code = iced_x86::Code;
+  switch (code) {
+    case Code::SHL_RM32_1: op = ShiftRotateOp::kShl; width = 4; count_is_one = true; return true;
+    case Code::SHL_RM64_1: op = ShiftRotateOp::kShl; width = 8; count_is_one = true; return true;
+    case Code::SHL_RM32_IMM8: op = ShiftRotateOp::kShl; width = 4; count_is_one = false; return true;
+    case Code::SHL_RM64_IMM8: op = ShiftRotateOp::kShl; width = 8; count_is_one = false; return true;
+
+    case Code::SHR_RM32_1: op = ShiftRotateOp::kShr; width = 4; count_is_one = true; return true;
+    case Code::SHR_RM64_1: op = ShiftRotateOp::kShr; width = 8; count_is_one = true; return true;
+    case Code::SHR_RM32_IMM8: op = ShiftRotateOp::kShr; width = 4; count_is_one = false; return true;
+    case Code::SHR_RM64_IMM8: op = ShiftRotateOp::kShr; width = 8; count_is_one = false; return true;
+
+    case Code::SAR_RM32_1: op = ShiftRotateOp::kSar; width = 4; count_is_one = true; return true;
+    case Code::SAR_RM64_1: op = ShiftRotateOp::kSar; width = 8; count_is_one = true; return true;
+    case Code::SAR_RM32_IMM8: op = ShiftRotateOp::kSar; width = 4; count_is_one = false; return true;
+    case Code::SAR_RM64_IMM8: op = ShiftRotateOp::kSar; width = 8; count_is_one = false; return true;
+
+    case Code::ROL_RM32_1: op = ShiftRotateOp::kRol; width = 4; count_is_one = true; return true;
+    case Code::ROL_RM64_1: op = ShiftRotateOp::kRol; width = 8; count_is_one = true; return true;
+    case Code::ROL_RM32_IMM8: op = ShiftRotateOp::kRol; width = 4; count_is_one = false; return true;
+    case Code::ROL_RM64_IMM8: op = ShiftRotateOp::kRol; width = 8; count_is_one = false; return true;
+
+    case Code::ROR_RM32_1: op = ShiftRotateOp::kRor; width = 4; count_is_one = true; return true;
+    case Code::ROR_RM64_1: op = ShiftRotateOp::kRor; width = 8; count_is_one = true; return true;
+    case Code::ROR_RM32_IMM8: op = ShiftRotateOp::kRor; width = 4; count_is_one = false; return true;
+    case Code::ROR_RM64_IMM8: op = ShiftRotateOp::kRor; width = 8; count_is_one = false; return true;
+
+    default: return false;
+  }
+}
+
+struct DescribedShift {
+  ShiftRotateOp op = ShiftRotateOp::kShl;
+  int width = 0;
+  unsigned dst_index = 0;
+  unsigned masked_count = 0;
+  // The subset of kAluStatusFlagsMask this SPECIFIC instruction can ever write, independent of
+  // liveness -- SHL/SHR/SAR always write all six (once the degenerate masked-count-0 case is
+  // rejected below); ROL/ROR only ever touch CF, plus OF but ONLY when the masked count is
+  // exactly 1 (ZF/SF/PF/AF are architecturally untouched by rotates -- not zeroed, not
+  // recomputed, genuinely left alone -- see rotate_left/rotate_right in shift.cpp, which never
+  // call set_flag for those four at all). Getting this wrong in either direction is a real
+  // correctness bug, not a style choice: excluding a flag this instruction DOES write would leave
+  // a stale value in place; including one it DOESN'T write would stomp a value some other
+  // instruction (or the caller) still needs.
+  std::uint64_t writable_flags_mask = 0;
+  bool writes_of = false;
+};
+
+// masked count == 0 is architecturally a no-op for flags (and, per a seven-fuzzer finding baked
+// into shift_rm/rotate_left/rotate_right, the destination write-back still has to happen for
+// 32-bit zero-extension even though nothing else changes) -- rather than special-case "compile
+// the mov but skip every flag instruction," this just declines to compile that one instruction and
+// lets the interpreter, which already handles it correctly, take it.
+bool describe_shift(const iced_x86::Instruction& instr, DescribedShift& out) {
+  ShiftRotateOp op;
+  int width = 0;
+  bool count_is_one = false;
+  if (!classify_shift(instr.code(), op, width, count_is_one)) return false;
+  if (instr.op0_kind() != iced_x86::OpKind::REGISTER) return false;
+
+  int w0 = 0;
+  unsigned i0 = 0;
+  if (!resolve_gpr(instr.op_register(0), w0, i0)) return false;
+  if (w0 != width) return false;
+
+  const unsigned raw_count = count_is_one ? 1u : instr.immediate8();
+  const unsigned count_mask = (width == 8) ? 63u : 31u;
+  const unsigned masked = raw_count & count_mask;
+  if (masked == 0) return false;
+
+  out.op = op;
+  out.width = width;
+  out.dst_index = i0;
+  out.masked_count = masked;
+
+  switch (op) {
+    case ShiftRotateOp::kShl:
+    case ShiftRotateOp::kShr:
+    case ShiftRotateOp::kSar:
+      out.writable_flags_mask = kAluStatusFlagsMask;
+      out.writes_of = true;
+      break;
+    case ShiftRotateOp::kRol:
+    case ShiftRotateOp::kRor:
+      out.writes_of = (masked == 1);
+      out.writable_flags_mask = seven::kFlagCF | (out.writes_of ? seven::kFlagOF : 0);
+      break;
+  }
+  return true;
+}
+
 }  // namespace
 
 struct BlockCompiler::Impl {
@@ -255,6 +354,7 @@ std::optional<CompiledBlock> BlockCompiler::compile(std::span<const iced_x86::In
   const auto scratch_src = asmjit::x86::rdx;
   const auto scratch_flags = asmjit::x86::r8;
   const auto scratch_rflags = asmjit::x86::r9;
+  const auto scratch_of = asmjit::x86::r10;  // shift/rotate OF staging only; unused by the ALU path.
 
   const auto gpr_off = static_cast<int32_t>(offsetof(seven::CpuState, gpr));
   const auto rflags_off = static_cast<int32_t>(offsetof(seven::CpuState, rflags));
@@ -262,8 +362,7 @@ std::optional<CompiledBlock> BlockCompiler::compile(std::span<const iced_x86::In
   std::size_t compiled = 0;
   for (std::size_t i = 0; i < instrs.size(); ++i) {
     DescribedInstr instr;
-    if (!describe(*instrs[i], instr)) break;
-
+    if (describe(*instrs[i], instr)) {
     const auto dst_off = gpr_off + static_cast<int32_t>(instr.dst_index) * 8;
 
     if (instr.op == AluOp::kAdc || instr.op == AluOp::kSbb) {
@@ -353,6 +452,116 @@ std::optional<CompiledBlock> BlockCompiler::compile(std::span<const iced_x86::In
     }
 
     ++compiled;
+    continue;
+    }
+
+    DescribedShift shift;
+    if (describe_shift(*instrs[i], shift)) {
+      const auto dst_off = gpr_off + static_cast<int32_t>(shift.dst_index) * 8;
+      const auto working = (shift.width == 8) ? scratch_dst : scratch_dst.r32();
+
+      // Load the pre-shift value first -- OF (and, for ROL/ROR, the software CF/OF edge bits) need
+      // specific bits of the ORIGINAL operand, and the native shift/rotate below destroys it in
+      // place. Using the full 64-bit view for the bt/set sequence (rather than switching to r32 for
+      // the 32-bit-width case) is safe because a 32-bit load already zero-extends the upper half,
+      // so bit indices 0..(width*8-1) read the same value either way.
+      if (shift.width == 8) {
+        a.mov(scratch_dst, asmjit::x86::qword_ptr(state, dst_off));
+      } else {
+        a.mov(scratch_dst.r32(), asmjit::x86::dword_ptr(state, dst_off));
+      }
+
+      const auto msb_bit = asmjit::imm(shift.width * 8 - 1);
+      const auto next_msb_bit = asmjit::imm(shift.width * 8 - 2);
+
+      // Computes the OF bit seven's interpreter would write, straight from the pre-shift operand's
+      // edge bits -- never from native hardware, since OF here is either genuinely undefined
+      // (ROL/ROR at masked count > 1, outside the one case real silicon happens to define) or a
+      // libLISA-measured quirk (SHL/SHR/SAR at any count) that this project isn't willing to bet on
+      // matching whatever CPU actually runs the compiled code. See DescribedShift's comment.
+      switch (shift.op) {
+        case ShiftRotateOp::kShl:
+          a.bt(scratch_dst, msb_bit);
+          a.set(asmjit::x86::CondCode::kC, asmjit::x86::r10b);
+          a.bt(scratch_dst, next_msb_bit);
+          a.set(asmjit::x86::CondCode::kC, asmjit::x86::dl);
+          a.xor_(asmjit::x86::r10b, asmjit::x86::dl);
+          break;
+        case ShiftRotateOp::kShr:
+          a.bt(scratch_dst, msb_bit);
+          a.set(asmjit::x86::CondCode::kC, asmjit::x86::r10b);
+          break;
+        case ShiftRotateOp::kSar:
+          // Always 0 -- clear the full register rather than special-casing the merge step below.
+          a.xor_(scratch_of, scratch_of);
+          break;
+        case ShiftRotateOp::kRol:
+          if (shift.writes_of) {
+            a.bt(scratch_dst, msb_bit);
+            a.set(asmjit::x86::CondCode::kC, asmjit::x86::r10b);
+            a.bt(scratch_dst, next_msb_bit);
+            a.set(asmjit::x86::CondCode::kC, asmjit::x86::dl);
+            a.xor_(asmjit::x86::r10b, asmjit::x86::dl);
+          }
+          break;
+        case ShiftRotateOp::kRor:
+          if (shift.writes_of) {
+            a.bt(scratch_dst, asmjit::imm(0));
+            a.set(asmjit::x86::CondCode::kC, asmjit::x86::r10b);
+            a.bt(scratch_dst, msb_bit);
+            a.set(asmjit::x86::CondCode::kC, asmjit::x86::dl);
+            a.xor_(asmjit::x86::r10b, asmjit::x86::dl);
+          }
+          break;
+      }
+
+      const auto count = asmjit::imm(shift.masked_count);
+      switch (shift.op) {
+        case ShiftRotateOp::kShl: a.shl(working, count); break;
+        case ShiftRotateOp::kShr: a.shr(working, count); break;
+        case ShiftRotateOp::kSar: a.sar(working, count); break;
+        case ShiftRotateOp::kRol: a.rol(working, count); break;
+        case ShiftRotateOp::kRor: a.ror(working, count); break;
+      }
+
+      // Same zero-extension-for-free trick as the ALU path: storing the full 64-bit scratch_dst
+      // after a 32-bit-width op reproduces real hardware's implicit upper-32-bit clear.
+      a.mov(asmjit::x86::qword_ptr(state, dst_off), scratch_dst);
+
+      const std::uint64_t dead = dead_flags_masks[i] & kAluStatusFlagsMask;
+      const std::uint64_t live = shift.writable_flags_mask & ~dead;
+      // CF/PF/ZF/SF are architecturally well-defined for every masked count this compiler ever
+      // emits (masked count is always in [1, width*8-1], so shift_rm/rotate_left/rotate_right's
+      // "count < bits" branch is the only one that can ever apply) and match native hardware
+      // exactly -- safe to trust from the real pushfq. AF is deliberately excluded even though
+      // it's part of writable_flags_mask for SHL/SHR/SAR: seven always writes it false, but real
+      // hardware leaves it as whatever it already was, so it's handled the same way as OF -- never
+      // read off native EFLAGS, and simply left as 0 by omission (see below).
+      const std::uint64_t hw_trusted = live & (seven::kFlagCF | seven::kFlagPF | seven::kFlagZF | seven::kFlagSF);
+      const bool of_live = shift.writes_of && (live & seven::kFlagOF) != 0;
+
+      if (hw_trusted != 0) {
+        a.pushfq();
+        a.pop(scratch_flags);
+        a.and_(scratch_flags, asmjit::imm(hw_trusted));
+      }
+      if (hw_trusted != 0 || of_live) {
+        a.mov(scratch_rflags, asmjit::x86::qword_ptr(state, rflags_off));
+        a.and_(scratch_rflags, asmjit::imm(~live));
+        if (hw_trusted != 0) a.or_(scratch_rflags, scratch_flags);
+        if (of_live) {
+          a.and_(scratch_of, asmjit::imm(1));
+          a.shl(scratch_of, asmjit::imm(11));  // kFlagOF's bit position, same as real EFLAGS.
+          a.or_(scratch_rflags, scratch_of);
+        }
+        a.mov(asmjit::x86::qword_ptr(state, rflags_off), scratch_rflags);
+      }
+
+      ++compiled;
+      continue;
+    }
+
+    break;
   }
 
   if (compiled == 0) return std::nullopt;
