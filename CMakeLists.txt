@@ -188,6 +188,7 @@ endif()
 
 add_library(seven_jit STATIC
   seven_jit/src/block_compiler.cpp
+  seven_jit/src/jit_executor.cpp
 )
 target_include_directories(seven_jit PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/seven_jit/include")
 target_link_libraries(seven_jit PUBLIC seven_core asmjit::asmjit)
@@ -201,6 +202,7 @@ add_executable(seven_tests
   tests/kubera_simd_tests.cpp
   tests/kubera_liveness_tests.cpp
   tests/kubera_jit_tests.cpp
+  tests/kubera_jit_executor_tests.cpp
 )
 target_link_libraries(seven_tests PRIVATE seven_core seven_jit GTest::gtest_main)
 if(MSVC)

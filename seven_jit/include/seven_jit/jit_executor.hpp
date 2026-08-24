@@ -1,0 +1,67 @@
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+#include <unordered_map>
+
+#include "seven/executor.hpp"
+#include "seven/memory.hpp"
+#include "seven/types.hpp"
+
+#include "seven_jit/block_compiler.hpp"
+
+namespace seven_jit {
+
+// Wraps a seven::Executor and adds a native-codegen fast path on top: for spans of instructions
+// BlockCompiler can cover, lifts+compiles once per (rip, memory.code_epoch()) and reruns the
+// compiled native code directly on later visits, instead of going back through the interpreter
+// every time. Everything BlockCompiler can't cover -- unsupported instructions, hooks registered,
+// the trap flag set, an active hardware breakpoint -- falls back to seven::Executor::step() one
+// instruction at a time, so hook/trap fidelity and correctness always match the plain interpreter;
+// only throughput on the covered subset changes.
+//
+// Flag-write elision (reusing Phase 1's compute_flag_liveness, see BlockCompiler) is only ever
+// used for a cache entry that compiles its ENTIRE decoded/lifted span, never a partial one. A
+// masked write is only sound if the later instruction that "covers" it is guaranteed to actually
+// run before anything external observes rflags -- when the whole span compiles, that guarantee
+// holds trivially, because the compiled function is a single straight-line native call with no
+// memory operands, no faults, and nothing that can be interrupted mid-way: it always runs to
+// completion atomically. When only a PREFIX compiles (something later in the span isn't
+// supported), the compiler is asked to compile that prefix again with no elision at all --
+// otherwise a masked write's cover could be an interpreter-fallback instruction that never gets a
+// chance to run if the caller's instruction budget happens to run out right after the compiled
+// prefix, the same soundness gap Phase 1 hit for the plain interpreter.
+class JitExecutor {
+ public:
+  JitExecutor();
+
+  // Same contract as seven::Executor::run(): executes forward from state.rip until
+  // max_instructions retire or a stop condition is hit, returning why it stopped.
+  [[nodiscard]] seven::ExecutionResult run(seven::CpuState& state, seven::Memory& memory,
+                                            std::size_t max_instructions);
+
+  [[nodiscard]] seven::Executor& interpreter() noexcept { return interpreter_; }
+  [[nodiscard]] const seven::Executor& interpreter() const noexcept { return interpreter_; }
+
+  // Number of (rip-keyed) cache entries currently held -- diagnostics/tests only.
+  [[nodiscard]] std::size_t cache_size() const noexcept { return cache_.size(); }
+
+ private:
+  struct CacheEntry {
+    std::uint64_t generation = 0;
+    std::size_t byte_length = 0;
+    // 0 means "known uncompilable at this generation" -- skip straight to the interpreter without
+    // re-attempting compilation until the generation changes (e.g. self-modifying code rewrites
+    // this address into something compilable).
+    std::size_t instructions_covered = 0;
+    CompiledBlock block;
+  };
+
+  [[nodiscard]] CacheEntry compile_at(std::uint64_t rip, seven::Memory& memory, seven::ExecutionMode mode);
+
+  seven::Executor interpreter_;
+  BlockCompiler compiler_;
+  std::unordered_map<std::uint64_t, CacheEntry> cache_;
+};
+
+}  // namespace seven_jit

@@ -1,0 +1,164 @@
+#include <cstdint>
+#include <vector>
+
+#include <gtest/gtest.h>
+
+#include "seven/handler_helpers.hpp"
+#include "seven_jit/jit_executor.hpp"
+
+// Integration tests for JitExecutor: the actual dispatch-loop wiring on top of BlockCompiler
+// (rip-keyed cache, generation-based SMC invalidation, hook/trap fallback gating, partial-prefix
+// forwarding). kubera_jit_tests.cpp already covers BlockCompiler correctness in isolation; these
+// tests are about whether the integration around it is sound, not the codegen itself.
+
+namespace {
+
+constexpr std::uint64_t kBase = 0x1000;
+constexpr std::uint64_t kStackTop = 0x5000;
+
+constexpr std::uint64_t kAluStatusFlagsMask =
+    seven::kFlagCF | seven::kFlagPF | seven::kFlagAF | seven::kFlagZF | seven::kFlagSF | seven::kFlagOF;
+
+seven::CpuState seed_state() {
+  seven::CpuState state{};
+  state.mode = seven::ExecutionMode::long64;
+  state.rip = kBase;
+  state.gpr[4] = kStackTop;                // rsp
+  state.gpr[0] = 0x0000'0000'FFFF'FFF0ull;  // rax
+  state.gpr[1] = 0x0000'0000'0000'0011ull;  // rcx
+  state.gpr[2] = 0x0000'0000'8000'0001ull;  // rdx
+  state.gpr[3] = 0x0000'0000'0000'0007ull;  // rbx
+  state.gpr[6] = 0x0F0F'0F0F'0F0F'0F0Full;  // rsi
+  state.gpr[7] = 0x1234'5678'9ABC'DEF0ull;  // rdi
+  return state;
+}
+
+}  // namespace
+
+TEST(KuberaJitExecutor, MatchesInterpreterAndPopulatesCache) {
+  const std::vector<std::uint8_t> bytes = {
+      0x01, 0xC8,        // add eax, ecx
+      0x29, 0xD3,        // sub ebx, edx
+      0x21, 0xFE,        // and esi, edi
+      0x09, 0xD8,        // or eax, ebx
+      0x31, 0xD1,        // xor ecx, edx
+      0x48, 0x01, 0xD8,  // add rax, rbx
+      0x48, 0x29, 0xD1,  // sub rcx, rdx
+      0x39, 0xD8,        // cmp eax, ebx
+  };
+
+  seven::Memory jit_memory{};
+  jit_memory.map(kBase, 0x1000);
+  ASSERT_TRUE(jit_memory.write(kBase, bytes.data(), bytes.size()));
+  seven::CpuState jit_state = seed_state();
+  seven_jit::JitExecutor jit_executor;
+  const auto jit_result = jit_executor.run(jit_state, jit_memory, 8);
+  ASSERT_EQ(jit_result.reason, seven::StopReason::execution_limit);
+  EXPECT_GT(jit_executor.cache_size(), 0u);
+
+  seven::Memory interp_memory{};
+  interp_memory.map(kBase, 0x1000);
+  ASSERT_TRUE(interp_memory.write(kBase, bytes.data(), bytes.size()));
+  seven::CpuState interp_state = seed_state();
+  seven::Executor interpreter{};
+  const auto interp_result = interpreter.run(interp_state, interp_memory, 8);
+  ASSERT_EQ(interp_result.reason, seven::StopReason::execution_limit);
+
+  for (std::size_t i = 0; i < 8; ++i) {
+    EXPECT_EQ(jit_state.gpr[i], interp_state.gpr[i]) << "gpr[" << i << "]";
+  }
+  EXPECT_EQ(jit_state.rflags & kAluStatusFlagsMask, interp_state.rflags & kAluStatusFlagsMask);
+}
+
+TEST(KuberaJitExecutor, ReusesCompiledBlockAcrossRepeatedVisits) {
+  // add eax, ecx ; jmp $-2 would be a real loop, but v1 has no jump support -- instead just
+  // re-point rip back to kBase after each pass and re-run, the way a caller looping over a hot
+  // address would. The cache should stay at exactly one entry rather than growing.
+  const std::vector<std::uint8_t> bytes = {0x01, 0xC8};  // add eax, ecx
+  seven::Memory memory{};
+  memory.map(kBase, 0x1000);
+  ASSERT_TRUE(memory.write(kBase, bytes.data(), bytes.size()));
+
+  seven::CpuState state = seed_state();
+  seven_jit::JitExecutor jit_executor;
+  for (int i = 0; i < 50; ++i) {
+    state.rip = kBase;
+    const auto result = jit_executor.run(state, memory, 1);
+    ASSERT_EQ(result.reason, seven::StopReason::execution_limit);
+  }
+  EXPECT_EQ(jit_executor.cache_size(), 1u);
+
+  // eax should have accumulated ecx 50 times (0x11 each) on top of the low 32 bits of the seed.
+  const std::uint32_t expected_eax = static_cast<std::uint32_t>(0xFFFFFFF0u) + 50u * 0x11u;
+  EXPECT_EQ(static_cast<std::uint32_t>(state.gpr[0]), expected_eax);
+}
+
+TEST(KuberaJitExecutor, InvalidatesCacheOnSelfModifyingWrite) {
+  seven::Memory memory{};
+  memory.map(kBase, 0x1000);
+  const std::vector<std::uint8_t> add_ecx = {0x01, 0xC8};  // add eax, ecx
+  ASSERT_TRUE(memory.write(kBase, add_ecx.data(), add_ecx.size()));
+
+  seven_jit::JitExecutor jit_executor;
+  seven::CpuState state = seed_state();
+  state.gpr[0] = 10;
+  state.gpr[1] = 1;  // ecx
+  ASSERT_EQ(jit_executor.run(state, memory, 1).reason, seven::StopReason::execution_limit);
+  EXPECT_EQ(static_cast<std::uint32_t>(state.gpr[0]), 11u);
+
+  // Rewrite the same address to a different instruction (sub eax, ecx) -- this is a write to an
+  // executable page, so it must bump code_epoch() and force recompilation rather than replaying
+  // the stale cached "add" behavior.
+  const std::vector<std::uint8_t> sub_ecx = {0x29, 0xC8};  // sub eax, ecx
+  ASSERT_TRUE(memory.write(kBase, sub_ecx.data(), sub_ecx.size()));
+
+  state.rip = kBase;
+  ASSERT_EQ(jit_executor.run(state, memory, 1).reason, seven::StopReason::execution_limit);
+  EXPECT_EQ(static_cast<std::uint32_t>(state.gpr[0]), 10u);
+}
+
+TEST(KuberaJitExecutor, InstructionHookStillFiresInsteadOfBeingBypassed) {
+  // If an instruction hook is registered, JitExecutor must fall back to the interpreter entirely
+  // -- running compiled native code would silently skip the hook, which is exactly the kind of
+  // fidelity regression seven-jit's design constraints rule out.
+  const std::vector<std::uint8_t> bytes = {0x01, 0xC8};  // add eax, ecx
+  seven::Memory memory{};
+  memory.map(kBase, 0x1000);
+  ASSERT_TRUE(memory.write(kBase, bytes.data(), bytes.size()));
+
+  seven_jit::JitExecutor jit_executor;
+  int hook_calls = 0;
+  (void)jit_executor.interpreter().add_instruction_hook([&](seven::InstructionHookContext&) {
+    ++hook_calls;
+    return seven::InstructionHookResult{};
+  });
+
+  seven::CpuState state = seed_state();
+  const auto result = jit_executor.run(state, memory, 1);
+  ASSERT_EQ(result.reason, seven::StopReason::execution_limit);
+  EXPECT_EQ(hook_calls, 1);
+}
+
+TEST(KuberaJitExecutor, PartialPrefixFallsBackAndStillMatchesInterpreter) {
+  // add eax, ecx ; imul eax, ecx ; add eax, ebx -- only the first instruction compiles; the
+  // second (unsupported) and third must still execute correctly via interpreter fallback, in the
+  // right order, with the right final state.
+  const std::vector<std::uint8_t> bytes = {0x01, 0xC8, 0x0F, 0xAF, 0xC1, 0x01, 0xD8};
+
+  seven::Memory jit_memory{};
+  jit_memory.map(kBase, 0x1000);
+  ASSERT_TRUE(jit_memory.write(kBase, bytes.data(), bytes.size()));
+  seven::CpuState jit_state = seed_state();
+  seven_jit::JitExecutor jit_executor;
+  ASSERT_EQ(jit_executor.run(jit_state, jit_memory, 3).reason, seven::StopReason::execution_limit);
+
+  seven::Memory interp_memory{};
+  interp_memory.map(kBase, 0x1000);
+  ASSERT_TRUE(interp_memory.write(kBase, bytes.data(), bytes.size()));
+  seven::CpuState interp_state = seed_state();
+  seven::Executor interpreter{};
+  ASSERT_EQ(interpreter.run(interp_state, interp_memory, 3).reason, seven::StopReason::execution_limit);
+
+  EXPECT_EQ(jit_state.gpr[0], interp_state.gpr[0]);
+  EXPECT_EQ(jit_state.rflags & kAluStatusFlagsMask, interp_state.rflags & kAluStatusFlagsMask);
+}
