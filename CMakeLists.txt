@@ -48,6 +48,18 @@ if(NOT GTest_FOUND)
   FetchContent_MakeAvailable(googletest)
 endif()
 
+# Phase 2 native codegen backend -- asmjit only, per the Roadmap decision (Cranelift has no clean
+# C API, LLVM ORC is heavier with higher per-block compile latency; host and guest are both
+# x86-64 here so neither's cross-architecture retargeting buys anything).
+set(ASMJIT_STATIC ON CACHE BOOL "" FORCE)
+set(ASMJIT_TEST OFF CACHE BOOL "" FORCE)
+FetchContent_Declare(
+  asmjit
+  GIT_REPOSITORY https://github.com/asmjit/asmjit.git
+  GIT_TAG        master
+)
+FetchContent_MakeAvailable(asmjit)
+
 FetchContent_Declare(
   softfloat
   GIT_REPOSITORY https://github.com/ucb-bar/berkeley-softfloat-3.git
@@ -174,13 +186,23 @@ if(MSVC)
   target_compile_options(seven_example PRIVATE /WX-)
 endif()
 
+add_library(seven_jit STATIC
+  seven_jit/src/block_compiler.cpp
+)
+target_include_directories(seven_jit PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/seven_jit/include")
+target_link_libraries(seven_jit PUBLIC seven_core asmjit::asmjit)
+if(MSVC)
+  target_compile_options(seven_jit PRIVATE /WX-)
+endif()
+
 add_executable(seven_tests
   tests/kubera_debug_tests.cpp
   tests/kubera_scalar_tests.cpp
   tests/kubera_simd_tests.cpp
   tests/kubera_liveness_tests.cpp
+  tests/kubera_jit_tests.cpp
 )
-target_link_libraries(seven_tests PRIVATE seven_core GTest::gtest_main)
+target_link_libraries(seven_tests PRIVATE seven_core seven_jit GTest::gtest_main)
 if(MSVC)
   target_compile_options(seven_tests PRIVATE /WX-)
 endif()
