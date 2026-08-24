@@ -158,6 +158,69 @@ TEST(KuberaJit, ImmediateFormsMatchInterpreter) {
   EXPECT_EQ(jit_state.gpr[1], 0x1234'5678'9ABC'DE11ull);
 }
 
+TEST(KuberaJit, AdcSbbUseCarryInFromPriorInstruction) {
+  // The whole point of ADC/SBB support: they read the carry flag as an input, not just write one.
+  // native EFLAGS.CF is whatever the host last left it as, so BlockCompiler has to seed it from
+  // the guest's CF before each ADC/SBB. "adc ecx, 0" / "sbb edx, 0" isolate that completely -- with
+  // a zero operand, the ONLY thing that can change ecx/edx at all is the carry-in, so a missing or
+  // wrong seed shows up as "value didn't change" rather than a subtly-off number.
+  const std::vector<std::uint8_t> bytes = {
+      0x83, 0xC0, 0x01,                    // add eax, 1     (0xFFFFFFFF + 1 -> eax=0, CF=1)
+      0x83, 0xD1, 0x00,                    // adc ecx, 0     (ecx += 0 + CF(1) -- isolates ADC's carry-in)
+      0x83, 0xEB, 0x01,                    // sub ebx, 1     (0 - 1 -> ebx=0xFFFFFFFF, CF=1)
+      0x83, 0xDA, 0x00,                    // sbb edx, 0     (edx -= 0 + CF(1) -- isolates SBB's carry-in)
+      0x48, 0x15, 0x64, 0x00, 0x00, 0x00,  // adc rax, 0x64  (64-bit width, accumulator imm32 form)
+      0x48, 0x83, 0xD8, 0x05,              // sbb rax, 5     (64-bit width, group-1 imm8 form)
+  };
+  const auto instrs = decode_all(bytes);
+  ASSERT_EQ(instrs.size(), 6u);
+
+  std::vector<const iced_x86::Instruction*> instr_ptrs;
+  std::vector<std::uint64_t> dead_masks;
+  liveness_for(instrs, instr_ptrs, dead_masks);
+
+  seven_jit::BlockCompiler compiler;
+  const auto compiled = compiler.compile(instr_ptrs, dead_masks);
+  ASSERT_TRUE(compiled.has_value());
+  EXPECT_EQ(compiled->instructions_compiled(), instrs.size());
+
+  auto seed = []() {
+    seven::CpuState state{};
+    state.mode = seven::ExecutionMode::long64;
+    state.rip = kBase;
+    state.gpr[0] = 0xFFFFFFFFull;  // eax/rax
+    state.gpr[1] = 5ull;           // ecx
+    state.gpr[2] = 10ull;          // edx
+    state.gpr[3] = 0ull;           // ebx
+    return state;
+  };
+
+  seven::CpuState jit_state = seed();
+  compiled->run(jit_state);
+
+  seven::CpuState interp_state = seed();
+  seven::Memory memory{};
+  seven::Executor executor{};
+  memory.map(kBase, 0x1000);
+  ASSERT_TRUE(memory.write(kBase, bytes.data(), bytes.size()));
+  const auto result = executor.run(interp_state, memory, instrs.size());
+  ASSERT_EQ(result.reason, seven::StopReason::execution_limit);
+
+  for (std::size_t i = 0; i < 4; ++i) {
+    EXPECT_EQ(jit_state.gpr[i], interp_state.gpr[i]) << "gpr[" << i << "]";
+  }
+  EXPECT_EQ(jit_state.rflags & kAluStatusFlagsMask, interp_state.rflags & kAluStatusFlagsMask);
+
+  // Hand-verified, not just interpreter-relative: eax->0 after step 1 makes every later value
+  // computable directly. ecx=5+0+1=6 (carry-in from step 1). ebx=0-1=0xFFFFFFFF (borrow).
+  // edx=10-0-1=9 (carry-in from step 3). rax=0+0x64+0=100, then 100-5-0=95 (both 64-bit steps see
+  // CF=0 carried in, since neither of the two isolating ops overflowed/borrowed at 32 bits).
+  EXPECT_EQ(static_cast<std::uint32_t>(jit_state.gpr[1]), 6u);   // ecx
+  EXPECT_EQ(static_cast<std::uint32_t>(jit_state.gpr[3]), 0xFFFFFFFFu);  // ebx
+  EXPECT_EQ(static_cast<std::uint32_t>(jit_state.gpr[2]), 9u);   // edx
+  EXPECT_EQ(jit_state.gpr[0], 95ull);                            // rax
+}
+
 TEST(KuberaJit, PartialPrefixStopsAtUnsupportedInstruction) {
   // add eax, ecx ; imul eax, ecx -- IMUL is unsupported in v1; the compiler must still compile
   // the supported prefix rather than fail outright.

@@ -62,7 +62,9 @@ bool resolve_gpr(Register reg, int& width, unsigned& index) {
   return false;
 }
 
-enum class AluOp { kAdd, kSub, kAnd, kOr, kXor, kCmp };
+// kAdc/kSbb read the guest's carry flag as an input in addition to writing one -- see the carry-in
+// seeding in the compile loop below, which only fires for these two ops.
+enum class AluOp { kAdd, kSub, kAnd, kOr, kXor, kCmp, kAdc, kSbb };
 enum class SrcKind { kRegister, kImmediate8, kImmediate32 };
 
 struct FormInfo {
@@ -145,6 +147,28 @@ bool classify(iced_x86::Code code, FormInfo& form) {
     case Code::CMP_RM64_IMM8: form = {AluOp::kCmp, 8, true, SrcKind::kImmediate8}; return true;
     case Code::CMP_EAX_IMM32: form = {AluOp::kCmp, 4, true, SrcKind::kImmediate32}; return true;
     case Code::CMP_RAX_IMM32: form = {AluOp::kCmp, 8, true, SrcKind::kImmediate32}; return true;
+
+    case Code::ADC_RM32_R32: form = {AluOp::kAdc, 4, true, SrcKind::kRegister}; return true;
+    case Code::ADC_RM64_R64: form = {AluOp::kAdc, 8, true, SrcKind::kRegister}; return true;
+    case Code::ADC_R32_RM32: form = {AluOp::kAdc, 4, false, SrcKind::kRegister}; return true;
+    case Code::ADC_R64_RM64: form = {AluOp::kAdc, 8, false, SrcKind::kRegister}; return true;
+    case Code::ADC_RM32_IMM32: form = {AluOp::kAdc, 4, true, SrcKind::kImmediate32}; return true;
+    case Code::ADC_RM64_IMM32: form = {AluOp::kAdc, 8, true, SrcKind::kImmediate32}; return true;
+    case Code::ADC_RM32_IMM8: form = {AluOp::kAdc, 4, true, SrcKind::kImmediate8}; return true;
+    case Code::ADC_RM64_IMM8: form = {AluOp::kAdc, 8, true, SrcKind::kImmediate8}; return true;
+    case Code::ADC_EAX_IMM32: form = {AluOp::kAdc, 4, true, SrcKind::kImmediate32}; return true;
+    case Code::ADC_RAX_IMM32: form = {AluOp::kAdc, 8, true, SrcKind::kImmediate32}; return true;
+
+    case Code::SBB_RM32_R32: form = {AluOp::kSbb, 4, true, SrcKind::kRegister}; return true;
+    case Code::SBB_RM64_R64: form = {AluOp::kSbb, 8, true, SrcKind::kRegister}; return true;
+    case Code::SBB_R32_RM32: form = {AluOp::kSbb, 4, false, SrcKind::kRegister}; return true;
+    case Code::SBB_R64_RM64: form = {AluOp::kSbb, 8, false, SrcKind::kRegister}; return true;
+    case Code::SBB_RM32_IMM32: form = {AluOp::kSbb, 4, true, SrcKind::kImmediate32}; return true;
+    case Code::SBB_RM64_IMM32: form = {AluOp::kSbb, 8, true, SrcKind::kImmediate32}; return true;
+    case Code::SBB_RM32_IMM8: form = {AluOp::kSbb, 4, true, SrcKind::kImmediate8}; return true;
+    case Code::SBB_RM64_IMM8: form = {AluOp::kSbb, 8, true, SrcKind::kImmediate8}; return true;
+    case Code::SBB_EAX_IMM32: form = {AluOp::kSbb, 4, true, SrcKind::kImmediate32}; return true;
+    case Code::SBB_RAX_IMM32: form = {AluOp::kSbb, 8, true, SrcKind::kImmediate32}; return true;
 
     default: return false;
   }
@@ -242,6 +266,16 @@ std::optional<CompiledBlock> BlockCompiler::compile(std::span<const iced_x86::In
 
     const auto dst_off = gpr_off + static_cast<int32_t>(instr.dst_index) * 8;
 
+    if (instr.op == AluOp::kAdc || instr.op == AluOp::kSbb) {
+      // ADC/SBB read the carry flag as an input, not just write one -- native EFLAGS.CF is
+      // whatever the host last left it as, so it has to be seeded from the guest's CF before the
+      // op. `bt` sets CF to the tested bit without touching any GPR, so this doesn't disturb
+      // anything the op itself needs. kFlagCF is bit 0 of rflags by construction (see types.hpp),
+      // the same bit `bt reg, 0` tests.
+      a.mov(scratch_rflags, asmjit::x86::qword_ptr(state, rflags_off));
+      a.bt(scratch_rflags, 0);
+    }
+
     if (instr.width == 8) {
       a.mov(scratch_dst, asmjit::x86::qword_ptr(state, dst_off));
       if (instr.src_is_register) {
@@ -254,6 +288,8 @@ std::optional<CompiledBlock> BlockCompiler::compile(std::span<const iced_x86::In
           case AluOp::kOr: a.or_(scratch_dst, scratch_src); break;
           case AluOp::kXor: a.xor_(scratch_dst, scratch_src); break;
           case AluOp::kCmp: a.cmp(scratch_dst, scratch_src); break;
+          case AluOp::kAdc: a.adc(scratch_dst, scratch_src); break;
+          case AluOp::kSbb: a.sbb(scratch_dst, scratch_src); break;
         }
       } else {
         const auto imm = asmjit::imm(instr.src_imm);
@@ -264,6 +300,8 @@ std::optional<CompiledBlock> BlockCompiler::compile(std::span<const iced_x86::In
           case AluOp::kOr: a.or_(scratch_dst, imm); break;
           case AluOp::kXor: a.xor_(scratch_dst, imm); break;
           case AluOp::kCmp: a.cmp(scratch_dst, imm); break;
+          case AluOp::kAdc: a.adc(scratch_dst, imm); break;
+          case AluOp::kSbb: a.sbb(scratch_dst, imm); break;
         }
       }
       if (instr.op != AluOp::kCmp) a.mov(asmjit::x86::qword_ptr(state, dst_off), scratch_dst);
@@ -281,6 +319,8 @@ std::optional<CompiledBlock> BlockCompiler::compile(std::span<const iced_x86::In
           case AluOp::kOr: a.or_(dst32, src32); break;
           case AluOp::kXor: a.xor_(dst32, src32); break;
           case AluOp::kCmp: a.cmp(dst32, src32); break;
+          case AluOp::kAdc: a.adc(dst32, src32); break;
+          case AluOp::kSbb: a.sbb(dst32, src32); break;
         }
       } else {
         const auto imm = asmjit::imm(instr.src_imm);
@@ -291,6 +331,8 @@ std::optional<CompiledBlock> BlockCompiler::compile(std::span<const iced_x86::In
           case AluOp::kOr: a.or_(dst32, imm); break;
           case AluOp::kXor: a.xor_(dst32, imm); break;
           case AluOp::kCmp: a.cmp(dst32, imm); break;
+          case AluOp::kAdc: a.adc(dst32, imm); break;
+          case AluOp::kSbb: a.sbb(dst32, imm); break;
         }
       }
       // A 32-bit destination write zero-extends into the full 64-bit register on real hardware --
