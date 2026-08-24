@@ -150,20 +150,33 @@ seven::ExecutionResult JitExecutor::run(seven::CpuState& state, seven::Memory& m
     }
 
     const auto run_result = it->second.block.run(state, memory);
-
-    std::uint64_t completed_bytes = 0;
-    for (std::size_t i = 0; i < run_result.instructions_completed; ++i) completed_bytes += it->second.instr_lengths[i];
-    state.rip = rip + completed_bytes;
     retired += run_result.instructions_completed;
 
     if (run_result.instructions_completed < it->second.instructions_covered) {
-      // A memory operand faulted partway through -- rip is left at the faulting instruction
-      // (matches Executor::step_impl, which only advances rip on the success path), and every
-      // earlier instruction's effects, including any flag write, are already committed.
+      // A memory operand -- including a CALL's push or a RET's pop -- faulted partway through.
+      // rip is left at the faulting instruction (matches Executor::step_impl, which only advances
+      // rip on the success path), and every earlier instruction's effects, including any flag
+      // write, are already committed. True regardless of whether this block ends in a branch: a
+      // fault here means the branch itself never got far enough to touch state.rip.
+      std::uint64_t completed_bytes = 0;
+      for (std::size_t i = 0; i < run_result.instructions_completed; ++i) completed_bytes += it->second.instr_lengths[i];
+      state.rip = rip + completed_bytes;
       const auto fault_index = run_result.instructions_completed;
       const seven::ExceptionInfo exception{seven::StopReason::page_fault, run_result.fault_address.value_or(0), 0};
       return seven::ExecutionResult{seven::StopReason::page_fault, static_cast<std::uint64_t>(retired), exception,
                                      it->second.instr_codes[fault_index]};
+    }
+
+    if (!it->second.block.ends_in_branch()) {
+      // Pure straight-line completion -- next rip is exactly the sum of every completed
+      // instruction's length. A branch-terminated block instead already wrote the correct next rip
+      // itself (the taken target, the return address for CALL/RET, or a not-taken Jcc's
+      // fallthrough) as its very last action -- trusting that directly, rather than recomputing it
+      // here, is what lets a hot loop's back-edge stay inside compiled code across repeated cache
+      // hits instead of round-tripping through the interpreter every pass.
+      std::uint64_t completed_bytes = 0;
+      for (std::size_t i = 0; i < run_result.instructions_completed; ++i) completed_bytes += it->second.instr_lengths[i];
+      state.rip = rip + completed_bytes;
     }
   }
 

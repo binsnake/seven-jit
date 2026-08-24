@@ -39,11 +39,21 @@ class CompiledBlock {
   };
 
   CompiledBlock() noexcept = default;
-  CompiledBlock(EntryFn entry, std::size_t instructions_compiled, std::shared_ptr<void> runtime_keepalive) noexcept
-      : entry_(entry), instructions_compiled_(instructions_compiled), runtime_keepalive_(std::move(runtime_keepalive)) {}
+  CompiledBlock(EntryFn entry, std::size_t instructions_compiled, bool ends_in_branch,
+                std::shared_ptr<void> runtime_keepalive) noexcept
+      : entry_(entry),
+        instructions_compiled_(instructions_compiled),
+        ends_in_branch_(ends_in_branch),
+        runtime_keepalive_(std::move(runtime_keepalive)) {}
 
   [[nodiscard]] bool valid() const noexcept { return entry_ != nullptr; }
   [[nodiscard]] std::size_t instructions_compiled() const noexcept { return instructions_compiled_; }
+  // True if the last compiled instruction is a direct near JMP/Jcc/CALL/RET. When it is, and
+  // run()'s RunResult reports full completion (no fault), the compiled code has already written
+  // the correct next `state.rip` itself (the branch target, or the not-taken fallthrough) --
+  // the caller must NOT also advance rip by summed instruction lengths the way it would for a
+  // pure straight-line block.
+  [[nodiscard]] bool ends_in_branch() const noexcept { return ends_in_branch_; }
 
   [[nodiscard]] RunResult run(seven::CpuState& state, seven::Memory& memory) const noexcept {
     std::uint64_t fault_address = 0;
@@ -57,6 +67,7 @@ class CompiledBlock {
  private:
   EntryFn entry_ = nullptr;
   std::size_t instructions_compiled_ = 0;
+  bool ends_in_branch_ = false;
   // Keeps the owning BlockCompiler's asmjit::JitRuntime (and thus this block's executable memory)
   // alive for as long as any CompiledBlock referencing it exists, without seven_jit's public
   // headers needing to include asmjit's.
@@ -70,7 +81,10 @@ class CompiledBlock {
 // widths only. Memory operands are restricted to base-register-plus-disp32 addressing -- no
 // SIB/index*scale, no RIP-relative, no absolute (no-base) addressing. At most one operand per
 // instruction can be memory (matches the actual x86 encodings: these forms never have two memory
-// operands). No control flow -- that's future work, not a soundness gap in what IS compiled.
+// operands). Direct near control flow: JMP/Jcc (all 16 conditions) and CALL/RET, rel8/rel32 forms
+// only -- no indirect JMP/CALL (register or memory target), no far forms, no JECXZ/JRCXZ/LOOP. A
+// branch is always the LAST instruction a compile() call emits; see ends_in_branch() below for how
+// the caller has to treat a branch-terminated block differently from a straight-line one.
 //
 // Correctness relies on seven::kFlag{CF,PF,AF,ZF,SF,OF} occupying the exact same bit positions as
 // real x86-64 EFLAGS (they do, see types.hpp) -- compiled code executes the REAL native

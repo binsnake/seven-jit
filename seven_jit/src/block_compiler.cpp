@@ -395,6 +395,87 @@ bool describe_shift(const iced_x86::Instruction& instr, DescribedShift& out) {
   return true;
 }
 
+// Direct near control flow only -- no indirect JMP/CALL (register or memory target), no far
+// forms, no JECXZ/JRCXZ/LOOP (not flag-based, would need a register-compare branch this compiler
+// doesn't emit anywhere else), no RETF/IRET (mode-switching). Always compiled as the LAST
+// instruction of a span: unlike every other instruction this compiler supports, a branch changes
+// where execution continues, and this compiler has no notion of stitching two compiled blocks
+// together directly -- it relies on JitExecutor's existing rip-keyed cache to pick up whatever
+// runs next, the same way it already picks up an interpreter-fallback tail. That's also exactly
+// why compute_flag_liveness needs no changes for this: the interpreter's own block-lifting logic
+// already stops lifting at any non-`FlowControl::NEXT` instruction (see executor.cpp), so a branch
+// is already the last instruction in any liveness-computed span, and it never writes a flag itself
+// -- there is no way for it to sit between an elided write and its covering instruction.
+enum class BranchKind { kJmp, kJcc, kCall, kRet };
+
+struct DescribedBranch {
+  BranchKind kind = BranchKind::kJmp;
+  asmjit::x86::CondCode cond = asmjit::x86::CondCode::kO;  // valid only for kJcc
+  std::uint64_t target = 0;       // valid for kJmp/kJcc/kCall -- a compile-time-constant near target
+  std::uint64_t fallthrough = 0;  // valid for kJcc (not-taken) and kCall (the pushed return address)
+  std::uint16_t ret_imm16 = 0;    // valid only for kRet -- extra bytes RET adds to rsp
+};
+
+// Hand-mapped from iced_x86::Code straight to the matching native asmjit::x86::CondCode, rather
+// than trusting iced's own instr.condition_code() helper -- this vendored fork's rflags-info layer
+// is a known-unreliable stub (see the iced_x86 rflags memory note), so anything past raw Code-based
+// decode gets the same "verify against seven's own source, don't trust iced's derived info"
+// treatment already applied everywhere else in this file. Long64 mode only, matching every other
+// addressing/width assumption already baked into this compiler -- REL8/REL32 forms both resolve to
+// the same absolute near_branch64() target, so there's no reason to distinguish them here.
+bool classify_branch(const iced_x86::Instruction& instr, DescribedBranch& out) {
+  using Code = iced_x86::Code;
+  using CC = asmjit::x86::CondCode;
+  out.fallthrough = instr.next_ip();
+
+  switch (instr.code()) {
+    case Code::JMP_REL8_64:
+    case Code::JMP_REL32_64:
+      out.kind = BranchKind::kJmp;
+      out.target = instr.near_branch64();
+      return true;
+    case Code::CALL_REL32_64:
+      out.kind = BranchKind::kCall;
+      out.target = instr.near_branch64();
+      return true;
+    case Code::RETNQ:
+      out.kind = BranchKind::kRet;
+      out.ret_imm16 = 0;
+      return true;
+    case Code::RETNQ_IMM16:
+      out.kind = BranchKind::kRet;
+      out.ret_imm16 = instr.immediate16();
+      return true;
+    default:
+      break;
+  }
+
+  struct JccEntry {
+    Code rel8;
+    Code rel32;
+    CC cond;
+  };
+  static constexpr JccEntry kJccTable[] = {
+      {Code::JO_REL8_64, Code::JO_REL32_64, CC::kO},    {Code::JNO_REL8_64, Code::JNO_REL32_64, CC::kNO},
+      {Code::JB_REL8_64, Code::JB_REL32_64, CC::kC},    {Code::JAE_REL8_64, Code::JAE_REL32_64, CC::kNC},
+      {Code::JE_REL8_64, Code::JE_REL32_64, CC::kZ},    {Code::JNE_REL8_64, Code::JNE_REL32_64, CC::kNZ},
+      {Code::JBE_REL8_64, Code::JBE_REL32_64, CC::kBE}, {Code::JA_REL8_64, Code::JA_REL32_64, CC::kNBE},
+      {Code::JS_REL8_64, Code::JS_REL32_64, CC::kS},    {Code::JNS_REL8_64, Code::JNS_REL32_64, CC::kNS},
+      {Code::JP_REL8_64, Code::JP_REL32_64, CC::kP},    {Code::JNP_REL8_64, Code::JNP_REL32_64, CC::kNP},
+      {Code::JL_REL8_64, Code::JL_REL32_64, CC::kL},    {Code::JGE_REL8_64, Code::JGE_REL32_64, CC::kGE},
+      {Code::JLE_REL8_64, Code::JLE_REL32_64, CC::kLE}, {Code::JG_REL8_64, Code::JG_REL32_64, CC::kG},
+  };
+  for (const auto& entry : kJccTable) {
+    if (instr.code() == entry.rel8 || instr.code() == entry.rel32) {
+      out.kind = BranchKind::kJcc;
+      out.cond = entry.cond;
+      out.target = instr.near_branch64();
+      return true;
+    }
+  }
+  return false;
+}
+
 // Thin trampolines around seven::Memory::read/write, called from compiled code. Their entire
 // purpose is presenting a plain 4-argument C-style ABI (memory, address, buffer, size) that raw
 // asmjit codegen can call directly -- Memory::read/write are non-static member functions with a
@@ -474,6 +555,8 @@ std::optional<CompiledBlock> BlockCompiler::compile(std::span<const iced_x86::In
 
   const auto gpr_off = static_cast<int32_t>(offsetof(seven::CpuState, gpr));
   const auto rflags_off = static_cast<int32_t>(offsetof(seven::CpuState, rflags));
+  const auto rip_off = static_cast<int32_t>(offsetof(seven::CpuState, rip));
+  const auto rsp_off = gpr_off + 4 * 8;  // state->gpr[4] == RSP
 
   // Computes mem_addr = state->gpr[base_index] + disp.
   const auto load_address = [&](const MemOperand& mem) {
@@ -504,6 +587,7 @@ std::optional<CompiledBlock> BlockCompiler::compile(std::span<const iced_x86::In
   };
 
   std::size_t compiled = 0;
+  bool ends_in_branch = false;
   for (std::size_t i = 0; i < instrs.size(); ++i) {
     DescribedInstr instr;
     if (describe(*instrs[i], instr)) {
@@ -723,6 +807,82 @@ std::optional<CompiledBlock> BlockCompiler::compile(std::span<const iced_x86::In
       continue;
     }
 
+    DescribedBranch branch;
+    if (classify_branch(*instrs[i], branch)) {
+      switch (branch.kind) {
+        case BranchKind::kJmp: {
+          a.mov(scratch_dst, asmjit::imm(branch.target));
+          a.mov(asmjit::x86::qword_ptr(state, rip_off), scratch_dst);
+          break;
+        }
+        case BranchKind::kJcc: {
+          // Same "hardware is the reference" trick this compiler already leans on for ALU flag
+          // WRITES, applied here to a branch DECISION instead: restore guest rflags into native
+          // EFLAGS and let the real hardware Jcc evaluate the SAME condition the interpreter's
+          // handle_code_Jxx_* functions test directly against ctx.state.rflags. Popping guest
+          // rflags bit-for-bit into native EFLAGS is safe here specifically because TF is
+          // guaranteed clear whenever compiled code runs at all -- JitExecutor checks
+          // jit_bypass_eligible() before every block dispatch, and nothing this compiler supports
+          // can set TF mid-block -- and every other bit POPFQ would otherwise touch (IF, reserved
+          // bits) is either forced or silently ignored by the CPU at ring 3 regardless of what's
+          // popped.
+          a.mov(scratch_rflags, asmjit::x86::qword_ptr(state, rflags_off));
+          a.push(scratch_rflags);
+          a.popfq();
+          const auto taken = a.new_label();
+          const auto done = a.new_label();
+          a.j(branch.cond, taken);
+          a.mov(scratch_dst, asmjit::imm(branch.fallthrough));
+          a.mov(asmjit::x86::qword_ptr(state, rip_off), scratch_dst);
+          a.jmp(done);
+          a.bind(taken);
+          a.mov(scratch_dst, asmjit::imm(branch.target));
+          a.mov(asmjit::x86::qword_ptr(state, rip_off), scratch_dst);
+          a.bind(done);
+          break;
+        }
+        case BranchKind::kCall: {
+          // Matches push_width's exact ordering (control_flow_internal.hpp): rsp is decremented
+          // and committed to state BEFORE the write is attempted, so a failed push still leaves
+          // rsp decremented on the fault path below -- emit_mem_call's fault branch jumps straight
+          // to the shared epilogue -- exactly like the interpreter's push_width does on a failed
+          // write_memory_checked.
+          a.mov(mem_addr, asmjit::x86::qword_ptr(state, rsp_off));
+          a.sub(mem_addr, asmjit::imm(8));
+          a.mov(asmjit::x86::qword_ptr(state, rsp_off), mem_addr);
+          a.mov(scratch_dst, asmjit::imm(branch.fallthrough));
+          a.mov(asmjit::x86::qword_ptr(asmjit::x86::rsp, kScratchSlotOffset), scratch_dst);
+          emit_mem_call(reinterpret_cast<void*>(&seven_jit_mem_write), 8, i);
+          a.mov(scratch_dst, asmjit::imm(branch.target));
+          a.mov(asmjit::x86::qword_ptr(state, rip_off), scratch_dst);
+          break;
+        }
+        case BranchKind::kRet: {
+          // Matches pop_width's exact ordering: the read happens against the CURRENT rsp, and rsp
+          // only advances after that read succeeds -- a failed pop leaves rsp untouched on the
+          // fault path below, exactly like the interpreter's pop_width returning early before
+          // ever touching gpr[4].
+          a.mov(mem_addr, asmjit::x86::qword_ptr(state, rsp_off));
+          emit_mem_call(reinterpret_cast<void*>(&seven_jit_mem_read), 8, i);
+          a.mov(scratch_dst, asmjit::x86::qword_ptr(asmjit::x86::rsp, kScratchSlotOffset));
+          a.mov(asmjit::x86::qword_ptr(state, rip_off), scratch_dst);
+          a.add(mem_addr, asmjit::imm(8 + branch.ret_imm16));
+          a.mov(asmjit::x86::qword_ptr(state, rsp_off), mem_addr);
+          break;
+        }
+      }
+
+      // A branch is always the last instruction this compile() call emits -- this compiler has no
+      // notion of stitching what comes after it (the fallthrough, the taken target, the return
+      // address) into the SAME native function; see classify_branch's doc comment. state->rip is
+      // already correct at this point (set above on every path that reaches here), so the trailer
+      // below just needs to report full completion and fall into the ordinary epilogue -- no
+      // rip recomputation from instruction lengths, unlike a pure straight-line block.
+      ++compiled;
+      ends_in_branch = true;
+      break;
+    }
+
     break;
   }
 
@@ -736,7 +896,7 @@ std::optional<CompiledBlock> BlockCompiler::compile(std::span<const iced_x86::In
   const asmjit::Error err = impl_->rt->add(&fn, &code);
   if (err != asmjit::kErrorOk || fn == nullptr) return std::nullopt;
 
-  return CompiledBlock(fn, compiled, std::shared_ptr<void>(impl_->rt));
+  return CompiledBlock(fn, compiled, ends_in_branch, std::shared_ptr<void>(impl_->rt));
 }
 
 }  // namespace seven_jit

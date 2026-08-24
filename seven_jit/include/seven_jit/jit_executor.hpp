@@ -37,6 +37,13 @@ namespace seven_jit {
 // write's cover could be an interpreter-fallback instruction that never gets a chance to run if
 // the caller's instruction budget happens to run out right after the compiled prefix, the same
 // soundness gap Phase 1 hit for the plain interpreter.
+//
+// A compiled block that ends in a direct near JMP/Jcc/CALL/RET (see BlockCompiler) writes the
+// correct next state.rip itself as its last action -- run() trusts that directly instead of
+// summing instruction lengths (CompiledBlock::ends_in_branch()) whenever the block fully
+// completes. This is what lets a hot loop's back edge land back on an already-cached compiled
+// block on the very next cache lookup, staying in native code across iterations instead of
+// dropping to the interpreter for the branch every single pass.
 class JitExecutor {
  public:
   JitExecutor();

@@ -211,3 +211,93 @@ TEST(KuberaJitExecutor, MemoryFaultMidBlockMatchesInterpreterAddressRetiredCount
 
   EXPECT_GT(jit_executor.cache_size(), 0u);
 }
+
+TEST(KuberaJitExecutor, TightLoopStaysInCompiledCodeAcrossIterations) {
+  // sub ecx, 1 ; jne loop_start -- a classic decrement-and-branch loop. Both instructions lift and
+  // compile as ONE block (the interpreter's own lifter already stops right after a branch, so
+  // BlockCompiler never sees a reason to split them), so once compiled, every pass through the
+  // loop -- including the back edge -- runs as a single native call; JitExecutor's cache lookup on
+  // the next rip (kBase, written directly by the compiled JNE) hits the SAME entry every time.
+  // This is the actual payoff of control-flow support: a hot loop stays resident in compiled code
+  // instead of dropping to the interpreter for the branch every single pass.
+  const std::vector<std::uint8_t> bytes = {
+      0x83, 0xE9, 0x01,  // sub ecx, 1
+      0x75, 0xFB,        // jne loop_start (rel8 = -5, back to the sub)
+  };
+  constexpr std::uint32_t kIterations = 1000;
+
+  seven::Memory jit_memory{};
+  jit_memory.map(kBase, 0x1000);
+  ASSERT_TRUE(jit_memory.write(kBase, bytes.data(), bytes.size()));
+  seven::CpuState jit_state = seed_state();
+  jit_state.gpr[1] = kIterations;  // ecx
+  seven_jit::JitExecutor jit_executor;
+  const auto jit_result = jit_executor.run(jit_state, jit_memory, kIterations * 2);
+  ASSERT_EQ(jit_result.reason, seven::StopReason::execution_limit);
+
+  seven::Memory interp_memory{};
+  interp_memory.map(kBase, 0x1000);
+  ASSERT_TRUE(interp_memory.write(kBase, bytes.data(), bytes.size()));
+  seven::CpuState interp_state = seed_state();
+  interp_state.gpr[1] = kIterations;
+  seven::Executor interpreter{};
+  const auto interp_result = interpreter.run(interp_state, interp_memory, kIterations * 2);
+  ASSERT_EQ(interp_result.reason, seven::StopReason::execution_limit);
+
+  EXPECT_EQ(static_cast<std::uint32_t>(jit_state.gpr[1]), 0u);
+  EXPECT_EQ(jit_state.gpr[1], interp_state.gpr[1]);
+  EXPECT_EQ(jit_state.rip, interp_state.rip);
+  // The last jne (ecx just hit 0) is not taken, so both land on the fallthrough after it, not the
+  // loop head -- confirms the not-taken path's rip write is exercised too, not just the back edge.
+  EXPECT_EQ(jit_state.rip, kBase + bytes.size());
+
+  EXPECT_EQ(jit_executor.cache_size(), 1u) << "the whole loop body must stay a single cached block";
+}
+
+TEST(KuberaJitExecutor, CallJumpsToCalleeAndRetReturnsToCallerAcrossSeparateCacheEntries) {
+  // call callee ; add eax, ecx ; int3 (never reached -- just a clean lift boundary)
+  // callee: add eax, ebx ; ret
+  // Exercises the "block graph via cache" idea end to end: CALL and the caller's post-call
+  // instruction land in one cache entry, callee's add+ret land in another, and RET's popped
+  // target correctly routes JitExecutor's next cache lookup back to the caller's entry -- all
+  // through the ordinary rip-keyed cache, no linking between compiled blocks at all.
+  constexpr std::uint64_t kCallee = kBase + 0x100;
+  const std::vector<std::uint8_t> caller_bytes = {
+      0xE8, 0xFB, 0x00, 0x00, 0x00,  // call kCallee (disp32 = kCallee - (kBase+5))
+      0x01, 0xC8,                    // add eax, ecx
+      0xCC,                          // int3 -- never executed, just stops the lifter cleanly
+  };
+  const std::vector<std::uint8_t> callee_bytes = {
+      0x01, 0xD8,  // add eax, ebx
+      0xC3,        // ret
+  };
+  constexpr std::uint64_t kStack2 = 0x6000;
+
+  seven::Memory jit_memory{};
+  jit_memory.map(kBase, 0x1000);
+  ASSERT_TRUE(jit_memory.write(kBase, caller_bytes.data(), caller_bytes.size()));
+  ASSERT_TRUE(jit_memory.write(kCallee, callee_bytes.data(), callee_bytes.size()));
+  jit_memory.map(kStack2 - 0x1000, 0x2000);
+  seven::CpuState jit_state = seed_state();
+  jit_state.gpr[4] = kStack2;
+  seven_jit::JitExecutor jit_executor;
+  const auto jit_result = jit_executor.run(jit_state, jit_memory, 4);
+  ASSERT_EQ(jit_result.reason, seven::StopReason::execution_limit);
+  EXPECT_EQ(jit_executor.cache_size(), 3u) << "caller-before-call, callee, caller-after-return";
+
+  seven::Memory interp_memory{};
+  interp_memory.map(kBase, 0x1000);
+  ASSERT_TRUE(interp_memory.write(kBase, caller_bytes.data(), caller_bytes.size()));
+  ASSERT_TRUE(interp_memory.write(kCallee, callee_bytes.data(), callee_bytes.size()));
+  interp_memory.map(kStack2 - 0x1000, 0x2000);
+  seven::CpuState interp_state = seed_state();
+  interp_state.gpr[4] = kStack2;
+  seven::Executor interpreter{};
+  const auto interp_result = interpreter.run(interp_state, interp_memory, 4);
+  ASSERT_EQ(interp_result.reason, seven::StopReason::execution_limit);
+
+  EXPECT_EQ(jit_state.gpr[0], interp_state.gpr[0]) << "eax";
+  EXPECT_EQ(jit_state.gpr[4], interp_state.gpr[4]) << "rsp back to its pre-call value";
+  EXPECT_EQ(jit_state.gpr[4], kStack2) << "rsp back to its pre-call value";
+  EXPECT_EQ(jit_state.rip, interp_state.rip);
+}

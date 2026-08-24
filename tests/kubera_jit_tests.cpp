@@ -541,3 +541,239 @@ TEST(KuberaJit, DeadFlagWriteIsElidedButLiveOneIsNotObservablyWrong) {
   EXPECT_EQ(jit_state.gpr[0], interp_state.gpr[0]);
   EXPECT_EQ(jit_state.rflags & kAluStatusFlagsMask, interp_state.rflags & kAluStatusFlagsMask);
 }
+
+TEST(KuberaJit, AllSixteenJccConditionsMatchInterpreter) {
+  // Every Jcc rel8 form encodes as 0x70+cc, disp8 (a well-known, regular x86 encoding) -- looping
+  // over the opcode byte directly, rather than hand-assembling all 16 mnemonics, gets full
+  // coverage without needing 16 separately-verified byte sequences. For each condition, tries a
+  // handful of rflags patterns chosen to exercise both taken and not-taken outcomes, including
+  // SF!=OF and SF==OF for the signed conditions (L/GE/LE/G) specifically -- the pure "any flag
+  // present" patterns alone would never distinguish those two states. Every case is checked
+  // against the interpreter's own handle_code_Jxx_* behavior, not a hand-derived truth table --
+  // this is really testing the popfq-then-native-Jcc mapping in classify_branch, not the x86
+  // condition semantics themselves.
+  const std::vector<std::uint64_t> flag_patterns = {
+      0,
+      kAluStatusFlagsMask,
+      seven::kFlagZF,
+      seven::kFlagCF,
+      seven::kFlagSF,
+      seven::kFlagOF,
+      seven::kFlagSF | seven::kFlagOF,
+      seven::kFlagPF,
+  };
+
+  for (unsigned opcode = 0x70; opcode <= 0x7F; ++opcode) {
+    for (const auto flags : flag_patterns) {
+      const std::vector<std::uint8_t> bytes = {static_cast<std::uint8_t>(opcode), 0x10};
+      const auto instrs = decode_all(bytes);
+      ASSERT_EQ(instrs.size(), 1u) << "opcode 0x" << std::hex << opcode;
+
+      std::vector<const iced_x86::Instruction*> instr_ptrs;
+      std::vector<std::uint64_t> dead_masks;
+      liveness_for(instrs, instr_ptrs, dead_masks);
+
+      seven_jit::BlockCompiler compiler;
+      const auto compiled = compiler.compile(instr_ptrs, dead_masks);
+      ASSERT_TRUE(compiled.has_value()) << "opcode 0x" << std::hex << opcode;
+      EXPECT_TRUE(compiled->ends_in_branch());
+
+      seven::CpuState jit_state = seed_state();
+      jit_state.rflags = (jit_state.rflags & ~kAluStatusFlagsMask) | flags;
+      seven::Memory jit_memory{};
+      const auto jit_result = compiled->run(jit_state, jit_memory);
+      EXPECT_EQ(jit_result.instructions_completed, 1u);
+
+      seven::CpuState interp_state = seed_state();
+      interp_state.rflags = (interp_state.rflags & ~kAluStatusFlagsMask) | flags;
+      seven::Memory memory{};
+      seven::Executor executor{};
+      memory.map(kBase, 0x1000);
+      ASSERT_TRUE(memory.write(kBase, bytes.data(), bytes.size()));
+      const auto step_result = executor.step(interp_state, memory);
+      ASSERT_EQ(step_result.reason, seven::StopReason::none);
+
+      EXPECT_EQ(jit_state.rip, interp_state.rip) << "opcode 0x" << std::hex << opcode << " flags 0x" << flags;
+      EXPECT_EQ(jit_state.rflags, interp_state.rflags) << "Jcc must never write flags";
+    }
+  }
+}
+
+TEST(KuberaJit, JmpForwardSetsRipDirectlyAndMatchesInterpreter) {
+  const std::vector<std::uint8_t> bytes = {
+      0x01, 0xC8,  // add eax, ecx
+      0xEB, 0x05,  // jmp +5
+  };
+  const auto instrs = decode_all(bytes);
+  ASSERT_EQ(instrs.size(), 2u);
+  const std::uint64_t expected_target = instrs[1].near_branch64();
+
+  std::vector<const iced_x86::Instruction*> instr_ptrs;
+  std::vector<std::uint64_t> dead_masks;
+  liveness_for(instrs, instr_ptrs, dead_masks);
+
+  seven_jit::BlockCompiler compiler;
+  const auto compiled = compiler.compile(instr_ptrs, dead_masks);
+  ASSERT_TRUE(compiled.has_value());
+  EXPECT_EQ(compiled->instructions_compiled(), 2u);
+  EXPECT_TRUE(compiled->ends_in_branch());
+
+  seven::CpuState jit_state = seed_state();
+  seven::Memory jit_memory{};
+  const auto jit_result = compiled->run(jit_state, jit_memory);
+  EXPECT_EQ(jit_result.instructions_completed, 2u);
+  EXPECT_EQ(jit_state.rip, expected_target);
+
+  seven::CpuState interp_state = seed_state();
+  seven::Memory memory{};
+  seven::Executor executor{};
+  memory.map(kBase, 0x1000);
+  ASSERT_TRUE(memory.write(kBase, bytes.data(), bytes.size()));
+  const auto result = executor.run(interp_state, memory, instrs.size());
+  ASSERT_EQ(result.reason, seven::StopReason::execution_limit);
+
+  EXPECT_EQ(jit_state.gpr[0], interp_state.gpr[0]);
+  EXPECT_EQ(jit_state.rip, interp_state.rip);
+}
+
+TEST(KuberaJit, CallPushesReturnAddressAndSetsRip) {
+  // call rel32=0 -- targets the very next byte after itself, so the pushed return address and the
+  // jump target are the same value. Sidesteps hand-computing rel32 displacement arithmetic; the
+  // test still asserts near_branch64()/next_ip() actually agree rather than assuming it.
+  const std::vector<std::uint8_t> bytes = {0xE8, 0x00, 0x00, 0x00, 0x00};
+  const auto instrs = decode_all(bytes);
+  ASSERT_EQ(instrs.size(), 1u);
+  const std::uint64_t expected_target = instrs[0].near_branch64();
+  const std::uint64_t expected_return = instrs[0].next_ip();
+  ASSERT_EQ(expected_target, expected_return);
+
+  std::vector<const iced_x86::Instruction*> instr_ptrs;
+  std::vector<std::uint64_t> dead_masks;
+  liveness_for(instrs, instr_ptrs, dead_masks);
+
+  seven_jit::BlockCompiler compiler;
+  const auto compiled = compiler.compile(instr_ptrs, dead_masks);
+  ASSERT_TRUE(compiled.has_value());
+  EXPECT_EQ(compiled->instructions_compiled(), 1u);
+  EXPECT_TRUE(compiled->ends_in_branch());
+
+  constexpr std::uint64_t kStack = 0x4000;
+  seven::CpuState jit_state = seed_state();
+  jit_state.gpr[4] = kStack;  // rsp
+  seven::Memory jit_memory{};
+  jit_memory.map(kStack - 0x1000, 0x2000);
+  const auto jit_result = compiled->run(jit_state, jit_memory);
+  EXPECT_EQ(jit_result.instructions_completed, 1u);
+  EXPECT_EQ(jit_state.rip, expected_target);
+  EXPECT_EQ(jit_state.gpr[4], kStack - 8);
+
+  std::uint64_t jit_pushed = 0;
+  ASSERT_TRUE(jit_memory.read(kStack - 8, &jit_pushed, sizeof(jit_pushed)));
+  EXPECT_EQ(jit_pushed, expected_return);
+
+  seven::CpuState interp_state = seed_state();
+  interp_state.gpr[4] = kStack;
+  seven::Memory memory{};
+  seven::Executor executor{};
+  memory.map(kBase, 0x1000);
+  ASSERT_TRUE(memory.write(kBase, bytes.data(), bytes.size()));
+  memory.map(kStack - 0x1000, 0x2000);
+  const auto step_result = executor.step(interp_state, memory);
+  ASSERT_EQ(step_result.reason, seven::StopReason::none);
+
+  EXPECT_EQ(jit_state.rip, interp_state.rip);
+  EXPECT_EQ(jit_state.gpr[4], interp_state.gpr[4]);
+  std::uint64_t interp_pushed = 0;
+  ASSERT_TRUE(memory.read(kStack - 8, &interp_pushed, sizeof(interp_pushed)));
+  EXPECT_EQ(jit_pushed, interp_pushed);
+}
+
+TEST(KuberaJit, RetPopsReturnAddressAndSetsRip) {
+  const std::vector<std::uint8_t> bytes = {0xC3};  // ret
+  const auto instrs = decode_all(bytes);
+  ASSERT_EQ(instrs.size(), 1u);
+
+  std::vector<const iced_x86::Instruction*> instr_ptrs;
+  std::vector<std::uint64_t> dead_masks;
+  liveness_for(instrs, instr_ptrs, dead_masks);
+
+  seven_jit::BlockCompiler compiler;
+  const auto compiled = compiler.compile(instr_ptrs, dead_masks);
+  ASSERT_TRUE(compiled.has_value());
+  EXPECT_EQ(compiled->instructions_compiled(), 1u);
+  EXPECT_TRUE(compiled->ends_in_branch());
+
+  constexpr std::uint64_t kStack = 0x4000;
+  constexpr std::uint64_t kReturnAddress = 0x7FF6'1234'5678ull;
+  seven::CpuState jit_state = seed_state();
+  jit_state.gpr[4] = kStack;
+  seven::Memory jit_memory{};
+  jit_memory.map(kStack - 0x1000, 0x2000);
+  ASSERT_TRUE(jit_memory.write(kStack, &kReturnAddress, sizeof(kReturnAddress)));
+  const auto jit_result = compiled->run(jit_state, jit_memory);
+  EXPECT_EQ(jit_result.instructions_completed, 1u);
+  EXPECT_EQ(jit_state.rip, kReturnAddress);
+  EXPECT_EQ(jit_state.gpr[4], kStack + 8);
+
+  seven::CpuState interp_state = seed_state();
+  interp_state.gpr[4] = kStack;
+  seven::Memory memory{};
+  seven::Executor executor{};
+  memory.map(kBase, 0x1000);
+  ASSERT_TRUE(memory.write(kBase, bytes.data(), bytes.size()));
+  memory.map(kStack - 0x1000, 0x2000);
+  ASSERT_TRUE(memory.write(kStack, &kReturnAddress, sizeof(kReturnAddress)));
+  const auto step_result = executor.step(interp_state, memory);
+  ASSERT_EQ(step_result.reason, seven::StopReason::none);
+
+  EXPECT_EQ(jit_state.rip, interp_state.rip);
+  EXPECT_EQ(jit_state.gpr[4], interp_state.gpr[4]);
+}
+
+TEST(KuberaJit, CallFaultsOnUnmappedStackAndReportsAddress) {
+  // push_width decrements rsp BEFORE attempting the write, so the faulting address is rsp-8, not
+  // rsp itself -- matches the interpreter's own push_width ordering exactly.
+  const std::vector<std::uint8_t> bytes = {0xE8, 0x00, 0x00, 0x00, 0x00};
+  const auto instrs = decode_all(bytes);
+  ASSERT_EQ(instrs.size(), 1u);
+
+  std::vector<const iced_x86::Instruction*> instr_ptrs;
+  std::vector<std::uint64_t> dead_masks;
+  liveness_for(instrs, instr_ptrs, dead_masks);
+
+  seven_jit::BlockCompiler compiler;
+  const auto compiled = compiler.compile(instr_ptrs, dead_masks);
+  ASSERT_TRUE(compiled.has_value());
+
+  constexpr std::uint64_t kUnmappedStack = 0x9000;
+  seven::CpuState jit_state = seed_state();
+  jit_state.gpr[4] = kUnmappedStack;
+  seven::Memory jit_memory{};  // nothing mapped
+  const auto jit_result = compiled->run(jit_state, jit_memory);
+  ASSERT_EQ(jit_result.instructions_completed, 0u);
+  ASSERT_TRUE(jit_result.fault_address.has_value());
+  EXPECT_EQ(*jit_result.fault_address, kUnmappedStack - 8);
+}
+
+TEST(KuberaJit, RetFaultsOnUnmappedStackAndReportsAddress) {
+  const std::vector<std::uint8_t> bytes = {0xC3};  // ret
+  const auto instrs = decode_all(bytes);
+  ASSERT_EQ(instrs.size(), 1u);
+
+  std::vector<const iced_x86::Instruction*> instr_ptrs;
+  std::vector<std::uint64_t> dead_masks;
+  liveness_for(instrs, instr_ptrs, dead_masks);
+
+  seven_jit::BlockCompiler compiler;
+  const auto compiled = compiler.compile(instr_ptrs, dead_masks);
+  ASSERT_TRUE(compiled.has_value());
+
+  constexpr std::uint64_t kUnmappedStack = 0x9000;
+  seven::CpuState jit_state = seed_state();
+  jit_state.gpr[4] = kUnmappedStack;
+  seven::Memory jit_memory{};  // nothing mapped
+  const auto jit_result = compiled->run(jit_state, jit_memory);
+  ASSERT_EQ(jit_result.instructions_completed, 0u);
+  ASSERT_TRUE(jit_result.fault_address.has_value());
+  EXPECT_EQ(*jit_result.fault_address, kUnmappedStack);
+}
