@@ -594,11 +594,46 @@ bool touches_vector_register(const iced_x86::Instruction& instr) {
   return false;
 }
 
+// Instructions whose handler can return a non-none StopReason for a reason OTHER than a checked
+// memory access failing. can_fault() doesn't cover these -- no memory operand is involved -- but
+// seven_jit_callout below has no way to tell "the handler legitimately wants to stop" apart from
+// "this instruction isn't really supported": CompiledBlock's ABI only has room for full success or
+// a stop-with-address that always gets reported as unsupported_instruction. Routing HLT through
+// the callout bridge without this exclusion was a real bug, found by a benchmark whose loop body
+// ended in HLT: HLT's own StopReason::halted got silently replaced with unsupported_instruction.
+// UD0/UD1/UD2 have the exact same shape (unconditionally raise #UD -- and UD2 specifically is a
+// pattern real compilers emit as a deliberate "unreachable" marker, not just a theoretical case).
+// RSM and XSETBV are the same shape too, hand-verified against their handler source alongside the
+// others, though both are privileged instructions unlikely to appear in normal user-mode code.
+// This is not a claim that every handler in seven_core has been audited for this -- most of the
+// rest that can return a non-none result do so only through a memory-fault path can_fault()
+// already excludes -- just that these specific ones are confirmed and closed.
+bool terminates_outside_memory_fault(iced_x86::Code code) {
+  using Code = iced_x86::Code;
+  switch (code) {
+    case Code::HLT:
+    case Code::UD0:
+    case Code::UD0_R16_RM16:
+    case Code::UD0_R32_RM32:
+    case Code::UD0_R64_RM64:
+    case Code::UD1_R16_RM16:
+    case Code::UD1_R32_RM32:
+    case Code::UD1_R64_RM64:
+    case Code::UD2:
+    case Code::RSM:
+    case Code::XSETBV:
+      return true;
+    default:
+      return false;
+  }
+}
+
 // Eligible for the callout bridge below: no control-flow change (rules out CALL/RET/JMP/Jcc/LOOP/
 // JECXZ/INT/IRET -- all their next-rip semantics, which this bridge doesn't replicate), not a
 // trap-kind instruction (SYSCALL/CPUID/RDTSC/RDTSCP/INT* -- those need trap-hook dispatch, not
-// this), no SIMD register operand (see touches_vector_register), and can't fault. That last one is
-// what actually matters for flag-liveness soundness: can_fault() is the same classifier
+// this), no SIMD register operand (see touches_vector_register), can't fault, and can't terminate
+// through some other, non-fault path either (see terminates_outside_memory_fault). The can't-fault
+// check is what actually matters for flag-liveness soundness: can_fault() is the same classifier
 // compute_flag_liveness uses to force an earlier flag write to stay live across anything that
 // might fault before its "cover" runs -- an instruction this bridge routes through
 // dispatch_handler() is no different from one BlockCompiler compiles directly, so it needs the
@@ -608,6 +643,7 @@ bool classify_callout(const iced_x86::Instruction& instr) {
   if (seven::Executor::is_trap_instruction(instr.code())) return false;
   if (touches_vector_register(instr)) return false;
   if (seven::can_fault(instr)) return false;
+  if (terminates_outside_memory_fault(instr.code())) return false;
   return true;
 }
 

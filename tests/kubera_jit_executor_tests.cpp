@@ -430,3 +430,72 @@ TEST(KuberaJitExecutor, IndirectCallThroughRegisterJumpsToCalleeAndRetReturnsToC
   EXPECT_EQ(jit_state.gpr[4], kStack2) << "rsp back to its pre-call value";
   EXPECT_EQ(jit_state.rip, interp_state.rip);
 }
+
+TEST(KuberaJitExecutor, HltReachedViaCalloutEligiblePathReportsHaltedNotUnsupported) {
+  // add eax, ecx (native codegen) then hlt. HLT has no memory operand and flow_control() reports
+  // NEXT for it, so without terminates_outside_memory_fault() excluding it, classify_callout would
+  // accept it -- and the callout trampoline has no way to tell HLT's legitimate StopReason::halted
+  // apart from a failed callout, so it used to silently report unsupported_instruction instead.
+  // With the exclusion in place, HLT can't join a compiled block or a callout at all: "add" compiles
+  // as its own one-instruction block, and hlt becomes a second cache entry whose compile_at() finds
+  // nothing compilable (instructions_covered == 0), so JitExecutor falls straight through to a plain
+  // interpreter step for it -- which is exactly what lets the real handler's StopReason surface
+  // untranslated.
+  const std::vector<std::uint8_t> bytes = {
+      0x01, 0xC8,  // add eax, ecx
+      0xF4,        // hlt
+  };
+  seven::Memory memory{};
+  memory.map(kBase, 0x1000);
+  ASSERT_TRUE(memory.write(kBase, bytes.data(), bytes.size()));
+
+  seven::CpuState state = seed_state();
+  seven_jit::JitExecutor jit_executor;
+  const auto result = jit_executor.run(state, memory, 2);
+  ASSERT_EQ(result.reason, seven::StopReason::halted);
+  EXPECT_EQ(jit_executor.compile_count(), 2u) << "add's block, then hlt's uncompilable-fallback marker";
+  EXPECT_EQ(jit_executor.cache_size(), 2u);
+
+  seven::CpuState interp_state = seed_state();
+  seven::Memory interp_memory{};
+  interp_memory.map(kBase, 0x1000);
+  ASSERT_TRUE(interp_memory.write(kBase, bytes.data(), bytes.size()));
+  seven::Executor interpreter{};
+  const auto interp_result = interpreter.run(interp_state, interp_memory, 2);
+  ASSERT_EQ(interp_result.reason, seven::StopReason::halted);
+
+  EXPECT_EQ(state.rip, interp_state.rip);
+  EXPECT_EQ(result.retired, interp_result.retired);
+  EXPECT_EQ(static_cast<std::uint32_t>(state.gpr[0]), static_cast<std::uint32_t>(interp_state.gpr[0]));
+}
+
+TEST(KuberaJitExecutor, Ud2ReachedViaCalloutEligiblePathReportsInvalidOpcodeNotUnsupported) {
+  // Same shape as the HLT case above, but for UD2 -- the pattern real compilers actually emit as a
+  // deliberate "unreachable" marker, so this is the member of the terminates_outside_memory_fault
+  // class most likely to show up in real code rather than only in a hand-built test.
+  const std::vector<std::uint8_t> bytes = {
+      0x01, 0xC8,  // add eax, ecx
+      0x0F, 0x0B,  // ud2
+  };
+  seven::Memory memory{};
+  memory.map(kBase, 0x1000);
+  ASSERT_TRUE(memory.write(kBase, bytes.data(), bytes.size()));
+
+  seven::CpuState state = seed_state();
+  seven_jit::JitExecutor jit_executor;
+  const auto result = jit_executor.run(state, memory, 2);
+  ASSERT_EQ(result.reason, seven::StopReason::invalid_opcode);
+  EXPECT_EQ(jit_executor.compile_count(), 2u) << "add's block, then ud2's uncompilable-fallback marker";
+  EXPECT_EQ(jit_executor.cache_size(), 2u);
+
+  seven::CpuState interp_state = seed_state();
+  seven::Memory interp_memory{};
+  interp_memory.map(kBase, 0x1000);
+  ASSERT_TRUE(interp_memory.write(kBase, bytes.data(), bytes.size()));
+  seven::Executor interpreter{};
+  const auto interp_result = interpreter.run(interp_state, interp_memory, 2);
+  ASSERT_EQ(interp_result.reason, seven::StopReason::invalid_opcode);
+
+  EXPECT_EQ(state.rip, interp_state.rip);
+  EXPECT_EQ(result.retired, interp_result.retired);
+}
