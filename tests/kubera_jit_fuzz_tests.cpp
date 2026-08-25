@@ -303,7 +303,7 @@ void map_fuzz_regions(seven::Memory& memory) {
 }
 
 constexpr std::uint64_t kDefaultSeed = 0xC0FFEE'1234ull;
-constexpr int kTrials = 2000;
+constexpr int kTrials = 100000;
 constexpr int kMinChainLength = 1;
 constexpr int kMaxChainLength = 8;
 
