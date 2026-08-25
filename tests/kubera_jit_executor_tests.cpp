@@ -499,3 +499,48 @@ TEST(KuberaJitExecutor, Ud2ReachedViaCalloutEligiblePathReportsInvalidOpcodeNotU
   EXPECT_EQ(state.rip, interp_state.rip);
   EXPECT_EQ(result.retired, interp_result.retired);
 }
+
+TEST(KuberaJitExecutor, PushPopPrologueEpilogueShapeCompilesAsOneResidentBlock) {
+  // push rbx ; add eax, ecx ; pop rbx -- the exact shape a real non-leaf function's prologue/
+  // epilogue takes around its body. Before PUSH/POP had native codegen, PUSH wasn't even
+  // callout-eligible (can_fault() flags it, same as CALL/RET), so this would have permanently
+  // fragmented into three cache entries on every single visit. Proves it's now one block, stays
+  // cached, and matches the interpreter.
+  const std::vector<std::uint8_t> bytes = {
+      0x53,        // push rbx
+      0x01, 0xC8,  // add eax, ecx
+      0x5B,        // pop rbx
+  };
+  seven::Memory memory{};
+  memory.map(kBase, 0x1000);
+  ASSERT_TRUE(memory.write(kBase, bytes.data(), bytes.size()));
+  memory.map(kStackTop - 0x1000, 0x2000);
+
+  seven::CpuState state = seed_state();
+  seven_jit::JitExecutor jit_executor;
+  for (int i = 0; i < 10; ++i) {
+    state.rip = kBase;
+    const auto result = jit_executor.run(state, memory, 3);
+    ASSERT_EQ(result.reason, seven::StopReason::execution_limit);
+  }
+  EXPECT_EQ(jit_executor.cache_size(), 1u);
+  EXPECT_EQ(jit_executor.compile_count(), 1u);
+
+  seven::CpuState interp_state = seed_state();
+  seven::Memory interp_memory{};
+  interp_memory.map(kBase, 0x1000);
+  ASSERT_TRUE(interp_memory.write(kBase, bytes.data(), bytes.size()));
+  interp_memory.map(kStackTop - 0x1000, 0x2000);
+  seven::Executor interpreter{};
+  for (int i = 0; i < 10; ++i) {
+    interp_state.rip = kBase;
+    const auto result = interpreter.run(interp_state, interp_memory, 3);
+    ASSERT_EQ(result.reason, seven::StopReason::execution_limit);
+  }
+
+  for (std::size_t i = 0; i < 8; ++i) {
+    EXPECT_EQ(state.gpr[i], interp_state.gpr[i]) << "gpr[" << i << "]";
+  }
+  EXPECT_EQ(state.gpr[4], kStackTop) << "rsp restored to its pre-push value after the matching pop";
+  EXPECT_EQ(state.rflags & kAluStatusFlagsMask, interp_state.rflags & kAluStatusFlagsMask);
+}

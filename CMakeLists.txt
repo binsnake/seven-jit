@@ -221,6 +221,7 @@ add_executable(seven_benchmarks
   benchmarks/bench_direct_branch_loop.cpp
   benchmarks/bench_indirect_branch_loop.cpp
   benchmarks/bench_call_ret_roundtrip.cpp
+  benchmarks/bench_push_pop_prologue.cpp
   benchmarks/bench_callout_bridge_mix.cpp
   benchmarks/bench_mixed_representative_workload.cpp
 )

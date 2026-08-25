@@ -17,6 +17,7 @@ Result run_memory_rip_relative_chain();
 Result run_direct_branch_loop();
 Result run_indirect_branch_loop();
 Result run_call_ret_roundtrip();
+Result run_push_pop_prologue();
 Result run_callout_bridge_mix();
 Result run_mixed_representative_workload();
 

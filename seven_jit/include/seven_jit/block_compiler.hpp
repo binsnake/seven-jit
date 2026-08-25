@@ -92,7 +92,9 @@ class CompiledBlock {
 // it's architecturally a 64-bit indirect branch in long mode) -- no far forms, no JECXZ/JRCXZ/LOOP.
 // A branch is always the LAST instruction a compile() call emits; see
 // ends_in_branch() below for how the caller has to treat a branch-terminated block differently
-// from a straight-line one.
+// from a straight-line one. PUSH/POP, register and immediate forms only (no memory-operand
+// PUSH/POP yet) -- neither touches a flag, so unlike everything else above they need no
+// flag-liveness interaction at all.
 //
 // Anything else the compiler doesn't have codegen for gets a callout instead, IF it can't change
 // control flow, isn't a trap-kind instruction, and can't fault (seven::can_fault()) -- it calls out
