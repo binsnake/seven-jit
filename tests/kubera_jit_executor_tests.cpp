@@ -117,6 +117,46 @@ TEST(KuberaJitExecutor, InvalidatesCacheOnSelfModifyingWrite) {
   EXPECT_EQ(static_cast<std::uint32_t>(state.gpr[0]), 10u);
 }
 
+TEST(KuberaJitExecutor, SelfModifyingWriteOnUnrelatedPageDoesNotEvictCachedBlock) {
+  // SMC invalidation is page-granular (Memory::page_code_epoch()), not whole-cache-global -- a
+  // write to some other executable page must not force this block to recompile. compile_count()
+  // (not just behavioral correctness, which can't tell "cache reused" apart from "recompiled but
+  // happened to produce the same result") is what actually proves that.
+  constexpr std::uint64_t kOtherPage = kBase + 0x10000;
+  seven::Memory memory{};
+  memory.map(kBase, 0x1000);
+  memory.map(kOtherPage, 0x1000);
+  const std::vector<std::uint8_t> add_ecx = {0x01, 0xC8};  // add eax, ecx
+  ASSERT_TRUE(memory.write(kBase, add_ecx.data(), add_ecx.size()));
+  ASSERT_TRUE(memory.write(kOtherPage, add_ecx.data(), add_ecx.size()));
+
+  seven_jit::JitExecutor jit_executor;
+  seven::CpuState state = seed_state();
+  state.gpr[0] = 10;
+  state.gpr[1] = 1;  // ecx
+  ASSERT_EQ(jit_executor.run(state, memory, 1).reason, seven::StopReason::execution_limit);
+  EXPECT_EQ(static_cast<std::uint32_t>(state.gpr[0]), 11u);
+  EXPECT_EQ(jit_executor.compile_count(), 1u);
+
+  // Write to the unrelated page -- must not evict kBase's cached block.
+  const std::vector<std::uint8_t> nop_pad = {0x90};
+  ASSERT_TRUE(memory.write(kOtherPage + 0x100, nop_pad.data(), nop_pad.size()));
+
+  state.rip = kBase;
+  ASSERT_EQ(jit_executor.run(state, memory, 1).reason, seven::StopReason::execution_limit);
+  EXPECT_EQ(static_cast<std::uint32_t>(state.gpr[0]), 12u);
+  EXPECT_EQ(jit_executor.compile_count(), 1u) << "unrelated page's write should not have forced a recompile";
+
+  // A write elsewhere on kBase's OWN page (not even the covered bytes themselves) must still
+  // invalidate -- invalidation is page-granular, not byte-precise.
+  ASSERT_TRUE(memory.write(kBase + 0x100, nop_pad.data(), nop_pad.size()));
+
+  state.rip = kBase;
+  ASSERT_EQ(jit_executor.run(state, memory, 1).reason, seven::StopReason::execution_limit);
+  EXPECT_EQ(static_cast<std::uint32_t>(state.gpr[0]), 13u);
+  EXPECT_EQ(jit_executor.compile_count(), 2u) << "same-page write should have forced a recompile";
+}
+
 TEST(KuberaJitExecutor, InstructionHookStillFiresInsteadOfBeingBypassed) {
   // If an instruction hook is registered, JitExecutor must fall back to the interpreter entirely
   // -- running compiled native code would silently skip the hook, which is exactly the kind of

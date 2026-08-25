@@ -21,7 +21,19 @@ JitExecutor::JitExecutor() = default;
 JitExecutor::CacheEntry JitExecutor::compile_at(std::uint64_t rip, seven::Memory& memory,
                                                  seven::ExecutionMode mode) {
   CacheEntry entry;
-  entry.generation = memory.code_epoch();
+
+  // Stamps entry.page_epochs from whatever entry.byte_length ended up being (0 if we never got
+  // past fetch/decode/probe -- still stamp rip's own page then, so a later write there triggers a
+  // retry instead of leaving this "uncompilable" verdict cached forever).
+  const auto stamp_pages = [&] {
+    const auto span = entry.byte_length != 0 ? entry.byte_length : std::size_t{1};
+    const auto first_page = rip / seven::Memory::kPageSize;
+    const auto last_page = (rip + span - 1) / seven::Memory::kPageSize;
+    entry.page_epoch_count = 0;
+    for (auto page = first_page; page <= last_page && entry.page_epoch_count < CacheEntry::kMaxPages; ++page) {
+      entry.page_epochs[entry.page_epoch_count++] = {page, memory.page_code_epoch(page)};
+    }
+  };
 
   std::array<std::uint8_t, 256> buffer{};
   std::size_t usable = 0;
@@ -31,7 +43,10 @@ JitExecutor::CacheEntry JitExecutor::compile_at(std::uint64_t rip, seven::Memory
       break;
     }
   }
-  if (usable == 0) return entry;  // fetch failed -- instructions_covered stays 0, step() will surface the fault
+  if (usable == 0) {
+    stamp_pages();
+    return entry;  // fetch failed -- instructions_covered stays 0, step() will surface the fault
+  }
 
   iced_x86::Decoder decoder(seven::decoder_bitness(mode), std::span<const std::uint8_t>(buffer.data(), usable), rip,
                              iced_x86::DecoderOptions::NO_INVALID_CHECK);
@@ -41,7 +56,10 @@ JitExecutor::CacheEntry JitExecutor::compile_at(std::uint64_t rip, seven::Memory
     if (!decoded.has_value()) break;
     instrs.push_back(*decoded);
   }
-  if (instrs.empty()) return entry;
+  if (instrs.empty()) {
+    stamp_pages();
+    return entry;
+  }
 
   std::vector<const iced_x86::Instruction*> instr_ptrs;
   instr_ptrs.reserve(instrs.size());
@@ -51,7 +69,10 @@ JitExecutor::CacheEntry JitExecutor::compile_at(std::uint64_t rip, seven::Memory
   // (all-zero masks -- compute every flag).
   const std::vector<std::uint64_t> zero_masks(instrs.size(), 0);
   auto probe = compiler_.compile(instr_ptrs, zero_masks);
-  if (!probe.has_value()) return entry;
+  if (!probe.has_value()) {
+    stamp_pages();
+    return entry;
+  }
 
   const std::size_t compiled_count = probe->instructions_compiled();
 
@@ -82,6 +103,7 @@ JitExecutor::CacheEntry JitExecutor::compile_at(std::uint64_t rip, seven::Memory
     // this compiled span returns). Keep the all-flags-live probe -- still real native-code speed
     // for the covered instructions, just without the elision bonus.
     adopt_probe();
+    stamp_pages();
     return entry;
   }
 
@@ -102,6 +124,7 @@ JitExecutor::CacheEntry JitExecutor::compile_at(std::uint64_t rip, seven::Memory
     // Shouldn't happen -- which instructions are supported doesn't depend on the dead-flags
     // input -- but fall back to the always-safe probe rather than risk it if that ever breaks.
     adopt_probe();
+    stamp_pages();
     return entry;
   }
 
@@ -110,7 +133,18 @@ JitExecutor::CacheEntry JitExecutor::compile_at(std::uint64_t rip, seven::Memory
   entry.instructions_covered = instrs.size();
   fill_lengths_and_codes(instrs.size());
   entry.block = std::move(*compiled);
+  stamp_pages();
   return entry;
+}
+
+bool JitExecutor::cache_entry_stale(const CacheEntry& entry, const seven::Memory& memory) noexcept {
+  for (std::size_t i = 0; i < entry.page_epoch_count; ++i) {
+    const auto [page_index, epoch_at_compile] = entry.page_epochs[i];
+    if (memory.page_code_epoch(page_index) != epoch_at_compile) {
+      return true;
+    }
+  }
+  return false;
 }
 
 seven::ExecutionResult JitExecutor::run(seven::CpuState& state, seven::Memory& memory, std::size_t max_instructions) {
@@ -134,7 +168,8 @@ seven::ExecutionResult JitExecutor::run(seven::CpuState& state, seven::Memory& m
 
     const auto rip = state.rip;
     auto it = cache_.find(rip);
-    if (it == cache_.end() || it->second.generation != memory.code_epoch()) {
+    if (it == cache_.end() || cache_entry_stale(it->second, memory)) {
+      ++compile_count_;
       it = cache_.insert_or_assign(rip, compile_at(rip, memory, state.mode)).first;
     }
 

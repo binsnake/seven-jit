@@ -1,8 +1,10 @@
 #pragma once
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include <iced_x86/instruction.hpp>
@@ -16,9 +18,12 @@
 namespace seven_jit {
 
 // Wraps a seven::Executor and adds a native-codegen fast path on top: for spans of instructions
-// BlockCompiler can cover, lifts+compiles once per (rip, memory.code_epoch()) and reruns the
-// compiled native code directly on later visits, instead of going back through the interpreter
-// every time. Everything BlockCompiler can't cover -- unsupported instructions, hooks registered,
+// BlockCompiler can cover, lifts+compiles once per rip and reruns the compiled native code
+// directly on later visits, instead of going back through the interpreter every time. A write to
+// any page the compiled span covers (Memory::page_code_epoch(), not the whole-cache-global
+// code_epoch()) invalidates just that entry -- a self-modifying write elsewhere in the program
+// doesn't recompile blocks it never touched. Everything BlockCompiler can't cover -- unsupported
+// instructions, hooks registered,
 // the trap flag set, an active hardware breakpoint -- falls back to seven::Executor::step() one
 // instruction at a time, so hook/trap fidelity and correctness always match the plain interpreter;
 // only throughput on the covered subset changes.
@@ -58,10 +63,20 @@ class JitExecutor {
 
   // Number of (rip-keyed) cache entries currently held -- diagnostics/tests only.
   [[nodiscard]] std::size_t cache_size() const noexcept { return cache_.size(); }
+  // Number of compile_at() calls made so far -- diagnostics/tests only, for telling "cache reused"
+  // apart from "recompiled but happened to produce the same behavior."
+  [[nodiscard]] std::size_t compile_count() const noexcept { return compile_count_; }
 
  private:
   struct CacheEntry {
-    std::uint64_t generation = 0;
+    // Page-granular replacement for a single global generation counter: every page this entry's
+    // compiled/probed span could depend on, paired with Memory::page_code_epoch() at compile time.
+    // compile_at() only ever fetches up to 256 bytes into its decode buffer, and that's smaller
+    // than a page, so a span can straddle at most one page boundary -- 2 slots is always enough.
+    static constexpr std::size_t kMaxPages = 2;
+    std::array<std::pair<std::uint64_t, std::uint64_t>, kMaxPages> page_epochs{};
+    std::size_t page_epoch_count = 0;
+
     std::size_t byte_length = 0;
     // 0 means "known uncompilable at this generation" -- skip straight to the interpreter without
     // re-attempting compilation until the generation changes (e.g. self-modifying code rewrites
@@ -77,10 +92,12 @@ class JitExecutor {
   };
 
   [[nodiscard]] CacheEntry compile_at(std::uint64_t rip, seven::Memory& memory, seven::ExecutionMode mode);
+  [[nodiscard]] static bool cache_entry_stale(const CacheEntry& entry, const seven::Memory& memory) noexcept;
 
   seven::Executor interpreter_;
   BlockCompiler compiler_;
   std::unordered_map<std::uint64_t, CacheEntry> cache_;
+  std::size_t compile_count_ = 0;
 };
 
 }  // namespace seven_jit
