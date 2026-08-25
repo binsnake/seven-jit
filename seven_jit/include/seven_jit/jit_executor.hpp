@@ -72,6 +72,23 @@ class JitExecutor {
   // got the same answer anyway."
   [[nodiscard]] std::size_t hint_hit_count() const noexcept { return hint_hits_; }
 
+  // Bulk-reclaims every previously compiled block's executable memory at once, by dropping every
+  // cache entry (and therefore every CompiledBlock's reference to the current BlockCompiler's
+  // JitRuntime) and replacing that JitRuntime with a fresh one in the same call -- once both drop
+  // their references together, the old runtime is destroyed via ordinary C++ destruction and frees
+  // all its memory in one shot. This exists as a safe alternative to releasing individual compiled
+  // functions one at a time (see block_compiler.cpp's RuntimeKeepalive comment for why that path is
+  // currently disabled): freeing a whole allocator between calls, when nothing from it is
+  // executing, never risks a fault occurring while a frame from that allocator is on the call
+  // stack, so it doesn't depend on JIT-generated code having proper unwind info at all. Only safe
+  // to call between run() calls -- never while this JitExecutor might have a compiled block from it
+  // still executing (run() is synchronous, so simply not calling this from inside a run() call is
+  // enough).
+  void recycle() {
+    cache_.clear();
+    compiler_.reset();
+  }
+
  private:
   struct CacheEntry {
     // Page-granular replacement for a single global generation counter: every page this entry's

@@ -746,3 +746,53 @@ TEST(KuberaJitExecutor, HintedSuccessorStillDetectsSelfModifyingWriteBeforeReuse
   EXPECT_EQ(jit_state.gpr[1], interp_state.gpr[1]);
   EXPECT_EQ(jit_state.rip, interp_state.rip);
 }
+
+TEST(KuberaJitExecutor, RecycleDropsCacheAndStillMatchesInterpreterAfterward) {
+  // recycle() is the bulk-reclamation alternative to releasing individual compiled functions (see
+  // RuntimeKeepalive in block_compiler.cpp for why the latter is disabled) -- it has to actually
+  // drop every cache entry (proving the old JitRuntime's last references go away, so it can be
+  // freed) and every future compile still has to work correctly against the freshly-reset
+  // BlockCompiler underneath, not just "not crash".
+  const std::vector<std::uint8_t> bytes = {
+      0x01, 0xC8,        // add eax, ecx
+      0x29, 0xD3,        // sub ebx, edx
+      0x48, 0x01, 0xD8,  // add rax, rbx
+  };
+
+  seven::Memory jit_memory{};
+  jit_memory.map(kBase, 0x1000);
+  ASSERT_TRUE(jit_memory.write(kBase, bytes.data(), bytes.size()));
+
+  seven_jit::JitExecutor jit_executor;
+  seven::CpuState jit_state = seed_state();
+  ASSERT_EQ(jit_executor.run(jit_state, jit_memory, 3).reason, seven::StopReason::execution_limit);
+  ASSERT_GT(jit_executor.cache_size(), 0u);
+  const auto compiles_before_recycle = jit_executor.compile_count();
+
+  jit_executor.recycle();
+  EXPECT_EQ(jit_executor.cache_size(), 0u) << "recycle() must drop every cache entry, not just reset diagnostics";
+
+  // Re-run from the same rip on a fresh Memory (the recycled JitExecutor has no notion of "this
+  // address used to be compiled" anymore -- that's the whole point) and confirm it still produces
+  // a genuine, freshly-compiled, correct result rather than silently falling back to something
+  // broken.
+  jit_memory.unmap(kBase, 0x1000);
+  jit_memory.map(kBase, 0x1000);
+  ASSERT_TRUE(jit_memory.write(kBase, bytes.data(), bytes.size()));
+  jit_state = seed_state();
+  ASSERT_EQ(jit_executor.run(jit_state, jit_memory, 3).reason, seven::StopReason::execution_limit);
+  EXPECT_GT(jit_executor.compile_count(), compiles_before_recycle)
+      << "the post-recycle run must have actually recompiled, not reused stale state";
+
+  seven::Memory interp_memory{};
+  interp_memory.map(kBase, 0x1000);
+  ASSERT_TRUE(interp_memory.write(kBase, bytes.data(), bytes.size()));
+  seven::CpuState interp_state = seed_state();
+  seven::Executor interpreter{};
+  ASSERT_EQ(interpreter.run(interp_state, interp_memory, 3).reason, seven::StopReason::execution_limit);
+
+  for (std::size_t i = 0; i < 8; ++i) {
+    EXPECT_EQ(jit_state.gpr[i], interp_state.gpr[i]) << "gpr[" << i << "]";
+  }
+  EXPECT_EQ(jit_state.rflags & kAluStatusFlagsMask, interp_state.rflags & kAluStatusFlagsMask);
+}

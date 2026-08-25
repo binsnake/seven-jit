@@ -127,6 +127,17 @@ class BlockCompiler {
   BlockCompiler(const BlockCompiler&) = delete;
   BlockCompiler& operator=(const BlockCompiler&) = delete;
 
+  // Replaces the underlying asmjit JitRuntime with a fresh one. Any CompiledBlock created before
+  // this call keeps its own executable memory alive regardless (RuntimeKeepalive holds its own
+  // shared_ptr<asmjit::JitRuntime> reference, independent of this BlockCompiler), so this is safe
+  // to call with outstanding CompiledBlocks still around -- it just means no *new* compile() call
+  // shares the old runtime or its allocator state. A caller doing bulk reclamation (dropping every
+  // cached CompiledBlock at once, see JitExecutor::recycle()) should call this at the same time it
+  // drops its own last references, so the old runtime's refcount actually reaches zero and its
+  // memory is freed via ordinary C++ destruction -- not via JitRuntime::release() on individual
+  // functions, which is deliberately not used here (see the comment on RuntimeKeepalive).
+  void reset();
+
   // instrs and dead_flags_masks must be the same length, in program order. Returns std::nullopt
   // only if instrs.empty() or instrs[0] itself isn't a supported form -- otherwise always makes
   // forward progress, returning a block covering at least one instruction.

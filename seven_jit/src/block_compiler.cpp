@@ -937,11 +937,16 @@ std::uint8_t seven_jit_callout(seven::CpuState* state, seven::Memory* memory, co
 // The correct fix is registering real UNWIND_INFO/RUNTIME_FUNCTION entries (RtlAddFunctionTable on
 // add(), RtlDeleteFunctionTable on release()) matching BlockCompiler's actual prologue shape --
 // deliberately not attempted here without room to verify the encoding carefully, since a wrong
-// unwind table is worse than none. Leaving release() disabled is the safe interim: the leak is a
-// known, bounded-severity tradeoff (matters only for extremely long-running processes that
-// recompile the same address relentlessly), while the corruption this was masking is not bounded
-// at all. Re-enabling this destructor's release() call without first fixing the underlying unwind
-// gap will very likely reproduce the same fatal crash under `seven_fuzzer.exe --jit`.
+// unwind table is worse than none. Leaving release() disabled is the safe interim. A caller that
+// actually needs to bound this leak (e.g. a long-running process that keeps recompiling the same
+// address) should use JitExecutor::recycle() instead of relying on individual-function release():
+// it drops every cache entry and replaces the whole JitRuntime in one call, so the old runtime is
+// freed via ordinary C++ destruction once its last CompiledBlock reference goes away, never by
+// releasing memory a still-executing frame might be using. That sidesteps this exact hazard
+// entirely, since it only ever runs between calls, when nothing from the old runtime is on the
+// call stack to unwind through in the first place. Re-enabling this destructor's release() call
+// without first fixing the underlying unwind gap will very likely reproduce the same fatal crash
+// under `seven_fuzzer.exe --jit`.
 struct RuntimeKeepalive {
   std::shared_ptr<asmjit::JitRuntime> rt;
   std::vector<iced_x86::Instruction> callout_instrs;
@@ -955,6 +960,8 @@ struct BlockCompiler::Impl {
 
 BlockCompiler::BlockCompiler() : impl_(std::make_unique<Impl>()) {}
 BlockCompiler::~BlockCompiler() = default;
+
+void BlockCompiler::reset() { impl_ = std::make_unique<Impl>(); }
 
 std::optional<CompiledBlock> BlockCompiler::compile(std::span<const iced_x86::Instruction* const> instrs,
                                                       std::span<const std::uint64_t> dead_flags_masks) {
