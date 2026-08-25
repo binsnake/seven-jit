@@ -412,6 +412,112 @@ TEST(KuberaJit, RotateByMoreThanOnePreservesOtherFlags) {
       << "ROL by masked count > 1 must leave ZF/SF/PF/AF/OF untouched";
 }
 
+namespace {
+
+// RCL/RCR count-1 and count-imm8 forms, both widths -- chained back to back so each instruction's
+// CF input is whatever the previous one just produced, exercising the carry-seeded-from-guest-CF
+// codegen path (see ShiftRotateOp::kRcl/kRcr in block_compiler.cpp) across a range of carry values,
+// not just whatever the seed happens to start at.
+const std::vector<std::uint8_t>& rcl_rcr_chain_bytes() {
+  static const std::vector<std::uint8_t> bytes = {
+      0xD1, 0xD0,              // rcl eax, 1
+      0xD1, 0xDB,              // rcr ebx, 1
+      0xC1, 0xD1, 0x05,        // rcl ecx, 5
+      0xC1, 0xDA, 0x03,        // rcr edx, 3
+      0x48, 0xD1, 0xD6,        // rcl rsi, 1
+      0x48, 0xD1, 0xDF,        // rcr rdi, 1
+      0x48, 0xC1, 0xD0, 0x07,  // rcl rax, 7
+      0x48, 0xC1, 0xDB, 0x09,  // rcr rbx, 9
+  };
+  return bytes;
+}
+
+void run_rcl_rcr_chain_and_compare(bool seed_carry) {
+  const auto& bytes = rcl_rcr_chain_bytes();
+  const auto instrs = decode_all(bytes);
+  ASSERT_EQ(instrs.size(), 8u);
+
+  std::vector<const iced_x86::Instruction*> instr_ptrs;
+  std::vector<std::uint64_t> dead_masks;
+  liveness_for(instrs, instr_ptrs, dead_masks);
+
+  seven_jit::BlockCompiler compiler;
+  const auto compiled = compiler.compile(instr_ptrs, dead_masks);
+  ASSERT_TRUE(compiled.has_value());
+  EXPECT_EQ(compiled->instructions_compiled(), instrs.size());
+
+  seven::CpuState jit_state = seed_state();
+  if (seed_carry) jit_state.rflags |= seven::kFlagCF;
+  seven::Memory jit_memory{};
+  const auto jit_result = compiled->run(jit_state, jit_memory);
+  EXPECT_EQ(jit_result.instructions_completed, compiled->instructions_compiled());
+
+  seven::CpuState interp_state = seed_state();
+  if (seed_carry) interp_state.rflags |= seven::kFlagCF;
+  seven::Memory memory{};
+  seven::Executor executor{};
+  memory.map(kBase, 0x1000);
+  ASSERT_TRUE(memory.write(kBase, bytes.data(), bytes.size()));
+  const auto result = executor.run(interp_state, memory, instrs.size());
+  ASSERT_EQ(result.reason, seven::StopReason::execution_limit);
+
+  for (std::size_t i = 0; i < 8; ++i) {
+    EXPECT_EQ(jit_state.gpr[i], interp_state.gpr[i]) << "gpr[" << i << "]";
+  }
+  EXPECT_EQ(jit_state.rflags & kAluStatusFlagsMask, interp_state.rflags & kAluStatusFlagsMask);
+}
+
+}  // namespace
+
+TEST(KuberaJit, RclRcrChainMatchesInterpreterWithCarryClear) {
+  run_rcl_rcr_chain_and_compare(false);
+}
+
+TEST(KuberaJit, RclRcrChainMatchesInterpreterWithCarrySet) {
+  run_rcl_rcr_chain_and_compare(true);
+}
+
+TEST(KuberaJit, RclPreservesOtherFlagsAndAlwaysWritesOf) {
+  // rcl edx, 1 -- unlike ROL/ROR (OF only written when masked count == 1), RCL/RCR write OF
+  // unconditionally whenever they reach codegen at all (see describe_shift's kRcl/kRcr case).
+  // Seeding every ALU status flag to 1 first and checking ZF/SF/PF/AF are still 1 afterward
+  // (rotates never touch them) isolates that CF and OF are the only two flags this instruction
+  // actually redefines.
+  const std::vector<std::uint8_t> bytes = {0xD1, 0xD2};  // rcl edx, 1
+  const auto instrs = decode_all(bytes);
+  ASSERT_EQ(instrs.size(), 1u);
+
+  std::vector<const iced_x86::Instruction*> instr_ptrs;
+  std::vector<std::uint64_t> dead_masks;
+  liveness_for(instrs, instr_ptrs, dead_masks);
+
+  seven_jit::BlockCompiler compiler;
+  const auto compiled = compiler.compile(instr_ptrs, dead_masks);
+  ASSERT_TRUE(compiled.has_value());
+  EXPECT_EQ(compiled->instructions_compiled(), 1u);
+
+  seven::CpuState jit_state = seed_state();
+  jit_state.rflags |= kAluStatusFlagsMask;
+  seven::Memory jit_memory{};
+  const auto jit_result = compiled->run(jit_state, jit_memory);
+  EXPECT_EQ(jit_result.instructions_completed, compiled->instructions_compiled());
+
+  seven::CpuState interp_state = seed_state();
+  interp_state.rflags |= kAluStatusFlagsMask;
+  seven::Memory memory{};
+  seven::Executor executor{};
+  memory.map(kBase, 0x1000);
+  ASSERT_TRUE(memory.write(kBase, bytes.data(), bytes.size()));
+  const auto result = executor.run(interp_state, memory, instrs.size());
+  ASSERT_EQ(result.reason, seven::StopReason::execution_limit);
+
+  EXPECT_EQ(jit_state.gpr[2], interp_state.gpr[2]) << "edx";
+  EXPECT_EQ(jit_state.rflags & kAluStatusFlagsMask, interp_state.rflags & kAluStatusFlagsMask);
+
+  constexpr std::uint64_t kUntouched = seven::kFlagPF | seven::kFlagAF | seven::kFlagZF | seven::kFlagSF;
+  EXPECT_EQ(jit_state.rflags & kUntouched, kUntouched) << "RCL must leave ZF/SF/PF/AF untouched";
+}
+
 TEST(KuberaJit, MemoryOperandsMatchInterpreter) {
   // Covers all four memory-operand shapes BlockCompiler now describes: memory source (add
   // eax,[rbx+8]), memory destination with a register source (add [rbx+8],eax), memory source with
@@ -1825,4 +1931,211 @@ TEST(KuberaJit, PushRm64MemoryOperandDeclinesCompilation) {
   seven_jit::BlockCompiler compiler;
   const auto compiled = compiler.compile(instr_ptrs, dead_masks);
   EXPECT_FALSE(compiled.has_value());
+}
+
+TEST(KuberaJit, RclRcrByOneAndImm8ChainMatchesInterpreter) {
+  // RCL/RCR's by-1 and by-imm8 forms, both widths, with STC/CLC (compiled via the callout bridge)
+  // alternating the carry-in between rotates -- exercises the ADC/SBB-style native-CF-seed idiom
+  // this codegen reuses, plus RCR's OF formula (old_msb ^ INPUT carry, unlike every other rotate's
+  // operand-bits-only formula).
+  const std::vector<std::uint8_t> bytes = {
+      0xF9,                    // stc
+      0xD1, 0xD0,              // rcl eax, 1
+      0xF8,                    // clc
+      0xD1, 0xD3,              // rcl ebx, 1
+      0xC1, 0xDA, 0x05,        // rcr edx, 5
+      0xF9,                    // stc
+      0xC1, 0xDE, 0x03,        // rcr esi, 3
+      0x48, 0xD1, 0xD7,        // rcl rdi, 1
+      0xF8,                    // clc
+      0x48, 0xC1, 0xD0, 0x09,  // rcl rax, 9
+      0x48, 0xC1, 0xDB, 0x02,  // rcr rbx, 2
+  };
+  const auto instrs = decode_all(bytes);
+  ASSERT_EQ(instrs.size(), 11u);
+
+  std::vector<const iced_x86::Instruction*> instr_ptrs;
+  std::vector<std::uint64_t> dead_masks;
+  liveness_for(instrs, instr_ptrs, dead_masks);
+
+  seven_jit::BlockCompiler compiler;
+  const auto compiled = compiler.compile(instr_ptrs, dead_masks);
+  ASSERT_TRUE(compiled.has_value());
+  EXPECT_EQ(compiled->instructions_compiled(), instrs.size());
+
+  seven::CpuState jit_state = seed_state();
+  seven::Memory jit_memory{};
+  const auto jit_result = compiled->run(jit_state, jit_memory);
+  EXPECT_EQ(jit_result.instructions_completed, compiled->instructions_compiled());
+
+  seven::CpuState interp_state = seed_state();
+  seven::Memory memory{};
+  seven::Executor executor{};
+  memory.map(kBase, 0x1000);
+  ASSERT_TRUE(memory.write(kBase, bytes.data(), bytes.size()));
+  const auto result = executor.run(interp_state, memory, instrs.size());
+  ASSERT_EQ(result.reason, seven::StopReason::execution_limit);
+
+  for (std::size_t i = 0; i < 8; ++i) {
+    EXPECT_EQ(jit_state.gpr[i], interp_state.gpr[i]) << "gpr[" << i << "]";
+  }
+  EXPECT_EQ(jit_state.rflags & kAluStatusFlagsMask, interp_state.rflags & kAluStatusFlagsMask);
+}
+
+TEST(KuberaJit, RclMaskedCountZeroFallsBackToCalloutAndMatchesInterpreter) {
+  // rcl eax, 32 masks to a count of 0 for a 32-bit destination (mask is 0x1F, not width-1) --
+  // same "value/flags unaffected, but the write-back still architecturally happens" shape as
+  // shift_rm's identical fix, reused verbatim by rotate_carry_left. describe_shift declines this
+  // one at compile time (masked_count == 0), same as the ordinary shift/ROL/ROR case, so it falls
+  // to the callout bridge instead.
+  const std::vector<std::uint8_t> bytes = {
+      0x01, 0xC8,        // add eax, ecx
+      0xC1, 0xD0, 0x20,  // rcl eax, 32  (32 & 31 == 0)
+  };
+  const auto instrs = decode_all(bytes);
+  ASSERT_EQ(instrs.size(), 2u);
+
+  std::vector<const iced_x86::Instruction*> instr_ptrs;
+  std::vector<std::uint64_t> dead_masks;
+  liveness_for(instrs, instr_ptrs, dead_masks);
+
+  seven_jit::BlockCompiler compiler;
+  const auto compiled = compiler.compile(instr_ptrs, dead_masks);
+  ASSERT_TRUE(compiled.has_value());
+  EXPECT_EQ(compiled->instructions_compiled(), instrs.size());
+
+  seven::CpuState jit_state = seed_state();
+  seven::Memory jit_memory{};
+  const auto jit_result = compiled->run(jit_state, jit_memory);
+  EXPECT_EQ(jit_result.instructions_completed, compiled->instructions_compiled());
+
+  seven::CpuState interp_state = seed_state();
+  seven::Memory memory{};
+  seven::Executor executor{};
+  memory.map(kBase, 0x1000);
+  ASSERT_TRUE(memory.write(kBase, bytes.data(), bytes.size()));
+  const auto result = executor.run(interp_state, memory, instrs.size());
+  ASSERT_EQ(result.reason, seven::StopReason::execution_limit);
+
+  for (std::size_t i = 0; i < 8; ++i) {
+    EXPECT_EQ(jit_state.gpr[i], interp_state.gpr[i]) << "gpr[" << i << "]";
+  }
+  EXPECT_EQ(jit_state.rflags & kAluStatusFlagsMask, interp_state.rflags & kAluStatusFlagsMask);
+}
+
+TEST(KuberaJit, ClFormShiftRotateChainMatchesInterpreter) {
+  // All seven CL-form ops (SHL/SHR/SAR/ROL/ROR/RCL/RCR), both widths -- `mov cl, imm8` sets a
+  // fresh count before each op so they don't entangle. Two of the counts (0x43, 0x49, 0x23, 0xC8)
+  // are deliberately > the operand's own mask, to exercise trusting native hardware's own CL
+  // masking rather than pre-masking it in codegen. ROL/ROR specifically use masked counts > 1
+  // (3, 3, 8) -- CL-form writes OF unconditionally whenever masked != 0, unlike the imm8/by-1
+  // path's masked-count-== 1-only gate, so this is the one place that difference would surface as
+  // a mismatch against the interpreter if codegen ever reused the wrong rule.
+  const std::vector<std::uint8_t> bytes = {
+      0xB1, 0x03,              // mov cl, 3
+      0xD3, 0xE0,              // shl eax, cl
+      0xB1, 0x03,              // mov cl, 3
+      0xD3, 0xEB,              // shr ebx, cl
+      0xB1, 0x03,              // mov cl, 3
+      0xD3, 0xFA,              // sar edx, cl
+      0xB1, 0x03,              // mov cl, 3
+      0xD3, 0xC6,              // rol esi, cl
+      0xB1, 0x03,              // mov cl, 3
+      0xD3, 0xCF,              // ror edi, cl
+      0xF9,                    // stc
+      0xB1, 0x03,              // mov cl, 3
+      0xD3, 0xD0,              // rcl eax, cl
+      0xF8,                    // clc
+      0xB1, 0x03,              // mov cl, 3
+      0xD3, 0xDB,              // rcr ebx, cl
+      0xB1, 0x43,              // mov cl, 0x43   (masked for 64-bit: 67 & 0x3F == 3)
+      0x48, 0xD3, 0xC2,        // rol rdx, cl
+      0xB1, 0x23,              // mov cl, 0x23   (masked for 32-bit: 35 & 0x1F == 3)
+      0xD3, 0xCE,              // ror esi, cl
+      0xF9,                    // stc
+      0xB1, 0x49,              // mov cl, 0x49   (masked for 64-bit: 73 & 0x3F == 9)
+      0x48, 0xD3, 0xD7,        // rcl rdi, cl
+      0xF8,                    // clc
+      0xB1, 0xC8,              // mov cl, 0xC8   (masked for 32-bit: 200 & 0x1F == 8)
+      0xD3, 0xDA,              // rcr edx, cl
+  };
+  const auto instrs = decode_all(bytes);
+  ASSERT_EQ(instrs.size(), 26u);
+
+  std::vector<const iced_x86::Instruction*> instr_ptrs;
+  std::vector<std::uint64_t> dead_masks;
+  liveness_for(instrs, instr_ptrs, dead_masks);
+
+  seven_jit::BlockCompiler compiler;
+  const auto compiled = compiler.compile(instr_ptrs, dead_masks);
+  ASSERT_TRUE(compiled.has_value());
+  EXPECT_EQ(compiled->instructions_compiled(), instrs.size());
+
+  seven::CpuState jit_state = seed_state();
+  seven::Memory jit_memory{};
+  const auto jit_result = compiled->run(jit_state, jit_memory);
+  EXPECT_EQ(jit_result.instructions_completed, compiled->instructions_compiled());
+
+  seven::CpuState interp_state = seed_state();
+  seven::Memory memory{};
+  seven::Executor executor{};
+  memory.map(kBase, 0x1000);
+  ASSERT_TRUE(memory.write(kBase, bytes.data(), bytes.size()));
+  const auto result = executor.run(interp_state, memory, instrs.size());
+  ASSERT_EQ(result.reason, seven::StopReason::execution_limit);
+
+  for (std::size_t i = 0; i < 8; ++i) {
+    EXPECT_EQ(jit_state.gpr[i], interp_state.gpr[i]) << "gpr[" << i << "]";
+  }
+  EXPECT_EQ(jit_state.rflags & kAluStatusFlagsMask, interp_state.rflags & kAluStatusFlagsMask);
+}
+
+TEST(KuberaJit, ClFormMaskedCountZeroStillCompilesAndMatchesInterpreter) {
+  // Unlike the imm8/by-1 path (which decides masked-to-zero at compile time and simply declines,
+  // see ShiftMaskedCountZeroFallsBackToCalloutAndMatchesInterpreter/
+  // RclMaskedCountZeroFallsBackToCalloutAndMatchesInterpreter above), CL-form can't know the count
+  // until runtime -- so a masked-to-zero count here has to be a real compiled branch, not a
+  // decline. All three ops below hit that branch; the block must still compile every instruction
+  // natively (instructions_compiled() == instrs.size(), no callout fallback) while producing the
+  // same unaffected-value/unaffected-flags result as the interpreter, including the
+  // architecturally-required write-back (32-bit zero-extension for the first two).
+  const std::vector<std::uint8_t> bytes = {
+      0x01, 0xC8,        // add eax, ecx
+      0xB1, 0x20,        // mov cl, 32        (masked for 32-bit: 32 & 0x1F == 0)
+      0xD3, 0xE0,        // shl eax, cl
+      0xB1, 0x40,        // mov cl, 64        (masked for 64-bit: 64 & 0x3F == 0)
+      0x48, 0xD3, 0xEB,  // shr rbx, cl
+      0xF9,              // stc               (CF must survive the skipped rotate below untouched)
+      0xB1, 0x20,        // mov cl, 32
+      0xD3, 0xD2,        // rcl edx, cl
+  };
+  const auto instrs = decode_all(bytes);
+  ASSERT_EQ(instrs.size(), 8u);
+
+  std::vector<const iced_x86::Instruction*> instr_ptrs;
+  std::vector<std::uint64_t> dead_masks;
+  liveness_for(instrs, instr_ptrs, dead_masks);
+
+  seven_jit::BlockCompiler compiler;
+  const auto compiled = compiler.compile(instr_ptrs, dead_masks);
+  ASSERT_TRUE(compiled.has_value());
+  EXPECT_EQ(compiled->instructions_compiled(), instrs.size());
+
+  seven::CpuState jit_state = seed_state();
+  seven::Memory jit_memory{};
+  const auto jit_result = compiled->run(jit_state, jit_memory);
+  EXPECT_EQ(jit_result.instructions_completed, compiled->instructions_compiled());
+
+  seven::CpuState interp_state = seed_state();
+  seven::Memory memory{};
+  seven::Executor executor{};
+  memory.map(kBase, 0x1000);
+  ASSERT_TRUE(memory.write(kBase, bytes.data(), bytes.size()));
+  const auto result = executor.run(interp_state, memory, instrs.size());
+  ASSERT_EQ(result.reason, seven::StopReason::execution_limit);
+
+  for (std::size_t i = 0; i < 8; ++i) {
+    EXPECT_EQ(jit_state.gpr[i], interp_state.gpr[i]) << "gpr[" << i << "]";
+  }
+  EXPECT_EQ(jit_state.rflags & kAluStatusFlagsMask, interp_state.rflags & kAluStatusFlagsMask);
 }

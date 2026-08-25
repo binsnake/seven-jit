@@ -343,12 +343,19 @@ bool describe(const iced_x86::Instruction& instr, DescribedInstr& out) {
   return true;
 }
 
-// Shift-by-CL is deliberately out of scope: the masked count isn't known until runtime, which
-// would need a branch (skip the flag write entirely when it masks to 0) that nothing else in this
-// compiler emits yet, and ROL/ROR's OF-write rule for CL-form differs from the immediate-form rule
-// below (see the note above classify_shift). Shift-by-1 and shift-by-imm8 only, register operand
-// only -- memory forms of shift/rotate are a separate extension, not added here.
-enum class ShiftRotateOp { kShl, kShr, kSar, kRol, kRor };
+// Shift/rotate-by-1 and shift/rotate-by-imm8, register operand only -- memory forms of
+// shift/rotate stay out of scope (a separate extension, not added here). RCL/RCR join this same
+// compile-time-count path for their by-1/imm8 forms: like ROL/ROR, the count is masked by
+// shift_count_mask (0x1F/0x3F) at compile time, so "masked to zero -> decline, let the
+// interpreter take it" applies identically (see describe_shift below). RCL/RCR's own further
+// `% (bits+1)` reduction (rotate_carry_left/right in shift.cpp) is a no-op for every width this
+// compiler ever sees -- masked is always < bits+1 (31 < 33, 63 < 65) -- so masked_count is already
+// the exact rotation amount, same field DescribedShift already carries for ROL/ROR.
+// CL-form (all seven ops) is handled by a separate DescribedShiftCl/describe_shift_cl path below:
+// the count isn't known until runtime, so unlike this compile-time path it always compiles and
+// branches internally on whether the masked count is zero, and ROL/ROR's OF-write rule for
+// CL-form (always written when masked != 0) differs from the immediate-form rule just below.
+enum class ShiftRotateOp { kShl, kShr, kSar, kRol, kRor, kRcl, kRcr };
 
 bool classify_shift(iced_x86::Code code, ShiftRotateOp& op, int& width, bool& count_is_one) {
   using Code = iced_x86::Code;
@@ -378,6 +385,16 @@ bool classify_shift(iced_x86::Code code, ShiftRotateOp& op, int& width, bool& co
     case Code::ROR_RM32_IMM8: op = ShiftRotateOp::kRor; width = 4; count_is_one = false; return true;
     case Code::ROR_RM64_IMM8: op = ShiftRotateOp::kRor; width = 8; count_is_one = false; return true;
 
+    case Code::RCL_RM32_1: op = ShiftRotateOp::kRcl; width = 4; count_is_one = true; return true;
+    case Code::RCL_RM64_1: op = ShiftRotateOp::kRcl; width = 8; count_is_one = true; return true;
+    case Code::RCL_RM32_IMM8: op = ShiftRotateOp::kRcl; width = 4; count_is_one = false; return true;
+    case Code::RCL_RM64_IMM8: op = ShiftRotateOp::kRcl; width = 8; count_is_one = false; return true;
+
+    case Code::RCR_RM32_1: op = ShiftRotateOp::kRcr; width = 4; count_is_one = true; return true;
+    case Code::RCR_RM64_1: op = ShiftRotateOp::kRcr; width = 8; count_is_one = true; return true;
+    case Code::RCR_RM32_IMM8: op = ShiftRotateOp::kRcr; width = 4; count_is_one = false; return true;
+    case Code::RCR_RM64_IMM8: op = ShiftRotateOp::kRcr; width = 8; count_is_one = false; return true;
+
     default: return false;
   }
 }
@@ -392,10 +409,11 @@ struct DescribedShift {
   // rejected below); ROL/ROR only ever touch CF, plus OF but ONLY when the masked count is
   // exactly 1 (ZF/SF/PF/AF are architecturally untouched by rotates -- not zeroed, not
   // recomputed, genuinely left alone -- see rotate_left/rotate_right in shift.cpp, which never
-  // call set_flag for those four at all). Getting this wrong in either direction is a real
-  // correctness bug, not a style choice: excluding a flag this instruction DOES write would leave
-  // a stale value in place; including one it DOESN'T write would stomp a value some other
-  // instruction (or the caller) still needs.
+  // call set_flag for those four at all); RCL/RCR only ever touch CF and OF (unconditionally, same
+  // never-touched-ZF/SF/PF/AF shape as ROL/ROR -- see rotate_carry_left/right). Getting this wrong
+  // in either direction is a real correctness bug, not a style choice: excluding a flag this
+  // instruction DOES write would leave a stale value in place; including one it DOESN'T write
+  // would stomp a value some other instruction (or the caller) still needs.
   std::uint64_t writable_flags_mask = 0;
   bool writes_of = false;
 };
@@ -439,7 +457,63 @@ bool describe_shift(const iced_x86::Instruction& instr, DescribedShift& out) {
       out.writes_of = (masked == 1);
       out.writable_flags_mask = seven::kFlagCF | (out.writes_of ? seven::kFlagOF : 0);
       break;
+    // RCL/RCR always write both CF and OF whenever they reach codegen at all (masked == 0 already
+    // declined above) -- unlike ROL/ROR, OF here has no libLISA-measured "only at masked == 1"
+    // carve-out, so it's unconditional (see rotate_carry_left/right in shift.cpp).
+    case ShiftRotateOp::kRcl:
+    case ShiftRotateOp::kRcr:
+      out.writes_of = true;
+      out.writable_flags_mask = seven::kFlagCF | seven::kFlagOF;
+      break;
   }
+  return true;
+}
+
+// CL-form shift/rotate, all seven ops, register operand only -- same memory-operand exclusion as
+// the compile-time-count path above. Unlike DescribedShift, there's no masked_count field: CL is a
+// runtime value, so the codegen below always compiles and branches internally on whether the
+// masked count is zero, rather than deciding that at describe-time like the imm8/by-1 path can.
+struct DescribedShiftCl {
+  ShiftRotateOp op = ShiftRotateOp::kShl;
+  int width = 0;
+  unsigned dst_index = 0;
+};
+
+bool classify_shift_cl(iced_x86::Code code, ShiftRotateOp& op, int& width) {
+  using Code = iced_x86::Code;
+  switch (code) {
+    case Code::SHL_RM32_CL: op = ShiftRotateOp::kShl; width = 4; return true;
+    case Code::SHL_RM64_CL: op = ShiftRotateOp::kShl; width = 8; return true;
+    case Code::SHR_RM32_CL: op = ShiftRotateOp::kShr; width = 4; return true;
+    case Code::SHR_RM64_CL: op = ShiftRotateOp::kShr; width = 8; return true;
+    case Code::SAR_RM32_CL: op = ShiftRotateOp::kSar; width = 4; return true;
+    case Code::SAR_RM64_CL: op = ShiftRotateOp::kSar; width = 8; return true;
+    case Code::ROL_RM32_CL: op = ShiftRotateOp::kRol; width = 4; return true;
+    case Code::ROL_RM64_CL: op = ShiftRotateOp::kRol; width = 8; return true;
+    case Code::ROR_RM32_CL: op = ShiftRotateOp::kRor; width = 4; return true;
+    case Code::ROR_RM64_CL: op = ShiftRotateOp::kRor; width = 8; return true;
+    case Code::RCL_RM32_CL: op = ShiftRotateOp::kRcl; width = 4; return true;
+    case Code::RCL_RM64_CL: op = ShiftRotateOp::kRcl; width = 8; return true;
+    case Code::RCR_RM32_CL: op = ShiftRotateOp::kRcr; width = 4; return true;
+    case Code::RCR_RM64_CL: op = ShiftRotateOp::kRcr; width = 8; return true;
+    default: return false;
+  }
+}
+
+bool describe_shift_cl(const iced_x86::Instruction& instr, DescribedShiftCl& out) {
+  ShiftRotateOp op;
+  int width = 0;
+  if (!classify_shift_cl(instr.code(), op, width)) return false;
+  if (instr.op0_kind() != iced_x86::OpKind::REGISTER) return false;
+
+  int w0 = 0;
+  unsigned i0 = 0;
+  if (!resolve_gpr(instr.op_register(0), w0, i0)) return false;
+  if (w0 != width) return false;
+
+  out.op = op;
+  out.width = width;
+  out.dst_index = i0;
   return true;
 }
 
@@ -1230,6 +1304,42 @@ std::optional<CompiledBlock> BlockCompiler::compile(std::span<const iced_x86::In
             a.xor_(asmjit::x86::r10b, asmjit::x86::dl);
           }
           break;
+        // RCL's OF formula is identical in shape to ROL's (old_msb ^ old_next_msb) -- it's just
+        // unconditional here since describe_shift only ever reaches kRcl with writes_of == true.
+        case ShiftRotateOp::kRcl:
+          a.bt(scratch_dst, msb_bit);
+          a.set(asmjit::x86::CondCode::kC, asmjit::x86::r10b);
+          a.bt(scratch_dst, next_msb_bit);
+          a.set(asmjit::x86::CondCode::kC, asmjit::x86::dl);
+          a.xor_(asmjit::x86::r10b, asmjit::x86::dl);
+          break;
+        // RCR's OF formula uses the pre-rotation MSB XORed against the INPUT carry (guest CF
+        // before this rotation), not another operand bit like every other case above -- see
+        // rotate_carry_right in shift.cpp. Just a plain read into dl here, same shape as RCL's
+        // case above -- native CF gets (re-)seeded for the actual rotate in the unconditional
+        // block right below regardless, so there's no reason to try to make this bt double as
+        // that seed (the xor_ that follows would clobber it anyway -- see that block's comment).
+        case ShiftRotateOp::kRcr:
+          a.bt(scratch_dst, msb_bit);
+          a.set(asmjit::x86::CondCode::kC, asmjit::x86::r10b);
+          a.mov(scratch_rflags, asmjit::x86::qword_ptr(state, rflags_off));
+          a.bt(scratch_rflags, 0);
+          a.set(asmjit::x86::CondCode::kC, asmjit::x86::dl);
+          a.xor_(asmjit::x86::r10b, asmjit::x86::dl);
+          break;
+      }
+
+      // Both RCL and RCR need native CF seeded from guest CF right before the native rotate --
+      // the OF computation above always ends in an xor_ to combine two bt/set results, and XOR
+      // unconditionally clears CF as an ordinary side effect (real x86 semantics, not a quirk),
+      // so CF can never be trusted to already hold the right value coming out of that switch,
+      // regardless of which op it was or what either case tried to do with `bt` along the way.
+      // Same bt-only idiom ADC/SBB use (see above): sets native CF to the tested bit without
+      // disturbing any GPR, and nothing emitted between here and the native op below touches
+      // flags again.
+      if (shift.op == ShiftRotateOp::kRcl || shift.op == ShiftRotateOp::kRcr) {
+        a.mov(scratch_rflags, asmjit::x86::qword_ptr(state, rflags_off));
+        a.bt(scratch_rflags, 0);
       }
 
       const auto count = asmjit::imm(shift.masked_count);
@@ -1239,6 +1349,8 @@ std::optional<CompiledBlock> BlockCompiler::compile(std::span<const iced_x86::In
         case ShiftRotateOp::kSar: a.sar(working, count); break;
         case ShiftRotateOp::kRol: a.rol(working, count); break;
         case ShiftRotateOp::kRor: a.ror(working, count); break;
+        case ShiftRotateOp::kRcl: a.rcl(working, count); break;
+        case ShiftRotateOp::kRcr: a.rcr(working, count); break;
       }
 
       // Same zero-extension-for-free trick as the ALU path: storing the full 64-bit scratch_dst
@@ -1250,7 +1362,10 @@ std::optional<CompiledBlock> BlockCompiler::compile(std::span<const iced_x86::In
       // CF/PF/ZF/SF are architecturally well-defined for every masked count this compiler ever
       // emits (masked count is always in [1, width*8-1], so shift_rm/rotate_left/rotate_right's
       // "count < bits" branch is the only one that can ever apply) and match native hardware
-      // exactly -- safe to trust from the real pushfq. AF is deliberately excluded even though
+      // exactly -- safe to trust from the real pushfq. Same reasoning covers RCL/RCR's CF (which is
+      // all `hw_trusted` ever picks up for those two, since writable_flags_mask excludes PF/ZF/SF
+      // for them already) -- rotate_carry_left/right's own carry-out is architecturally well-defined
+      // and matches a real native rcl/rcr bit for bit. AF is deliberately excluded even though
       // it's part of writable_flags_mask for SHL/SHR/SAR: seven always writes it false, but real
       // hardware leaves it as whatever it already was, so it's handled the same way as OF -- never
       // read off native EFLAGS, and simply left as 0 by omission (see below).
@@ -1273,6 +1388,163 @@ std::optional<CompiledBlock> BlockCompiler::compile(std::span<const iced_x86::In
         }
         a.mov(asmjit::x86::qword_ptr(state, rflags_off), scratch_rflags);
       }
+
+      ++compiled;
+      continue;
+    }
+
+    DescribedShiftCl shift_cl;
+    if (describe_shift_cl(*instrs[i], shift_cl)) {
+      const auto dst_off = gpr_off + static_cast<int32_t>(shift_cl.dst_index) * 8;
+      const auto working = (shift_cl.width == 8) ? scratch_dst : scratch_dst.r32();
+
+      // Load the pre-shift value first, same reason as the compile-time-count path above: the
+      // native shift/rotate destroys it in place, and OF (plus RCL/RCR's carry-seed read) needs
+      // the ORIGINAL bits.
+      if (shift_cl.width == 8) {
+        a.mov(scratch_dst, asmjit::x86::qword_ptr(state, dst_off));
+      } else {
+        a.mov(scratch_dst.r32(), asmjit::x86::dword_ptr(state, dst_off));
+      }
+
+      // Guest CL is the low byte of guest RCX -- load it straight into native cl, UNMASKED. It
+      // stays unmasked all the way to the native op below: real hardware masks a cl-sourced shift
+      // count by the exact same rule as shift_count_mask (0x1F for 32-bit operands, 0x3F for
+      // 64-bit), so there's no need to pre-mask it ourselves for the native op to be correct --
+      // only the runtime zero-check just below needs a masked copy, computed separately into
+      // scratch_flags so cl itself is never touched.
+      a.mov(asmjit::x86::cl, asmjit::x86::byte_ptr(state, gpr_off + 8));
+      a.movzx(scratch_flags.r32(), asmjit::x86::cl);
+      a.and_(scratch_flags.r32(), asmjit::imm(shift_cl.width == 8 ? 0x3Fu : 0x1Fu));
+
+      // masked count == 0: same "value and flags both unaffected, but the destination write-back
+      // still architecturally happens" rule as describe_shift's declined-at-compile-time case --
+      // except CL's count isn't known until now, so this has to be a real runtime branch instead
+      // of simply not compiling the instruction at all.
+      const auto skip_flags = a.new_label();
+      a.test(scratch_flags.r32(), scratch_flags.r32());
+      a.jz(skip_flags);
+
+      const auto msb_bit = asmjit::imm(shift_cl.width * 8 - 1);
+      const auto next_msb_bit = asmjit::imm(shift_cl.width * 8 - 2);
+
+      // OF pre-bits, same formulas as the compile-time-count path -- but ROL/ROR write OF
+      // UNCONDITIONALLY here whenever masked != 0 (we're already inside that branch), unlike the
+      // masked-count-== 1-only gate the imm8/by-1 path uses for them; see rotate_left/rotate_right's
+      // count_is_cl parameter in shift.cpp for the exact rule this reproduces.
+      switch (shift_cl.op) {
+        case ShiftRotateOp::kShl:
+        case ShiftRotateOp::kRol:
+          a.bt(scratch_dst, msb_bit);
+          a.set(asmjit::x86::CondCode::kC, asmjit::x86::r10b);
+          a.bt(scratch_dst, next_msb_bit);
+          a.set(asmjit::x86::CondCode::kC, asmjit::x86::dl);
+          a.xor_(asmjit::x86::r10b, asmjit::x86::dl);
+          break;
+        case ShiftRotateOp::kShr:
+          a.bt(scratch_dst, msb_bit);
+          a.set(asmjit::x86::CondCode::kC, asmjit::x86::r10b);
+          break;
+        case ShiftRotateOp::kSar:
+          a.xor_(scratch_of, scratch_of);
+          break;
+        case ShiftRotateOp::kRor:
+          a.bt(scratch_dst, asmjit::imm(0));
+          a.set(asmjit::x86::CondCode::kC, asmjit::x86::r10b);
+          a.bt(scratch_dst, msb_bit);
+          a.set(asmjit::x86::CondCode::kC, asmjit::x86::dl);
+          a.xor_(asmjit::x86::r10b, asmjit::x86::dl);
+          break;
+        case ShiftRotateOp::kRcl:
+          a.bt(scratch_dst, msb_bit);
+          a.set(asmjit::x86::CondCode::kC, asmjit::x86::r10b);
+          a.bt(scratch_dst, next_msb_bit);
+          a.set(asmjit::x86::CondCode::kC, asmjit::x86::dl);
+          a.xor_(asmjit::x86::r10b, asmjit::x86::dl);
+          break;
+        // RCR's OF formula uses the pre-rotation MSB XORed against the INPUT carry (guest CF) --
+        // just a plain read into dl here, same shape as kRcl's case above. Native CF gets
+        // (re-)seeded for the actual rotate in the unconditional block right below regardless of
+        // which op this is (the xor_ that follows would clobber a seed attempted here anyway --
+        // see that block's comment).
+        case ShiftRotateOp::kRcr:
+          a.bt(scratch_dst, msb_bit);
+          a.set(asmjit::x86::CondCode::kC, asmjit::x86::r10b);
+          a.mov(scratch_rflags, asmjit::x86::qword_ptr(state, rflags_off));
+          a.bt(scratch_rflags, 0);
+          a.set(asmjit::x86::CondCode::kC, asmjit::x86::dl);
+          a.xor_(asmjit::x86::r10b, asmjit::x86::dl);
+          break;
+      }
+
+      // Both RCL and RCR need native CF seeded from guest CF right before the native rotate -- the
+      // OF computation above always ends in an xor_ to combine two bt/set results, and XOR
+      // unconditionally clears CF as an ordinary side effect, so CF can never be trusted to
+      // already hold the right value coming out of that switch.
+      if (shift_cl.op == ShiftRotateOp::kRcl || shift_cl.op == ShiftRotateOp::kRcr) {
+        a.mov(scratch_rflags, asmjit::x86::qword_ptr(state, rflags_off));
+        a.bt(scratch_rflags, 0);
+      }
+
+      switch (shift_cl.op) {
+        case ShiftRotateOp::kShl: a.shl(working, asmjit::x86::cl); break;
+        case ShiftRotateOp::kShr: a.shr(working, asmjit::x86::cl); break;
+        case ShiftRotateOp::kSar: a.sar(working, asmjit::x86::cl); break;
+        case ShiftRotateOp::kRol: a.rol(working, asmjit::x86::cl); break;
+        case ShiftRotateOp::kRor: a.ror(working, asmjit::x86::cl); break;
+        case ShiftRotateOp::kRcl: a.rcl(working, asmjit::x86::cl); break;
+        case ShiftRotateOp::kRcr: a.rcr(working, asmjit::x86::cl); break;
+      }
+
+      // Per-op writable-flags/OF-write rule, matching describe_shift's compile-time-path table
+      // exactly except for ROL/ROR's writes_of, which is unconditionally true here (masked != 0 is
+      // already guaranteed by the branch above).
+      std::uint64_t writable_flags_mask = 0;
+      bool writes_of = false;
+      switch (shift_cl.op) {
+        case ShiftRotateOp::kShl:
+        case ShiftRotateOp::kShr:
+        case ShiftRotateOp::kSar:
+          writable_flags_mask = kAluStatusFlagsMask;
+          writes_of = true;
+          break;
+        case ShiftRotateOp::kRol:
+        case ShiftRotateOp::kRor:
+        case ShiftRotateOp::kRcl:
+        case ShiftRotateOp::kRcr:
+          writable_flags_mask = seven::kFlagCF | seven::kFlagOF;
+          writes_of = true;
+          break;
+      }
+
+      const std::uint64_t dead = dead_flags_masks[i] & kAluStatusFlagsMask;
+      const std::uint64_t live = writable_flags_mask & ~dead;
+      const std::uint64_t hw_trusted = live & (seven::kFlagCF | seven::kFlagPF | seven::kFlagZF | seven::kFlagSF);
+      const bool of_live = writes_of && (live & seven::kFlagOF) != 0;
+
+      if (hw_trusted != 0) {
+        a.pushfq();
+        a.pop(scratch_flags);
+        a.and_(scratch_flags, asmjit::imm(hw_trusted));
+      }
+      if (hw_trusted != 0 || of_live) {
+        a.mov(scratch_rflags, asmjit::x86::qword_ptr(state, rflags_off));
+        a.and_(scratch_rflags, asmjit::imm(~live));
+        if (hw_trusted != 0) a.or_(scratch_rflags, scratch_flags);
+        if (of_live) {
+          a.and_(scratch_of, asmjit::imm(1));
+          a.shl(scratch_of, asmjit::imm(11));  // kFlagOF's bit position, same as real EFLAGS.
+          a.or_(scratch_rflags, scratch_of);
+        }
+        a.mov(asmjit::x86::qword_ptr(state, rflags_off), scratch_rflags);
+      }
+
+      a.bind(skip_flags);
+      // Write-back happens on both paths -- covers the masked-to-zero case's own
+      // architecturally-required write-back (shift_rm's comment) as well as the ordinary case, and
+      // the same zero-extension-for-free trick applies (storing the full 64-bit scratch_dst after
+      // a 32-bit-width op reproduces real hardware's implicit upper-32-bit clear).
+      a.mov(asmjit::x86::qword_ptr(state, dst_off), scratch_dst);
 
       ++compiled;
       continue;

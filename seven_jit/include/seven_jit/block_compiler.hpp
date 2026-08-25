@@ -79,8 +79,14 @@ class CompiledBlock {
 
 // Compiles a supported PREFIX of a lifted, already-decoded basic block into native x86-64 code.
 // Scope (deliberately small -- see Phase 2 notes): ADD/SUB/AND/OR/XOR/CMP/ADC/SBB with a register,
-// immediate, or memory operand; SHL/SHR/SAR/ROL/ROR by 1 or an imm8 count, register operand only
-// (CL-form, RCL/RCR, and memory forms of shifts/rotates are all out of scope). 32-bit and 64-bit
+// immediate, or memory operand; SHL/SHR/SAR/ROL/ROR/RCL/RCR by 1, an imm8 count, or CL, register
+// operand only (memory forms of shifts/rotates are still out of scope). CL-form always compiles
+// and branches internally at runtime on whether the masked count is zero (the 1/imm8 forms decide
+// that at compile time instead and simply decline when it does); ROL/ROR's OF-write rule differs
+// between the two paths (masked-count-== 1-only for 1/imm8, unconditional for CL) -- see
+// classify_shift/classify_shift_cl in block_compiler.cpp. RCL/RCR trust native hardware for CF
+// (architecturally well-defined, matches the interpreter bit for bit) but always compute OF in
+// software, never from native EFLAGS (genuinely undefined there past count 1). 32-bit and 64-bit
 // widths only. Memory operands cover base-register-plus-disp32, SIB (base+index*scale+disp32), and
 // RIP-relative addressing -- no absolute (no-base, non-RIP) addressing, no FS/GS segment overrides
 // (this compiler doesn't apply a segment base, so those decline rather than silently compute the
