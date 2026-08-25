@@ -342,6 +342,40 @@ TEST(KuberaJitExecutor, TightLoopStaysInCompiledCodeAcrossIterations) {
       << "block chaining: passes 3..N should resolve the loop's back edge via the successor hint";
 }
 
+TEST(KuberaJitExecutor, LoopInstructionStaysInCompiledCodeAcrossIterations) {
+  // add eax, ecx ; loop loop_start -- the real LOOP opcode instead of a hand-rolled sub/jne pair.
+  // LOOP is the last instruction in scope the same as any other branch, so both instructions lift
+  // and compile as ONE block, staying resident in compiled code across every pass.
+  const std::vector<std::uint8_t> bytes = {
+      0x01, 0xC8,  // add eax, ecx
+      0xE2, 0xFC,  // loop loop_start (rel8 = -4, back to the add)
+  };
+  constexpr std::uint32_t kIterations = 1000;
+
+  seven::Memory jit_memory{};
+  jit_memory.map(kBase, 0x1000);
+  ASSERT_TRUE(jit_memory.write(kBase, bytes.data(), bytes.size()));
+  seven::CpuState jit_state = seed_state();
+  jit_state.gpr[1] = kIterations;  // rcx
+  seven_jit::JitExecutor jit_executor;
+  const auto jit_result = jit_executor.run(jit_state, jit_memory, kIterations * 2);
+  ASSERT_EQ(jit_result.reason, seven::StopReason::execution_limit);
+
+  seven::Memory interp_memory{};
+  interp_memory.map(kBase, 0x1000);
+  ASSERT_TRUE(interp_memory.write(kBase, bytes.data(), bytes.size()));
+  seven::CpuState interp_state = seed_state();
+  interp_state.gpr[1] = kIterations;
+  seven::Executor interpreter{};
+  const auto interp_result = interpreter.run(interp_state, interp_memory, kIterations * 2);
+  ASSERT_EQ(interp_result.reason, seven::StopReason::execution_limit);
+
+  EXPECT_EQ(jit_state.gpr[0], interp_state.gpr[0]) << "eax";
+  EXPECT_EQ(jit_state.gpr[1], interp_state.gpr[1]) << "rcx";
+  EXPECT_EQ(jit_state.rip, interp_state.rip);
+  EXPECT_EQ(jit_executor.cache_size(), 1u) << "the whole loop body must stay a single cached block";
+}
+
 TEST(KuberaJitExecutor, CallJumpsToCalleeAndRetReturnsToCallerAcrossSeparateCacheEntries) {
   // call callee ; add eax, ecx ; int3 (never reached -- just a clean lift boundary)
   // callee: add eax, ebx ; ret

@@ -792,6 +792,121 @@ TEST(KuberaJit, AllSixteenJccConditionsMatchInterpreter) {
   }
 }
 
+TEST(KuberaJit, LoopFamilyDecrementsAndBranchesMatchInterpreter) {
+  // LOOP/LOOPE/LOOPNE (opcodes 0xE2/0xE1/0xE0), ECX (0x67 address-size-override prefix) and RCX
+  // (default in 64-bit mode) forms, across several starting counter values and rflags ZF states --
+  // every case checked against the interpreter's own handle_code_LOOP*_* behavior (loop.cpp), not a
+  // hand-derived truth table. LOOPE/LOOPNE's ZF check reads whatever an earlier instruction set,
+  // completely unrelated to the decrement's own result -- the flag_patterns loop exercises both.
+  struct Variant {
+    std::uint8_t opcode;
+    const char* name;
+  };
+  const std::vector<Variant> variants = {
+      {0xE2, "LOOP"},
+      {0xE1, "LOOPE"},
+      {0xE0, "LOOPNE"},
+  };
+  const std::vector<std::uint64_t> counters = {0, 1, 2, 5};
+  const std::vector<std::uint64_t> flag_patterns = {0, seven::kFlagZF};
+
+  for (const auto& variant : variants) {
+    for (const bool use_ecx : {false, true}) {
+      std::vector<std::uint8_t> bytes;
+      if (use_ecx) bytes.push_back(0x67);
+      bytes.push_back(variant.opcode);
+      bytes.push_back(0x10);
+
+      const auto instrs = decode_all(bytes);
+      ASSERT_EQ(instrs.size(), 1u) << variant.name << (use_ecx ? " ecx" : " rcx");
+
+      std::vector<const iced_x86::Instruction*> instr_ptrs;
+      std::vector<std::uint64_t> dead_masks;
+      liveness_for(instrs, instr_ptrs, dead_masks);
+
+      seven_jit::BlockCompiler compiler;
+      const auto compiled = compiler.compile(instr_ptrs, dead_masks);
+      ASSERT_TRUE(compiled.has_value()) << variant.name << (use_ecx ? " ecx" : " rcx");
+      EXPECT_TRUE(compiled->ends_in_branch());
+
+      for (const auto counter : counters) {
+        for (const auto flags : flag_patterns) {
+          seven::CpuState jit_state = seed_state();
+          jit_state.gpr[1] = counter;  // ecx/rcx
+          jit_state.rflags = (jit_state.rflags & ~kAluStatusFlagsMask) | flags;
+          seven::Memory jit_memory{};
+          const auto jit_result = compiled->run(jit_state, jit_memory);
+          EXPECT_EQ(jit_result.instructions_completed, 1u);
+
+          seven::CpuState interp_state = seed_state();
+          interp_state.gpr[1] = counter;
+          interp_state.rflags = (interp_state.rflags & ~kAluStatusFlagsMask) | flags;
+          seven::Memory memory{};
+          seven::Executor executor{};
+          memory.map(kBase, 0x1000);
+          ASSERT_TRUE(memory.write(kBase, bytes.data(), bytes.size()));
+          const auto step_result = executor.step(interp_state, memory);
+          ASSERT_EQ(step_result.reason, seven::StopReason::none);
+
+          EXPECT_EQ(jit_state.gpr[1], interp_state.gpr[1])
+              << variant.name << (use_ecx ? " ecx" : " rcx") << " counter=" << counter << " flags=" << flags;
+          EXPECT_EQ(jit_state.rip, interp_state.rip)
+              << variant.name << (use_ecx ? " ecx" : " rcx") << " counter=" << counter << " flags=" << flags;
+          EXPECT_EQ(jit_state.rflags, interp_state.rflags) << "LOOP family must never write flags";
+        }
+      }
+    }
+  }
+}
+
+TEST(KuberaJit, JecxzJrcxzBranchesWhenCounterIsZeroMatchesInterpreter) {
+  // JECXZ/JRCXZ (opcode 0xE3, ECX via 0x67 prefix, RCX default) -- no decrement, branches iff the
+  // counter is ALREADY zero, the opposite polarity from LOOP. 0x100000000 specifically checks that
+  // the ECX form only looks at the low 32 bits (ECX==0 even though RCX != 0, so jecxz must still
+  // take the branch there, while jrcxz on the same value must not).
+  const std::vector<std::uint64_t> counters = {0, 1, 2, 0xFFFFFFFFull, 0x100000000ull};
+
+  for (const bool use_ecx : {false, true}) {
+    std::vector<std::uint8_t> bytes;
+    if (use_ecx) bytes.push_back(0x67);
+    bytes.push_back(0xE3);
+    bytes.push_back(0x10);
+
+    const auto instrs = decode_all(bytes);
+    ASSERT_EQ(instrs.size(), 1u) << (use_ecx ? "jecxz" : "jrcxz");
+
+    std::vector<const iced_x86::Instruction*> instr_ptrs;
+    std::vector<std::uint64_t> dead_masks;
+    liveness_for(instrs, instr_ptrs, dead_masks);
+
+    seven_jit::BlockCompiler compiler;
+    const auto compiled = compiler.compile(instr_ptrs, dead_masks);
+    ASSERT_TRUE(compiled.has_value()) << (use_ecx ? "jecxz" : "jrcxz");
+    EXPECT_TRUE(compiled->ends_in_branch());
+
+    for (const auto counter : counters) {
+      seven::CpuState jit_state = seed_state();
+      jit_state.gpr[1] = counter;
+      seven::Memory jit_memory{};
+      const auto jit_result = compiled->run(jit_state, jit_memory);
+      EXPECT_EQ(jit_result.instructions_completed, 1u);
+
+      seven::CpuState interp_state = seed_state();
+      interp_state.gpr[1] = counter;
+      seven::Memory memory{};
+      seven::Executor executor{};
+      memory.map(kBase, 0x1000);
+      ASSERT_TRUE(memory.write(kBase, bytes.data(), bytes.size()));
+      const auto step_result = executor.step(interp_state, memory);
+      ASSERT_EQ(step_result.reason, seven::StopReason::none);
+
+      EXPECT_EQ(jit_state.gpr[1], interp_state.gpr[1]) << (use_ecx ? "jecxz" : "jrcxz") << " counter=" << counter;
+      EXPECT_EQ(jit_state.rip, interp_state.rip) << (use_ecx ? "jecxz" : "jrcxz") << " counter=" << counter;
+      EXPECT_EQ(jit_state.rflags, interp_state.rflags) << "JECXZ/JRCXZ must never write flags";
+    }
+  }
+}
+
 TEST(KuberaJit, JmpForwardSetsRipDirectlyAndMatchesInterpreter) {
   const std::vector<std::uint8_t> bytes = {
       0x01, 0xC8,  // add eax, ecx

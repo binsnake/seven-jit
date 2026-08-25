@@ -89,7 +89,10 @@ class CompiledBlock {
 // flow: JMP/Jcc (all 16 conditions) and CALL/RET, rel8/rel32 direct forms; JMP/CALL RM64/RM32
 // indirect forms (register or memory target, same addressing rules as above -- RM32 is included
 // because that's how a real `jmp reg`/`call [mem]` decodes without a redundant REX.W, even though
-// it's architecturally a 64-bit indirect branch in long mode) -- no far forms, no JECXZ/JRCXZ/LOOP.
+// it's architecturally a 64-bit indirect branch in long mode); LOOP/LOOPE/LOOPNE and JECXZ/JRCXZ
+// (ECX/RCX only -- the register tested/decremented is never touched by any flag, so unlike Jcc
+// this doesn't need the popfq/native-Jcc trick, just a plain register test/dec and, for LOOPE/
+// LOOPNE, a direct read of guest rflags' ZF bit) -- no far forms.
 // A branch is always the LAST instruction a compile() call emits; see
 // ends_in_branch() below for how the caller has to treat a branch-terminated block differently
 // from a straight-line one. PUSH/POP, register and immediate forms only (no memory-operand

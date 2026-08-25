@@ -499,8 +499,7 @@ bool describe_push_pop(const iced_x86::Instruction& instr, DescribedPushPop& out
   }
 }
 
-// Near control flow, direct and now indirect too -- no far forms, no JECXZ/JRCXZ/LOOP (not
-// flag-based, would need a register-compare branch this compiler doesn't emit anywhere else), no
+// Near control flow, direct and now indirect too, plus the JECXZ/LOOP family -- no far forms, no
 // RETF/IRET (mode-switching). Indirect JMP/CALL cover both the RM64 and RM32-labeled encodings
 // (register or base/SIB/RIP-relative memory target) -- see the comment on the JMP_RM64/CALL_RM64
 // case below for why RM32 has to be included too, not just RM64. Always compiled as the LAST
@@ -511,14 +510,25 @@ bool describe_push_pop(const iced_x86::Instruction& instr, DescribedPushPop& out
 // why compute_flag_liveness needs no changes for this: the interpreter's own block-lifting logic
 // already stops lifting at any non-`FlowControl::NEXT` instruction (see executor.cpp), so a branch
 // is already the last instruction in any liveness-computed span, and it never writes a flag itself
-// -- there is no way for it to sit between an elided write and its covering instruction.
-enum class BranchKind { kJmp, kJcc, kCall, kRet, kJmpIndirect, kCallIndirect };
+// -- there is no way for it to sit between an elided write and its covering instruction. (LOOPE/
+// LOOPNE READ a flag -- ZF -- but flag_liveness.cpp already accounts for that read like any other,
+// and being the span's last instruction means there's no elided write downstream of it to worry
+// about either way.)
+enum class BranchKind { kJmp, kJcc, kCall, kRet, kJmpIndirect, kCallIndirect, kLoopFamily };
+
+// LOOP decrements the counter and branches iff it's still nonzero; LOOPE/LOOPNE additionally
+// require the counter be nonzero AND guest rflags' ZF match (== for LOOPE, != for LOOPNE) --
+// crucially, that ZF read is whatever an EARLIER instruction last set, completely unrelated to the
+// decrement's own result, so it needs its own separate check, not the decrement's native flags.
+// JECXZ/JRCXZ don't decrement at all -- they just test whether the counter is ALREADY zero, with
+// the OPPOSITE branch polarity from LOOP (branches WHEN zero, not when nonzero).
+enum class LoopFamilyKind { kLoop, kLoope, kLoopne, kJecxz };
 
 struct DescribedBranch {
   BranchKind kind = BranchKind::kJmp;
   asmjit::x86::CondCode cond = asmjit::x86::CondCode::kO;  // valid only for kJcc
-  std::uint64_t target = 0;       // valid for kJmp/kJcc/kCall -- a compile-time-constant near target
-  std::uint64_t fallthrough = 0;  // valid for kJcc (not-taken) and kCall/kCallIndirect (pushed return address)
+  std::uint64_t target = 0;       // valid for kJmp/kJcc/kCall/kLoopFamily -- a compile-time-constant near target
+  std::uint64_t fallthrough = 0;  // valid for kJcc/kLoopFamily (not-taken) and kCall/kCallIndirect (pushed return address)
   std::uint16_t ret_imm16 = 0;    // valid only for kRet -- extra bytes RET adds to rsp
 
   // kJmpIndirect/kCallIndirect only -- the target isn't a compile-time constant, it's read from a
@@ -526,6 +536,11 @@ struct DescribedBranch {
   bool target_is_memory = false;
   unsigned target_reg_index = 0;  // valid if !target_is_memory
   MemOperand target_mem{};        // valid if target_is_memory
+
+  // kLoopFamily only.
+  LoopFamilyKind loop_kind = LoopFamilyKind::kLoop;
+  unsigned counter_reg_index = 1;  // always ECX/RCX's gpr[] index
+  int counter_width = 4;           // 4 (ECX) or 8 (RCX)
 };
 
 // Hand-mapped from iced_x86::Code straight to the matching native asmjit::x86::CondCode, rather
@@ -592,6 +607,60 @@ bool classify_branch(const iced_x86::Instruction& instr, DescribedBranch& out) {
       }
       return true;
     }
+    // Only the _64_ECX/_64_RCX (LOOP family) and _REL8_64 (JECXZ/JRCXZ) forms are reachable at
+    // all -- this compiler's decoder is always constructed at bitness 64 (see compile_at), and the
+    // 16/32-bit-suffixed Code values correspond to a 16- or 32-bit-mode DECODER, not an address-size
+    // prefix within 64-bit mode, the exact same reason classify_branch already only matches Jcc's
+    // _REL8_64/_REL32_64 variants above. ECX vs RCX (JECXZ vs JRCXZ, or the two LOOP suffixes) IS
+    // address-size-prefix-driven and both remain fully reachable from a 64-bit decode.
+    case Code::LOOP_REL8_64_ECX:
+      out.kind = BranchKind::kLoopFamily;
+      out.loop_kind = LoopFamilyKind::kLoop;
+      out.counter_width = 4;
+      out.target = instr.near_branch64();
+      return true;
+    case Code::LOOP_REL8_64_RCX:
+      out.kind = BranchKind::kLoopFamily;
+      out.loop_kind = LoopFamilyKind::kLoop;
+      out.counter_width = 8;
+      out.target = instr.near_branch64();
+      return true;
+    case Code::LOOPE_REL8_64_ECX:
+      out.kind = BranchKind::kLoopFamily;
+      out.loop_kind = LoopFamilyKind::kLoope;
+      out.counter_width = 4;
+      out.target = instr.near_branch64();
+      return true;
+    case Code::LOOPE_REL8_64_RCX:
+      out.kind = BranchKind::kLoopFamily;
+      out.loop_kind = LoopFamilyKind::kLoope;
+      out.counter_width = 8;
+      out.target = instr.near_branch64();
+      return true;
+    case Code::LOOPNE_REL8_64_ECX:
+      out.kind = BranchKind::kLoopFamily;
+      out.loop_kind = LoopFamilyKind::kLoopne;
+      out.counter_width = 4;
+      out.target = instr.near_branch64();
+      return true;
+    case Code::LOOPNE_REL8_64_RCX:
+      out.kind = BranchKind::kLoopFamily;
+      out.loop_kind = LoopFamilyKind::kLoopne;
+      out.counter_width = 8;
+      out.target = instr.near_branch64();
+      return true;
+    case Code::JECXZ_REL8_64:
+      out.kind = BranchKind::kLoopFamily;
+      out.loop_kind = LoopFamilyKind::kJecxz;
+      out.counter_width = 4;
+      out.target = instr.near_branch64();
+      return true;
+    case Code::JRCXZ_REL8_64:
+      out.kind = BranchKind::kLoopFamily;
+      out.loop_kind = LoopFamilyKind::kJecxz;
+      out.counter_width = 8;
+      out.target = instr.near_branch64();
+      return true;
     default:
       break;
   }
@@ -1352,6 +1421,62 @@ std::optional<CompiledBlock> BlockCompiler::compile(std::span<const iced_x86::In
 
           a.mov(scratch_dst, asmjit::x86::qword_ptr(asmjit::x86::rsp, kTargetSlotOffset));
           a.mov(asmjit::x86::qword_ptr(state, rip_off), scratch_dst);
+          break;
+        }
+        case BranchKind::kLoopFamily: {
+          // Matches loop.cpp's decrement_counter/loop_common/jcxz_common exactly: LOOP/LOOPE/LOOPNE
+          // decrement the counter FIRST (write-back happens regardless of whether the branch ends
+          // up taken), then check for zero; only LOOPE/LOOPNE additionally check guest rflags' ZF
+          // -- a value some EARLIER instruction set, unrelated to this decrement's own result, so
+          // it's read from state->rflags rather than trusted from native flags. JECXZ/JRCXZ never
+          // decrement at all, and branch on the OPPOSITE polarity (taken when already zero).
+          const auto taken = a.new_label();
+          const auto not_taken = a.new_label();
+          const auto done = a.new_label();
+          const auto counter_off = gpr_off + static_cast<int32_t>(branch.counter_reg_index) * 8;
+          const bool is_64 = branch.counter_width == 8;
+
+          if (branch.loop_kind == LoopFamilyKind::kJecxz) {
+            if (is_64) {
+              a.mov(scratch_dst, asmjit::x86::qword_ptr(state, counter_off));
+              a.test(scratch_dst, scratch_dst);
+            } else {
+              a.mov(scratch_dst.r32(), asmjit::x86::dword_ptr(state, counter_off));
+              a.test(scratch_dst.r32(), scratch_dst.r32());
+            }
+            a.j(asmjit::x86::CondCode::kZ, taken);
+            a.jmp(not_taken);
+          } else {
+            // A native 32-bit dec zero-extends into the full 64-bit register on write, same as
+            // every other 32-bit destination write this compiler already relies on -- storing the
+            // full 64-bit scratch_dst back either way reproduces write_register's own masking for
+            // free, no separate AND needed.
+            if (is_64) {
+              a.mov(scratch_dst, asmjit::x86::qword_ptr(state, counter_off));
+              a.dec(scratch_dst);
+              a.mov(asmjit::x86::qword_ptr(state, counter_off), scratch_dst);
+            } else {
+              a.mov(scratch_dst.r32(), asmjit::x86::dword_ptr(state, counter_off));
+              a.dec(scratch_dst.r32());
+              a.mov(asmjit::x86::qword_ptr(state, counter_off), scratch_dst);
+            }
+            a.j(asmjit::x86::CondCode::kZ, not_taken);
+            if (branch.loop_kind != LoopFamilyKind::kLoop) {
+              a.test(asmjit::x86::qword_ptr(state, rflags_off), asmjit::imm(seven::kFlagZF));
+              const bool want_zf = branch.loop_kind == LoopFamilyKind::kLoope;
+              a.j(want_zf ? asmjit::x86::CondCode::kZ : asmjit::x86::CondCode::kNZ, not_taken);
+            }
+            a.jmp(taken);
+          }
+
+          a.bind(taken);
+          a.mov(scratch_dst, asmjit::imm(branch.target));
+          a.mov(asmjit::x86::qword_ptr(state, rip_off), scratch_dst);
+          a.jmp(done);
+          a.bind(not_taken);
+          a.mov(scratch_dst, asmjit::imm(branch.fallthrough));
+          a.mov(asmjit::x86::qword_ptr(state, rip_off), scratch_dst);
+          a.bind(done);
           break;
         }
       }
