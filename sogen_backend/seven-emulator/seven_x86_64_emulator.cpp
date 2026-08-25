@@ -163,7 +163,15 @@ void emulate_cpuid_defaults(seven::CpuState& state) {
 
 bool ranges_overlap(uint64_t a_base, uint64_t a_size, uint64_t b_base, uint64_t b_size) {
   if (a_size == 0 || b_size == 0) return false;
-  return a_base < (b_base + b_size) && b_base < (a_base + a_size);
+  // a_base/a_size is a decoded instruction's own memory access -- guest-controlled via register
+  // values, so a_base + a_size can wrap past the top of the address space for a high enough
+  // address. A plain non-wrapping comparison against the wrapped value would then misclassify
+  // which access actually caused a fault, so treat either side wrapping as "can't rule out
+  // overlap" rather than risk silently attributing a violation to the wrong operand.
+  const auto a_end = a_base + a_size;
+  const auto b_end = b_base + b_size;
+  if (a_end < a_base || b_end < b_base) return true;
+  return a_base < b_end && b_base < a_end;
 }
 
 struct decoded_memory_access {
