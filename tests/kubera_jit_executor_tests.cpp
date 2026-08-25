@@ -796,3 +796,82 @@ TEST(KuberaJitExecutor, RecycleDropsCacheAndStillMatchesInterpreterAfterward) {
   }
   EXPECT_EQ(jit_state.rflags & kAluStatusFlagsMask, interp_state.rflags & kAluStatusFlagsMask);
 }
+
+// The two tests below exist to pin down, through actually-compiled native code rather than just
+// reading block_compiler.cpp's emit_mem_call, that the JIT-visible fast-path memory TLB
+// (seven::Memory::jit_tlb) can never be used to read or write a byte the interpreter's own
+// permission checks would have refused. Both warm a jit_tlb slot for a page via one compiled
+// access, then mutate that page's mapping (reprotect/unmap) -- which Memory documents as always
+// clearing jit_tlb -- and rerun the exact same cached CompiledBlock, so the second access has to
+// go through the fast path's TLB-tag comparison for real, not just the slow path a fresh compile
+// would always take anyway.
+TEST(KuberaJitExecutor, FastPathWriteIsBlockedAfterReprotectToReadOnly) {
+  constexpr std::uint64_t kTarget = 0x2000;
+  const std::vector<std::uint8_t> bytes = {0x89, 0x03};  // mov [rbx], eax
+
+  seven::Memory memory{};
+  memory.map(kBase, 0x1000);
+  memory.map(kTarget, 0x1000);
+  ASSERT_TRUE(memory.write(kBase, bytes.data(), bytes.size()));
+
+  seven::CpuState state = seed_state();
+  state.gpr[3] = kTarget;  // rbx
+  seven_jit::JitExecutor jit_executor;
+
+  // First pass: page is still read-write, the write succeeds via the slow-path trampoline, which
+  // warms jit_tlb for kTarget's page as a side effect (see refresh_jit_tlb_slot).
+  state.rip = kBase;
+  ASSERT_EQ(jit_executor.run(state, memory, 1).reason, seven::StopReason::execution_limit);
+  ASSERT_EQ(jit_executor.cache_size(), 1u);
+
+  memory.reprotect(kTarget, 0x1000, static_cast<seven::MemoryPermissionMask>(seven::MemoryPermission::read));
+
+  // Second pass reuses the exact same cached CompiledBlock (no self-modifying write happened, so
+  // nothing invalidates the cache entry) -- if the fast path trusted a stale cached permission
+  // byte instead of noticing jit_tlb was cleared, this write would silently succeed against a
+  // page the guest can no longer write to. Snapshot what pass 1 already wrote first -- the page
+  // still holds that value either way, this is only checking pass 2 never landed on top of it.
+  std::uint8_t before[4] = {};
+  ASSERT_TRUE(memory.read(kTarget, before, sizeof(before)));
+
+  state.rip = kBase;
+  state.gpr[0] = 0x41414141u;  // eax -- a recognizable value the read-only page must never see
+  const auto result = jit_executor.run(state, memory, 1);
+  EXPECT_EQ(result.reason, seven::StopReason::page_fault);
+
+  std::uint8_t after[4] = {};
+  ASSERT_TRUE(memory.read(kTarget, after, sizeof(after)));
+  EXPECT_EQ(after[0], before[0]);
+  EXPECT_EQ(after[1], before[1]);
+  EXPECT_EQ(after[2], before[2]);
+  EXPECT_EQ(after[3], before[3]);
+  EXPECT_NE(after[0], 0x41u) << "the blocked write must not have landed";
+}
+
+TEST(KuberaJitExecutor, FastPathReadIsBlockedAfterUnmap) {
+  constexpr std::uint64_t kTarget = 0x2000;
+  const std::vector<std::uint8_t> bytes = {0x8B, 0x03};  // mov eax, [rbx]
+
+  seven::Memory memory{};
+  memory.map(kBase, 0x1000);
+  memory.map(kTarget, 0x1000);
+  ASSERT_TRUE(memory.write(kBase, bytes.data(), bytes.size()));
+
+  seven::CpuState state = seed_state();
+  state.gpr[3] = kTarget;  // rbx
+  seven_jit::JitExecutor jit_executor;
+
+  // First pass warms jit_tlb for kTarget's page via the slow-path read trampoline.
+  state.rip = kBase;
+  ASSERT_EQ(jit_executor.run(state, memory, 1).reason, seven::StopReason::execution_limit);
+  ASSERT_EQ(jit_executor.cache_size(), 1u);
+
+  // unmap() erases the underlying PageEntry outright -- a jit_tlb slot still pointing at its old
+  // host_data would be a genuine dangling-pointer read, not just a logically-stale permission
+  // check, if unmap() didn't clear jit_tlb before erasing.
+  memory.unmap(kTarget, 0x1000);
+
+  state.rip = kBase;
+  const auto result = jit_executor.run(state, memory, 1);
+  EXPECT_EQ(result.reason, seven::StopReason::page_fault);
+}
