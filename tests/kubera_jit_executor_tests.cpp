@@ -93,6 +93,47 @@ TEST(KuberaJitExecutor, ReusesCompiledBlockAcrossRepeatedVisits) {
   EXPECT_EQ(static_cast<std::uint32_t>(state.gpr[0]), expected_eax);
 }
 
+TEST(KuberaJitExecutor, CalloutInstructionCompilesInlineAndStaysCachedAcrossVisits) {
+  // add eax, ecx ; imul eax, ecx (callout -- not natively compiled, but eligible) ; sub eax, ebx.
+  // The callout must not force compile_at() onto the partial-prefix (no-elision) path or force a
+  // recompile on every visit -- the whole span should compile as one block and stay cached exactly
+  // like any other fully-native one.
+  const std::vector<std::uint8_t> bytes = {
+      0x01, 0xC8,        // add eax, ecx
+      0x0F, 0xAF, 0xC1,  // imul eax, ecx
+      0x29, 0xD8,        // sub eax, ebx
+  };
+  seven::Memory memory{};
+  memory.map(kBase, 0x1000);
+  ASSERT_TRUE(memory.write(kBase, bytes.data(), bytes.size()));
+
+  seven::CpuState state = seed_state();
+  seven_jit::JitExecutor jit_executor;
+  for (int i = 0; i < 10; ++i) {
+    state.rip = kBase;
+    const auto result = jit_executor.run(state, memory, 3);
+    ASSERT_EQ(result.reason, seven::StopReason::execution_limit);
+  }
+  EXPECT_EQ(jit_executor.cache_size(), 1u);
+  EXPECT_EQ(jit_executor.compile_count(), 1u);
+
+  seven::CpuState interp_state = seed_state();
+  seven::Memory interp_memory{};
+  interp_memory.map(kBase, 0x1000);
+  ASSERT_TRUE(interp_memory.write(kBase, bytes.data(), bytes.size()));
+  seven::Executor interpreter{};
+  for (int i = 0; i < 10; ++i) {
+    interp_state.rip = kBase;
+    const auto result = interpreter.run(interp_state, interp_memory, 3);
+    ASSERT_EQ(result.reason, seven::StopReason::execution_limit);
+  }
+
+  for (std::size_t i = 0; i < 8; ++i) {
+    EXPECT_EQ(state.gpr[i], interp_state.gpr[i]) << "gpr[" << i << "]";
+  }
+  EXPECT_EQ(state.rflags & kAluStatusFlagsMask, interp_state.rflags & kAluStatusFlagsMask);
+}
+
 TEST(KuberaJitExecutor, InvalidatesCacheOnSelfModifyingWrite) {
   seven::Memory memory{};
   memory.map(kBase, 0x1000);

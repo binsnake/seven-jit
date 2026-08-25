@@ -1,9 +1,16 @@
 #include "seven_jit/block_compiler.hpp"
 
 #include <cstddef>
+#include <vector>
 
 #include <asmjit/x86.h>
 
+#include <iced_x86/flow_control.hpp>
+#include <iced_x86/instruction_info.hpp>
+
+#include "seven/executor.hpp"
+#include "seven/flag_liveness.hpp"
+#include "seven/handler_helpers.hpp"
 #include "seven/memory.hpp"
 
 namespace seven_jit {
@@ -490,6 +497,62 @@ bool seven_jit_mem_write(seven::Memory* memory, std::uint64_t address, const voi
   return memory->write(address, src, size);
 }
 
+// True if any explicit operand is an XMM/YMM/ZMM/MM register. Dispatching a SIMD instruction
+// through the interpreter's real handler would also need Executor's simd_profile_allows() gate
+// (AVX/AVX-512 enablement, vector width vs. the configured SIMD profile) -- this bridge doesn't
+// wire that up, so SIMD stays out of scope for it rather than risk skipping that check.
+bool touches_vector_register(const iced_x86::Instruction& instr) {
+  for (std::uint32_t i = 0; i < instr.op_count(); ++i) {
+    if (instr.op_kind(i) != iced_x86::OpKind::REGISTER) continue;
+    const auto reg = instr.op_register(i);
+    if (reg >= iced_x86::Register::XMM0 && reg <= iced_x86::Register::ZMM31) return true;
+    if (reg >= iced_x86::Register::MM0 && reg <= iced_x86::Register::MM7) return true;
+  }
+  return false;
+}
+
+// Eligible for the callout bridge below: no control-flow change (rules out CALL/RET/JMP/Jcc/LOOP/
+// JECXZ/INT/IRET -- all their next-rip semantics, which this bridge doesn't replicate), not a
+// trap-kind instruction (SYSCALL/CPUID/RDTSC/RDTSCP/INT* -- those need trap-hook dispatch, not
+// this), no SIMD register operand (see touches_vector_register), and can't fault. That last one is
+// what actually matters for flag-liveness soundness: can_fault() is the same classifier
+// compute_flag_liveness uses to force an earlier flag write to stay live across anything that
+// might fault before its "cover" runs -- an instruction this bridge routes through
+// dispatch_handler() is no different from one BlockCompiler compiles directly, so it needs the
+// exact same treatment, not a separately-maintained guess.
+bool classify_callout(const iced_x86::Instruction& instr) {
+  if (iced_x86::InstructionExtensions::flow_control(instr) != iced_x86::FlowControl::NEXT) return false;
+  if (seven::Executor::is_trap_instruction(instr.code())) return false;
+  if (touches_vector_register(instr)) return false;
+  if (seven::can_fault(instr)) return false;
+  return true;
+}
+
+// Runs ONE instruction through the exact same per-opcode handler the interpreter uses
+// (Executor::dispatch_handler), for an instruction BlockCompiler doesn't compile natively itself.
+// `instr` points into CompiledBlock's own copy (see callout_instrs below), not the transient span
+// compile() was called with -- it has to stay valid for as long as the compiled block does, not
+// just for this compile() call.
+std::uint8_t seven_jit_callout(seven::CpuState* state, seven::Memory* memory, const iced_x86::Instruction* instr,
+                                std::uint64_t next_rip) {
+  seven::detail::set_dead_flags_mask(0);
+  seven::ExecutionContext ctx{*state, *memory, *instr, next_rip, false};
+  const auto result = seven::Executor::dispatch_handler(ctx, instr->code());
+  if (result.reason != seven::StopReason::none) return 0;
+  state->rip = ctx.control_flow_taken ? seven::mask_instruction_pointer(*state, state->rip) : ctx.next_rip;
+  state->gpr[4] = seven::mask_stack_pointer(*state, state->gpr[4]);
+  return 1;
+}
+
+// A callout call bakes a pointer to its own Instruction copy directly into the compiled code as an
+// immediate, so that copy has to outlive the compile() call the same way the JitRuntime itself
+// does -- bundled into one keepalive object rather than adding a second shared_ptr field to
+// CompiledBlock.
+struct RuntimeKeepalive {
+  std::shared_ptr<asmjit::JitRuntime> rt;
+  std::vector<iced_x86::Instruction> callout_instrs;
+};
+
 }  // namespace
 
 struct BlockCompiler::Impl {
@@ -585,6 +648,36 @@ std::optional<CompiledBlock> BlockCompiler::compile(std::span<const iced_x86::In
     a.jmp(epilogue);
     a.bind(ok);
   };
+
+  // Calls seven_jit_callout(state, memory_reg, instr_ptr, next_rip). instr_ptr and next_rip are
+  // both compile-time constants (the callout'd instruction's own address/length never change), so
+  // they're baked in as immediates rather than computed. On failure, reports the instruction's own
+  // address as the fault location -- matches what Executor::unsupported() itself reports for the
+  // same StopReason::unsupported_instruction case, since there's no guest memory address to point
+  // at here.
+  const auto emit_callout_call = [&](const iced_x86::Instruction* instr_ptr, std::uint64_t instr_ip,
+                                      std::uint64_t next_rip, std::size_t fault_index) {
+    a.mov(asmjit::x86::rcx, state);
+    a.mov(asmjit::x86::rdx, memory_reg);
+    a.mov(asmjit::x86::r8, asmjit::imm(reinterpret_cast<std::uint64_t>(instr_ptr)));
+    a.mov(asmjit::x86::r9, asmjit::imm(next_rip));
+    a.mov(call_target, asmjit::imm(reinterpret_cast<std::uint64_t>(&seven_jit_callout)));
+    a.call(call_target);
+    const auto ok = a.new_label();
+    a.test(asmjit::x86::al, asmjit::x86::al);
+    a.j(asmjit::x86::CondCode::kNZ, ok);
+    a.mov(scratch_src, asmjit::imm(instr_ip));
+    a.mov(asmjit::x86::qword_ptr(fault_out), scratch_src);
+    a.mov(asmjit::x86::rax, asmjit::imm(fault_index));
+    a.jmp(epilogue);
+    a.bind(ok);
+  };
+
+  // Storage for callout'd instructions' own copies -- see RuntimeKeepalive. Reserved up front so
+  // push_back never reallocates mid-loop and invalidates a pointer already baked into earlier
+  // codegen.
+  std::vector<iced_x86::Instruction> callout_instrs;
+  callout_instrs.reserve(instrs.size());
 
   std::size_t compiled = 0;
   bool ends_in_branch = false;
@@ -883,6 +976,15 @@ std::optional<CompiledBlock> BlockCompiler::compile(std::span<const iced_x86::In
       break;
     }
 
+    if (classify_callout(*instrs[i])) {
+      callout_instrs.push_back(*instrs[i]);
+      const auto instr_ip = instrs[i]->ip();
+      const auto next_rip = instr_ip + instrs[i]->length();
+      emit_callout_call(&callout_instrs.back(), instr_ip, next_rip, i);
+      ++compiled;
+      continue;
+    }
+
     break;
   }
 
@@ -896,7 +998,10 @@ std::optional<CompiledBlock> BlockCompiler::compile(std::span<const iced_x86::In
   const asmjit::Error err = impl_->rt->add(&fn, &code);
   if (err != asmjit::kErrorOk || fn == nullptr) return std::nullopt;
 
-  return CompiledBlock(fn, compiled, ends_in_branch, std::shared_ptr<void>(impl_->rt));
+  auto keepalive = std::make_shared<RuntimeKeepalive>();
+  keepalive->rt = impl_->rt;
+  keepalive->callout_instrs = std::move(callout_instrs);
+  return CompiledBlock(fn, compiled, ends_in_branch, std::shared_ptr<void>(std::move(keepalive)));
 }
 
 }  // namespace seven_jit

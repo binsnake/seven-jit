@@ -286,12 +286,14 @@ TEST(KuberaJit, ShiftRotateChainMatchesInterpreter) {
   EXPECT_EQ(jit_state.rflags & kAluStatusFlagsMask, interp_state.rflags & kAluStatusFlagsMask);
 }
 
-TEST(KuberaJit, ShiftMaskedCountZeroStopsCompilation) {
+TEST(KuberaJit, ShiftMaskedCountZeroFallsBackToCalloutAndMatchesInterpreter) {
   // shl eax, 32 masks to a count of 0 for a 32-bit destination (mask is 0x1F, not width-1) --
   // architecturally the value and flags are unaffected, but the write-back still has to happen for
-  // 32-bit zero-extension (see shift_rm's comment in shift.cpp). BlockCompiler doesn't special-case
-  // that no-op path; it just declines this one instruction, same as any other unsupported one, and
-  // lets the interpreter -- which already handles it correctly -- take it.
+  // 32-bit zero-extension (see shift_rm's comment in shift.cpp). BlockCompiler's own shift codegen
+  // doesn't special-case that no-op path and declines it, same as any other instruction it doesn't
+  // know how to compile -- but it's register-only and can't fault, so the callout bridge picks it
+  // up and routes it through the interpreter's own (already-correct) handler instead of dropping
+  // it to the interpreter and stopping native compilation there.
   const std::vector<std::uint8_t> bytes = {
       0x01, 0xC8,        // add eax, ecx
       0xC1, 0xE0, 0x20,  // shl eax, 32  (32 & 31 == 0)
@@ -306,7 +308,65 @@ TEST(KuberaJit, ShiftMaskedCountZeroStopsCompilation) {
   seven_jit::BlockCompiler compiler;
   const auto compiled = compiler.compile(instr_ptrs, dead_masks);
   ASSERT_TRUE(compiled.has_value());
-  EXPECT_EQ(compiled->instructions_compiled(), 1u);
+  EXPECT_EQ(compiled->instructions_compiled(), instrs.size());
+
+  seven::CpuState jit_state = seed_state();
+  seven::Memory jit_memory{};
+  const auto jit_result = compiled->run(jit_state, jit_memory);
+  EXPECT_EQ(jit_result.instructions_completed, compiled->instructions_compiled());
+
+  seven::CpuState interp_state = seed_state();
+  seven::Memory memory{};
+  seven::Executor executor{};
+  memory.map(kBase, 0x1000);
+  ASSERT_TRUE(memory.write(kBase, bytes.data(), bytes.size()));
+  const auto result = executor.run(interp_state, memory, instrs.size());
+  ASSERT_EQ(result.reason, seven::StopReason::execution_limit);
+
+  for (std::size_t i = 0; i < 8; ++i) {
+    EXPECT_EQ(jit_state.gpr[i], interp_state.gpr[i]) << "gpr[" << i << "]";
+  }
+  EXPECT_EQ(jit_state.rflags & kAluStatusFlagsMask, interp_state.rflags & kAluStatusFlagsMask);
+}
+
+TEST(KuberaJit, CalloutInstructionCompilesInlineBetweenNativeOnesAndMatchesInterpreter) {
+  // add eax, ecx (native) ; imul eax, ecx (callout -- IMUL isn't natively compiled, but it's
+  // register-only and can't fault) ; sub eax, ebx (native) -- the whole three-instruction span
+  // compiles as ONE block, not a native prefix that stops at IMUL.
+  const std::vector<std::uint8_t> bytes = {
+      0x01, 0xC8,        // add eax, ecx
+      0x0F, 0xAF, 0xC1,  // imul eax, ecx
+      0x29, 0xD8,        // sub eax, ebx
+  };
+  const auto instrs = decode_all(bytes);
+  ASSERT_EQ(instrs.size(), 3u);
+
+  std::vector<const iced_x86::Instruction*> instr_ptrs;
+  std::vector<std::uint64_t> dead_masks;
+  liveness_for(instrs, instr_ptrs, dead_masks);
+
+  seven_jit::BlockCompiler compiler;
+  const auto compiled = compiler.compile(instr_ptrs, dead_masks);
+  ASSERT_TRUE(compiled.has_value());
+  EXPECT_EQ(compiled->instructions_compiled(), instrs.size());
+
+  seven::CpuState jit_state = seed_state();
+  seven::Memory jit_memory{};
+  const auto jit_result = compiled->run(jit_state, jit_memory);
+  EXPECT_EQ(jit_result.instructions_completed, compiled->instructions_compiled());
+
+  seven::CpuState interp_state = seed_state();
+  seven::Memory memory{};
+  seven::Executor executor{};
+  memory.map(kBase, 0x1000);
+  ASSERT_TRUE(memory.write(kBase, bytes.data(), bytes.size()));
+  const auto result = executor.run(interp_state, memory, instrs.size());
+  ASSERT_EQ(result.reason, seven::StopReason::execution_limit);
+
+  for (std::size_t i = 0; i < 8; ++i) {
+    EXPECT_EQ(jit_state.gpr[i], interp_state.gpr[i]) << "gpr[" << i << "]";
+  }
+  EXPECT_EQ(jit_state.rflags & kAluStatusFlagsMask, interp_state.rflags & kAluStatusFlagsMask);
 }
 
 TEST(KuberaJit, RotateByMoreThanOnePreservesOtherFlags) {
@@ -472,9 +532,10 @@ TEST(KuberaJit, MidBlockMemoryFaultPreservesEarlierEffectsAndReportsFaultingAddr
 }
 
 TEST(KuberaJit, PartialPrefixStopsAtUnsupportedInstruction) {
-  // add eax, ecx ; imul eax, ecx -- IMUL is unsupported in v1; the compiler must still compile
-  // the supported prefix rather than fail outright.
-  const std::vector<std::uint8_t> bytes = {0x01, 0xC8, 0x0F, 0xAF, 0xC1};
+  // add eax, ecx ; movaps xmm0, xmm1 -- MOVAPS is out of scope for both native codegen and the
+  // callout bridge (SIMD registers, see touches_vector_register), so the compiler must still
+  // compile the supported prefix rather than fail outright.
+  const std::vector<std::uint8_t> bytes = {0x01, 0xC8, 0x0F, 0x28, 0xC1};
   const auto instrs = decode_all(bytes);
   ASSERT_EQ(instrs.size(), 2u);
 
@@ -489,8 +550,8 @@ TEST(KuberaJit, PartialPrefixStopsAtUnsupportedInstruction) {
 }
 
 TEST(KuberaJit, RejectsWhenFirstInstructionUnsupported) {
-  // imul eax, ecx alone -- compile() must return nullopt when nothing at all is compilable.
-  const std::vector<std::uint8_t> bytes = {0x0F, 0xAF, 0xC1};
+  // movaps xmm0, xmm1 alone -- compile() must return nullopt when nothing at all is compilable.
+  const std::vector<std::uint8_t> bytes = {0x0F, 0x28, 0xC1};
   const auto instrs = decode_all(bytes);
   ASSERT_EQ(instrs.size(), 1u);
 

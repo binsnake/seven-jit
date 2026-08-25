@@ -18,19 +18,22 @@ namespace seven_jit {
 // Native-code-compiled prefix of a lifted basic block. Running `entry` executes the effects of up
 // to `instructions_compiled()` instructions of whatever span was passed to BlockCompiler::compile,
 // in program order, directly against the CpuState and Memory passed in. A memory-operand
-// instruction can fault partway through -- run() reports exactly how many instructions actually
-// completed and, on a fault, the guest address that faulted, mirroring what the interpreter's own
-// ExceptionInfo would say closely enough for the caller to build one. Every earlier instruction's
-// effects (including any flag write) are already committed to CpuState at that point, exactly as
-// far as running the interpreter instruction-by-instruction would have gotten -- see
-// BlockCompiler's doc comment for why that ordering matters. Nothing else (rip, control flow,
-// traps) is touched; the caller advances rip by the completed instructions' byte length and falls
-// back to the interpreter for the fault itself plus anything the compiler didn't cover.
+// instruction can fault partway through, and a callout'd instruction (see BlockCompiler) can stop
+// with StopReason::unsupported_instruction if it turns out not to actually be implemented -- run()
+// reports exactly how many instructions actually completed and, on either kind of stop, an address
+// for the caller to build an ExceptionInfo from (the guest address for a memory fault, the
+// instruction's own address for a callout failure). Every earlier instruction's effects (including
+// any flag write) are already committed to CpuState at that point, exactly as far as running the
+// interpreter instruction-by-instruction would have gotten -- see BlockCompiler's doc comment for
+// why that ordering matters. Nothing else (rip, control flow, traps) is touched; the caller
+// advances rip by the completed instructions' byte length and falls back to the interpreter for
+// the fault itself plus anything the compiler didn't cover.
 class CompiledBlock {
  public:
   // Returns the number of instructions that fully completed (0..instructions_compiled()). If
-  // that's less than instructions_compiled(), the instruction at that index faulted on a memory
-  // access and *fault_address_out holds the guest address it faulted on.
+  // that's less than instructions_compiled(), the instruction at that index stopped early (a
+  // memory fault, or a callout that turned out unsupported) and *fault_address_out holds the
+  // address to report for it.
   using EntryFn = std::uint64_t (*)(seven::CpuState* state, seven::Memory* memory, std::uint64_t* fault_address_out);
 
   struct RunResult {
@@ -85,6 +88,11 @@ class CompiledBlock {
 // only -- no indirect JMP/CALL (register or memory target), no far forms, no JECXZ/JRCXZ/LOOP. A
 // branch is always the LAST instruction a compile() call emits; see ends_in_branch() below for how
 // the caller has to treat a branch-terminated block differently from a straight-line one.
+//
+// Anything else the compiler doesn't have codegen for gets a callout instead, IF it can't change
+// control flow, isn't a trap-kind instruction, and can't fault (seven::can_fault()) -- it calls out
+// to Executor::dispatch_handler(), the real interpreter handler, and compilation keeps going
+// natively afterward rather than dropping the rest of the block to the interpreter.
 //
 // Correctness relies on seven::kFlag{CF,PF,AF,ZF,SF,OF} occupying the exact same bit positions as
 // real x86-64 EFLAGS (they do, see types.hpp) -- compiled code executes the REAL native
