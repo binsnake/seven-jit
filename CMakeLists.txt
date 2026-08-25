@@ -211,6 +211,24 @@ endif()
 
 gtest_discover_tests(seven_tests)
 
+add_executable(seven_benchmarks
+  benchmarks/main.cpp
+  benchmarks/bench_alu_register_chain.cpp
+  benchmarks/bench_shift_rotate_chain.cpp
+  benchmarks/bench_memory_basedisp_chain.cpp
+  benchmarks/bench_memory_sib_chain.cpp
+  benchmarks/bench_memory_rip_relative_chain.cpp
+  benchmarks/bench_direct_branch_loop.cpp
+  benchmarks/bench_indirect_branch_loop.cpp
+  benchmarks/bench_call_ret_roundtrip.cpp
+  benchmarks/bench_callout_bridge_mix.cpp
+  benchmarks/bench_mixed_representative_workload.cpp
+)
+target_link_libraries(seven_benchmarks PRIVATE seven_core seven_jit)
+if(MSVC)
+  target_compile_options(seven_benchmarks PRIVATE /WX-)
+endif()
+
 add_library(seven_core_bmi2 STATIC
   ${SEVEN_VENDOR_DIR}/seven_core/src/memory.cpp
   ${SEVEN_VENDOR_DIR}/seven_core/src/handler_helpers.cpp
