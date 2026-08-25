@@ -156,7 +156,17 @@ seven::ExecutionResult JitExecutor::run(seven::CpuState& state, seven::Memory& m
   CacheEntry* hint_source = nullptr;
 
   while (retired < max_instructions) {
-    if (!interpreter_.jit_bypass_eligible(state, memory)) {
+    // interpreter_.stop_requested() has to be checked here too, not just relied on inside
+    // interpreter_.step() below -- jit_bypass_eligible() deliberately doesn't consider it (it's an
+    // external cooperative-cancellation signal, not an instruction-fidelity concern the way TF/DR7/
+    // hooks are), so a fully-compiled, block-chained hot loop -- the exact self-modifying/self-
+    // decrypting-loop shape this whole project targets -- could otherwise re-run cached native
+    // blocks for the rest of max_instructions without ever routing back through step(), silently
+    // breaking the cooperative-stop contract callers (e.g. a cross-thread timeslice yield) depend
+    // on. Falling through to interpreter_.step() here reuses its existing stop_requested_ handling
+    // (correct StopReason, stop-hook notification, retired=0 for this call) instead of duplicating
+    // it.
+    if (interpreter_.stop_requested() || !interpreter_.jit_bypass_eligible(state, memory)) {
       hint_source = nullptr;
       const auto result = interpreter_.step(state, memory);
       if (result.reason != seven::StopReason::none) {

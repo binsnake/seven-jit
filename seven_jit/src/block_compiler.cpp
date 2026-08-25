@@ -517,18 +517,18 @@ bool describe_shift_cl(const iced_x86::Instruction& instr, DescribedShiftCl& out
   return true;
 }
 
-// PUSH/POP, register and immediate forms only -- memory-operand PUSH/POP (`push qword ptr [rax]`,
-// `pop qword ptr [rax]`) stay out of scope for now, same kind of deliberate narrowing v1 of every
-// other feature in this file has had. Long64 mode only, matching everything else here: PUSH/POP's
-// default operand size in 64-bit mode is always 64-bit (no 32-bit form is even encodable without a
+// PUSH/POP, register, immediate, and now memory-operand forms (`push qword ptr [rax]`,
+// `pop qword ptr [rax]`) -- same addressing rules as every other memory operand in this file
+// (base+disp32, SIB, RIP-relative; no FS/GS, no 32-bit address size -- see
+// resolve_memory_operand). Long64 mode only, matching everything else here: PUSH/POP's default
+// operand size in 64-bit mode is always 64-bit (no 32-bit form is even encodable without a
 // REX.W-less override landing on the 16-bit form instead), so only the R64/RM64/IMM8/IMM32 Codes
-// are relevant. PUSH_RM64/POP_RM64 (the FF /6 and 8F /0 long-form encodings) can carry EITHER a
-// register or a memory ModRM operand -- declined here when it's memory, same as PUSH_R64/POP_R64's
-// short form which can only ever be a register in the first place. Neither instruction ever
-// touches a flag (confirmed against push.cpp/pop.cpp -- neither handler calls set_flag anywhere),
-// so there's no flag-liveness interaction to reason about here at all, unlike every ALU-shaped
-// instruction above.
-enum class PushPopKind { kPushReg, kPushImm, kPop };
+// are relevant. PUSH_RM64/POP_RM64 (the FF /6 and 8F /0 long-form encodings) carry EITHER a
+// register or a memory ModRM operand -- both handled below, distinguished by op0_kind(). Neither
+// instruction ever touches a flag (confirmed against push.cpp/pop.cpp -- neither handler calls
+// set_flag anywhere), so there's no flag-liveness interaction to reason about here at all, unlike
+// every ALU-shaped instruction above.
+enum class PushPopKind { kPushReg, kPushImm, kPushMem, kPop, kPopMem };
 
 struct DescribedPushPop {
   PushPopKind kind = PushPopKind::kPushReg;
@@ -537,6 +537,7 @@ struct DescribedPushPop {
   // PUSHQ_IMM32 both push a full 8 bytes in 64-bit mode regardless of the encoded immediate size
   // (see push_imm_width's stack_width=8 argument for both in push.cpp).
   std::int64_t imm = 0;  // valid for kPushImm
+  MemOperand mem;         // valid for kPushMem/kPopMem
 };
 
 bool describe_push_pop(const iced_x86::Instruction& instr, DescribedPushPop& out) {
@@ -544,6 +545,11 @@ bool describe_push_pop(const iced_x86::Instruction& instr, DescribedPushPop& out
   switch (instr.code()) {
     case Code::PUSH_R64:
     case Code::PUSH_RM64: {
+      if (instr.op0_kind() == iced_x86::OpKind::MEMORY) {
+        if (!resolve_memory_operand(instr, out.mem)) return false;
+        out.kind = PushPopKind::kPushMem;
+        return true;
+      }
       if (instr.op0_kind() != iced_x86::OpKind::REGISTER) return false;
       unsigned idx = 0;
       if (!gpr64_index(instr.op_register(0), idx)) return false;
@@ -561,6 +567,11 @@ bool describe_push_pop(const iced_x86::Instruction& instr, DescribedPushPop& out
       return true;
     case Code::POP_R64:
     case Code::POP_RM64: {
+      if (instr.op0_kind() == iced_x86::OpKind::MEMORY) {
+        if (!resolve_memory_operand(instr, out.mem)) return false;
+        out.kind = PushPopKind::kPopMem;
+        return true;
+      }
       if (instr.op0_kind() != iced_x86::OpKind::REGISTER) return false;
       unsigned idx = 0;
       if (!gpr64_index(instr.op_register(0), idx)) return false;
@@ -1552,22 +1563,47 @@ std::optional<CompiledBlock> BlockCompiler::compile(std::span<const iced_x86::In
 
     DescribedPushPop push_pop;
     if (describe_push_pop(*instrs[i], push_pop)) {
-      if (push_pop.kind == PushPopKind::kPop) {
+      if (push_pop.kind == PushPopKind::kPop || push_pop.kind == PushPopKind::kPopMem) {
         // Matches pop_width's exact ordering: read at the CURRENT rsp first -- a fault here leaves
         // rsp untouched, exactly like Executor's pop_width returning early before ever touching
-        // gpr[4]. The destination-register write happens strictly AFTER rsp has already been
-        // advanced, same order as pop_operand_width's own read-then-advance-then-write_operand
-        // sequence -- this matters for `pop rsp` specifically: the popped VALUE ends up as the new
-        // rsp, overwriting the just-advanced one, because the interpreter's destination write runs
-        // last and unconditionally. Writing dst_off after rsp_off here reproduces that aliasing for
-        // free rather than needing a special case for reg_index == 4.
+        // gpr[4]. The destination write happens strictly AFTER rsp has already been advanced, same
+        // order as pop_operand_width's own read-then-advance-then-write_operand sequence -- this
+        // matters both for `pop rsp` (aliasing, see below) and for a memory destination that
+        // itself addresses through rsp (e.g. `pop [rsp+8]`): load_address for the destination
+        // below runs after rsp is already advanced in state, so it sees the same post-pop rsp
+        // write_operand_checked would.
         a.mov(mem_addr, asmjit::x86::qword_ptr(state, rsp_off));
         emit_mem_call(reinterpret_cast<void*>(&seven_jit_mem_read), 8, i);
-        a.mov(scratch_dst, asmjit::x86::qword_ptr(asmjit::x86::rsp, kScratchSlotOffset));
         a.add(mem_addr, asmjit::imm(8));
         a.mov(asmjit::x86::qword_ptr(state, rsp_off), mem_addr);
-        const auto dst_off = gpr_off + static_cast<int32_t>(push_pop.reg_index) * 8;
-        a.mov(asmjit::x86::qword_ptr(state, dst_off), scratch_dst);
+        if (push_pop.kind == PushPopKind::kPop) {
+          // The popped VALUE ends up as the new rsp for `pop rsp` specifically, overwriting the
+          // just-advanced one, because the interpreter's destination write runs last and
+          // unconditionally. Writing dst_off after rsp_off here reproduces that aliasing for free
+          // rather than needing a special case for reg_index == 4.
+          a.mov(scratch_dst, asmjit::x86::qword_ptr(asmjit::x86::rsp, kScratchSlotOffset));
+          const auto dst_off = gpr_off + static_cast<int32_t>(push_pop.reg_index) * 8;
+          a.mov(asmjit::x86::qword_ptr(state, dst_off), scratch_dst);
+        } else {
+          // The popped value is still sitting in the scratch slot from the read call above --
+          // emit_mem_call's write path reads from that exact same slot, so it round-trips straight
+          // to the memory destination with no intermediate register move.
+          load_address(push_pop.mem);
+          emit_mem_call(reinterpret_cast<void*>(&seven_jit_mem_write), 8, i);
+        }
+      } else if (push_pop.kind == PushPopKind::kPushMem) {
+        // Matches push_operand_width's ordering (reads the source operand first, then calls
+        // push_width) the same way the register/immediate cases below do -- a source operand that
+        // itself addresses through rsp (e.g. `push [rsp+8]`) resolves against the OLD rsp, since
+        // load_address runs here before rsp is ever touched.
+        load_address(push_pop.mem);
+        emit_mem_call(reinterpret_cast<void*>(&seven_jit_mem_read), 8, i);
+        a.mov(mem_addr, asmjit::x86::qword_ptr(state, rsp_off));
+        a.sub(mem_addr, asmjit::imm(8));
+        a.mov(asmjit::x86::qword_ptr(state, rsp_off), mem_addr);
+        // The value read above is still sitting in the scratch slot -- the write call below reads
+        // from that exact same slot, so it round-trips with no intermediate register move.
+        emit_mem_call(reinterpret_cast<void*>(&seven_jit_mem_write), 8, i);
       } else {
         // Load the value to push BEFORE touching rsp -- matches push_operand_width's own ordering
         // (reads the source operand first, then calls push_width), which matters for `push rsp`
