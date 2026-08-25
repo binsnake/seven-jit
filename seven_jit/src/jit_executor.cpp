@@ -149,8 +149,15 @@ bool JitExecutor::cache_entry_stale(const CacheEntry& entry, const seven::Memory
 
 seven::ExecutionResult JitExecutor::run(seven::CpuState& state, seven::Memory& memory, std::size_t max_instructions) {
   std::size_t retired = 0;
+  // Block chaining: the entry that ran on the PREVIOUS iteration, whose successor_hints might
+  // already know where this iteration's rip leads -- see CacheEntry::successor_hints. Reset to
+  // nullptr on any path that doesn't run a compiled block (interpreter fallback), since there's no
+  // "block that just ran" for those to hang a prediction off of.
+  CacheEntry* hint_source = nullptr;
+
   while (retired < max_instructions) {
     if (!interpreter_.jit_bypass_eligible(state, memory)) {
+      hint_source = nullptr;
       const auto result = interpreter_.step(state, memory);
       if (result.reason != seven::StopReason::none) {
         // Executor::step()'s own retired count is 0/1 for this single call, same shape as
@@ -167,13 +174,35 @@ seven::ExecutionResult JitExecutor::run(seven::CpuState& state, seven::Memory& m
     }
 
     const auto rip = state.rip;
-    auto it = cache_.find(rip);
-    if (it == cache_.end() || cache_entry_stale(it->second, memory)) {
-      ++compile_count_;
-      it = cache_.insert_or_assign(rip, compile_at(rip, memory, state.mode)).first;
+    CacheEntry* entry_ptr = nullptr;
+
+    if (hint_source != nullptr) {
+      for (auto& hint : hint_source->successor_hints) {
+        if (!hint.valid || hint.rip != rip) continue;
+        if (cache_entry_stale(*hint.entry, memory)) {
+          hint.valid = false;  // frees this slot for record_successor to reuse below
+          continue;
+        }
+        entry_ptr = hint.entry;
+        ++hint_hits_;
+        break;
+      }
     }
 
-    if (it->second.instructions_covered == 0 || retired + it->second.instructions_covered > max_instructions) {
+    if (entry_ptr == nullptr) {
+      auto it = cache_.find(rip);
+      if (it == cache_.end() || cache_entry_stale(it->second, memory)) {
+        ++compile_count_;
+        it = cache_.insert_or_assign(rip, compile_at(rip, memory, state.mode)).first;
+      }
+      entry_ptr = &it->second;
+      if (hint_source != nullptr) hint_source->record_successor(rip, entry_ptr);
+    }
+
+    CacheEntry& entry = *entry_ptr;
+
+    if (entry.instructions_covered == 0 || retired + entry.instructions_covered > max_instructions) {
+      hint_source = nullptr;
       const auto result = interpreter_.step(state, memory);
       if (result.reason != seven::StopReason::none) {
         auto patched = result;
@@ -184,25 +213,25 @@ seven::ExecutionResult JitExecutor::run(seven::CpuState& state, seven::Memory& m
       continue;
     }
 
-    const auto run_result = it->second.block.run(state, memory);
+    const auto run_result = entry.block.run(state, memory);
     retired += run_result.instructions_completed;
 
-    if (run_result.instructions_completed < it->second.instructions_covered) {
+    if (run_result.instructions_completed < entry.instructions_covered) {
       // A memory operand -- including a CALL's push or a RET's pop -- faulted partway through.
       // rip is left at the faulting instruction (matches Executor::step_impl, which only advances
       // rip on the success path), and every earlier instruction's effects, including any flag
       // write, are already committed. True regardless of whether this block ends in a branch: a
       // fault here means the branch itself never got far enough to touch state.rip.
       std::uint64_t completed_bytes = 0;
-      for (std::size_t i = 0; i < run_result.instructions_completed; ++i) completed_bytes += it->second.instr_lengths[i];
+      for (std::size_t i = 0; i < run_result.instructions_completed; ++i) completed_bytes += entry.instr_lengths[i];
       state.rip = rip + completed_bytes;
       const auto fault_index = run_result.instructions_completed;
       const seven::ExceptionInfo exception{seven::StopReason::page_fault, run_result.fault_address.value_or(0), 0};
       return seven::ExecutionResult{seven::StopReason::page_fault, static_cast<std::uint64_t>(retired), exception,
-                                     it->second.instr_codes[fault_index]};
+                                     entry.instr_codes[fault_index]};
     }
 
-    if (!it->second.block.ends_in_branch()) {
+    if (!entry.block.ends_in_branch()) {
       // Pure straight-line completion -- next rip is exactly the sum of every completed
       // instruction's length. A branch-terminated block instead already wrote the correct next rip
       // itself (the taken target, the return address for CALL/RET, or a not-taken Jcc's
@@ -210,9 +239,11 @@ seven::ExecutionResult JitExecutor::run(seven::CpuState& state, seven::Memory& m
       // here, is what lets a hot loop's back-edge stay inside compiled code across repeated cache
       // hits instead of round-tripping through the interpreter every pass.
       std::uint64_t completed_bytes = 0;
-      for (std::size_t i = 0; i < run_result.instructions_completed; ++i) completed_bytes += it->second.instr_lengths[i];
+      for (std::size_t i = 0; i < run_result.instructions_completed; ++i) completed_bytes += entry.instr_lengths[i];
       state.rip = rip + completed_bytes;
     }
+
+    hint_source = &entry;
   }
 
   return seven::ExecutionResult{seven::StopReason::execution_limit, static_cast<std::uint64_t>(retired)};

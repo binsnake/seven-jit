@@ -66,6 +66,11 @@ class JitExecutor {
   // Number of compile_at() calls made so far -- diagnostics/tests only, for telling "cache reused"
   // apart from "recompiled but happened to produce the same behavior."
   [[nodiscard]] std::size_t compile_count() const noexcept { return compile_count_; }
+  // Number of times run()'s loop resolved the next entry via a linked-successor hint instead of a
+  // fresh cache_.find() -- diagnostics/tests only, the same kind of behavioral oracle compile_count()
+  // is: correct output alone can't distinguish "used the hint" from "fell back to the hashmap and
+  // got the same answer anyway."
+  [[nodiscard]] std::size_t hint_hit_count() const noexcept { return hint_hits_; }
 
  private:
   struct CacheEntry {
@@ -89,6 +94,45 @@ class JitExecutor {
     // Code for ExecutionResult.code, matching what the interpreter would report.
     std::vector<std::uint32_t> instr_lengths;
     std::vector<iced_x86::Code> instr_codes;
+
+    // Block chaining: a small direct-mapped cache of "the last rip(s) this entry transitioned to,
+    // and which cache_ entry that resolved to" -- lets run()'s loop skip cache_.find() entirely on
+    // a repeat transition (a hot loop's back edge, a hot call/return pair) instead of hashing rip
+    // again every single pass. 2 slots covers the two shapes that matter: a straight-line/JMP/CALL
+    // block always has exactly one deterministic successor (only ever fills one slot); a Jcc block
+    // has exactly two (taken and not-taken). RET/indirect branches can have more than 2 distinct
+    // targets over time -- this just thrashes gracefully back to the slow path for those, never
+    // incorrectly.
+    //
+    // `entry` is a raw pointer into `cache_` itself. This is safe for the entry's full lifetime: a
+    // std::unordered_map only invalidates pointers/references to an element on ERASURE (never on
+    // insertion, rehashing, or reassigning an existing key's value), and JitExecutor never erases
+    // from cache_ -- a recompile just reassigns the SAME object in place via insert_or_assign. So
+    // `entry` always still points at "whatever is currently cached for that rip," and calling
+    // cache_entry_stale() on it after following the hint is exactly as sound as looking it up fresh
+    // -- the staleness check is identical either way, only the lookup itself is skipped.
+    struct SuccessorHint {
+      std::uint64_t rip = 0;
+      CacheEntry* entry = nullptr;
+      bool valid = false;
+    };
+    std::array<SuccessorHint, 2> successor_hints{};
+
+    void record_successor(std::uint64_t successor_rip, CacheEntry* successor_entry) {
+      for (auto& hint : successor_hints) {
+        if (hint.valid && hint.rip == successor_rip) {
+          hint.entry = successor_entry;
+          return;
+        }
+      }
+      for (auto& hint : successor_hints) {
+        if (!hint.valid) {
+          hint = {successor_rip, successor_entry, true};
+          return;
+        }
+      }
+      successor_hints[0] = {successor_rip, successor_entry, true};
+    }
   };
 
   [[nodiscard]] CacheEntry compile_at(std::uint64_t rip, seven::Memory& memory, seven::ExecutionMode mode);
@@ -98,6 +142,7 @@ class JitExecutor {
   BlockCompiler compiler_;
   std::unordered_map<std::uint64_t, CacheEntry> cache_;
   std::size_t compile_count_ = 0;
+  std::size_t hint_hits_ = 0;
 };
 
 }  // namespace seven_jit

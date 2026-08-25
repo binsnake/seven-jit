@@ -333,6 +333,13 @@ TEST(KuberaJitExecutor, TightLoopStaysInCompiledCodeAcrossIterations) {
   EXPECT_EQ(jit_state.rip, kBase + bytes.size());
 
   EXPECT_EQ(jit_executor.cache_size(), 1u) << "the whole loop body must stay a single cached block";
+
+  // Block chaining: this entry is its own successor (the back edge always resolves to the same
+  // rip), so once its hint slot records that, every later pass should skip cache_.find() entirely.
+  // The very first pass has no hint_source yet (nothing "just ran"), and the second pass's lookup
+  // is what RECORDS the self-successor rather than hitting it -- every pass after that is a hit.
+  EXPECT_EQ(jit_executor.hint_hit_count(), kIterations - 2u)
+      << "block chaining: passes 3..N should resolve the loop's back edge via the successor hint";
 }
 
 TEST(KuberaJitExecutor, CallJumpsToCalleeAndRetReturnsToCallerAcrossSeparateCacheEntries) {
@@ -543,4 +550,121 @@ TEST(KuberaJitExecutor, PushPopPrologueEpilogueShapeCompilesAsOneResidentBlock) 
   }
   EXPECT_EQ(state.gpr[4], kStackTop) << "rsp restored to its pre-push value after the matching pop";
   EXPECT_EQ(state.rflags & kAluStatusFlagsMask, interp_state.rflags & kAluStatusFlagsMask);
+}
+
+TEST(KuberaJitExecutor, HintCacheEngagesAcrossHotCallReturnLoop) {
+  // call callee ; sub ecx, 1 ; jne loop_start, callee: add eax, ebx ; ret -- lifts into three cache
+  // entries (CALL and RET both end a block, same as the single-call-site test above), but here the
+  // same three entries get revisited every pass, exactly the "hot call-graph boundary" block
+  // chaining targets. Lap 1 is all cache_.find() misses; lap 2's first lookup (back to the
+  // call-site) is also a miss, since that edge hasn't been recorded yet, but every lookup after
+  // that resolves via the successor hint -- converges to 3*kIterations - 4 total hits.
+  constexpr std::uint64_t kCallee = kBase + 0x100;
+  constexpr std::uint64_t kStack2 = 0x6000;
+  const std::vector<std::uint8_t> caller_bytes = {
+      0xE8, 0xFB, 0x00, 0x00, 0x00,  // call kCallee (disp32 = kCallee - (kBase+5))
+      0x83, 0xE9, 0x01,              // sub ecx, 1
+      0x75, 0xF6,                    // jne loop_start (rel8 = -10, back to the call)
+  };
+  const std::vector<std::uint8_t> callee_bytes = {
+      0x01, 0xD8,  // add eax, ebx
+      0xC3,        // ret
+  };
+  constexpr std::uint32_t kIterations = 50;
+
+  seven::Memory jit_memory{};
+  jit_memory.map(kBase, 0x1000);
+  ASSERT_TRUE(jit_memory.write(kBase, caller_bytes.data(), caller_bytes.size()));
+  ASSERT_TRUE(jit_memory.write(kCallee, callee_bytes.data(), callee_bytes.size()));
+  jit_memory.map(kStack2 - 0x1000, 0x2000);
+  seven::CpuState jit_state = seed_state();
+  jit_state.gpr[4] = kStack2;
+  jit_state.gpr[1] = kIterations;  // ecx
+  seven_jit::JitExecutor jit_executor;
+  const auto jit_result = jit_executor.run(jit_state, jit_memory, kIterations * 5u);
+  ASSERT_EQ(jit_result.reason, seven::StopReason::execution_limit);
+
+  EXPECT_EQ(jit_executor.cache_size(), 3u) << "call-site, callee, and the back-edge target stay three entries";
+  EXPECT_EQ(jit_executor.compile_count(), 3u) << "no entry should need recompiling across laps";
+  EXPECT_EQ(jit_executor.hint_hit_count(), 3u * kIterations - 4u);
+
+  seven::Memory interp_memory{};
+  interp_memory.map(kBase, 0x1000);
+  ASSERT_TRUE(interp_memory.write(kBase, caller_bytes.data(), caller_bytes.size()));
+  ASSERT_TRUE(interp_memory.write(kCallee, callee_bytes.data(), callee_bytes.size()));
+  interp_memory.map(kStack2 - 0x1000, 0x2000);
+  seven::CpuState interp_state = seed_state();
+  interp_state.gpr[4] = kStack2;
+  interp_state.gpr[1] = kIterations;
+  seven::Executor interpreter{};
+  const auto interp_result = interpreter.run(interp_state, interp_memory, kIterations * 5u);
+  ASSERT_EQ(interp_result.reason, seven::StopReason::execution_limit);
+
+  EXPECT_EQ(jit_state.gpr[0], interp_state.gpr[0]) << "eax";
+  EXPECT_EQ(jit_state.gpr[1], interp_state.gpr[1]) << "ecx";
+  EXPECT_EQ(jit_state.gpr[4], interp_state.gpr[4]) << "rsp";
+  EXPECT_EQ(jit_state.gpr[4], kStack2) << "rsp back to its pre-call value after every matched call/ret pair";
+  EXPECT_EQ(jit_state.rip, interp_state.rip);
+}
+
+TEST(KuberaJitExecutor, HintedSuccessorStillDetectsSelfModifyingWriteBeforeReuse) {
+  // Two blocks chained by a successor hint -- block1 (jmp) into block2 (sub ecx,1 ; jne block1) --
+  // on different pages so invalidation is provably scoped to the one that actually changed, the
+  // same page-granularity SelfModifyingWriteOnUnrelatedPageDoesNotEvictCachedBlock proves for the
+  // plain cache_.find() path. After a warmup lap records and USES block1's hint for block2, block2
+  // gets self-modified in place (sub becomes add -- observably different, not just a stray byte).
+  // A second run() reaches block2 via that same hint; if the hint path skipped its own
+  // cache_entry_stale() check, this would silently keep running the stale sub. It doesn't: ecx
+  // proves the new add ran, and compile_count() proves it was a genuine recompile, not a lucky
+  // coincidence -- the load-bearing property CacheEntry::SuccessorHint's doc comment claims.
+  constexpr std::uint64_t kBlock2 = kBase + 0x2000;
+  const std::vector<std::uint8_t> block1_bytes = {
+      0xE9, 0xFB, 0x1F, 0x00, 0x00,  // jmp kBlock2 (disp32 = kBlock2 - (kBase+5))
+  };
+  const std::vector<std::uint8_t> block2_sub_bytes = {
+      0x83, 0xE9, 0x01,                    // sub ecx, 1
+      0x0F, 0x85, 0xF7, 0xDF, 0xFF, 0xFF,  // jne kBase (disp32 = kBase - (kBlock2+9))
+  };
+  const std::vector<std::uint8_t> block2_add_bytes = {
+      0x83, 0xC1, 0x01,                    // add ecx, 1 -- same length, opposite direction
+      0x0F, 0x85, 0xF7, 0xDF, 0xFF, 0xFF,  // jne kBase, unchanged
+  };
+
+  seven::Memory jit_memory{};
+  jit_memory.map(kBase, 0x1000);
+  jit_memory.map(kBlock2, 0x1000);
+  ASSERT_TRUE(jit_memory.write(kBase, block1_bytes.data(), block1_bytes.size()));
+  ASSERT_TRUE(jit_memory.write(kBlock2, block2_sub_bytes.data(), block2_sub_bytes.size()));
+
+  seven::CpuState jit_state = seed_state();
+  jit_state.gpr[1] = 3;  // ecx -- 3 laps before jne stops taking the back edge
+  seven_jit::JitExecutor jit_executor;
+  ASSERT_EQ(jit_executor.run(jit_state, jit_memory, 9).reason, seven::StopReason::execution_limit);
+  EXPECT_EQ(jit_executor.compile_count(), 2u) << "block1 and block2, each compiled exactly once so far";
+  EXPECT_GT(jit_executor.hint_hit_count(), 0u) << "the warmup lap must have actually exercised the hint";
+
+  // Rewrite block2 in place -- sub becomes add. Same page, same length, only the opcode differs.
+  ASSERT_TRUE(jit_memory.write(kBlock2, block2_add_bytes.data(), block2_add_bytes.size()));
+
+  jit_state.rip = kBase;
+  jit_state.gpr[1] = 100;  // ecx -- clean value for the post-SMC assertion below
+  ASSERT_EQ(jit_executor.run(jit_state, jit_memory, 12).reason, seven::StopReason::execution_limit);
+  EXPECT_EQ(jit_executor.compile_count(), 3u)
+      << "block2 must have been recompiled -- reusing the stale hinted entry would leave this at 2";
+  EXPECT_EQ(static_cast<std::uint32_t>(jit_state.gpr[1]), 104u)
+      << "4 laps of the new add, not the stale sub -- proves the hint path re-validated staleness "
+         "instead of trusting the old compiled block2";
+
+  seven::Memory interp_memory{};
+  interp_memory.map(kBase, 0x1000);
+  interp_memory.map(kBlock2, 0x1000);
+  ASSERT_TRUE(interp_memory.write(kBase, block1_bytes.data(), block1_bytes.size()));
+  ASSERT_TRUE(interp_memory.write(kBlock2, block2_add_bytes.data(), block2_add_bytes.size()));
+  seven::CpuState interp_state = seed_state();
+  interp_state.gpr[1] = 100;
+  seven::Executor interpreter{};
+  ASSERT_EQ(interpreter.run(interp_state, interp_memory, 12).reason, seven::StopReason::execution_limit);
+
+  EXPECT_EQ(jit_state.gpr[1], interp_state.gpr[1]);
+  EXPECT_EQ(jit_state.rip, interp_state.rip);
 }
