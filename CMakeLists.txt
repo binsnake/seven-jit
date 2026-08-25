@@ -203,6 +203,7 @@ add_executable(seven_tests
   tests/kubera_liveness_tests.cpp
   tests/kubera_jit_tests.cpp
   tests/kubera_jit_executor_tests.cpp
+  tests/kubera_jit_fuzz_tests.cpp
 )
 target_link_libraries(seven_tests PRIVATE seven_core seven_jit GTest::gtest_main)
 if(MSVC)

@@ -1,0 +1,446 @@
+#include <array>
+#include <cstdint>
+#include <random>
+#include <span>
+#include <sstream>
+#include <string>
+#include <vector>
+
+#include <gtest/gtest.h>
+#include <iced_x86/decoder.hpp>
+
+#include "seven/flag_liveness.hpp"
+#include "seven/handler_helpers.hpp"
+#include "seven_jit/block_compiler.hpp"
+#include "seven_jit/jit_executor.hpp"
+
+// Randomized differential fuzzing for BlockCompiler/JitExecutor, generating short random
+// straight-line instruction chains (and, separately, same-shape chain PAIRS for self-modifying-code
+// coverage) from the pool of forms BlockCompiler compiles natively or through the callout bridge,
+// then checking compiled output against the interpreter bit-for-bit. This is the systematic
+// complement to this project's hand-written differential tests -- per the Roadmap note's
+// "Validation" section, every correctness bug found so far was a hand-written test or a benchmark
+// tripping over it by accident, not something exhaustive/randomized coverage caught on purpose.
+//
+// A FIXED default seed keeps this reproducible in CI -- any failure prints the seed, trial index,
+// and hex bytes needed to reproduce it standalone, no separate corpus/finding-file machinery the
+// way seven-fuzzer's hardware-lane fuzzing needs (that project's TestCase/LaneOutcome contract is a
+// one-shot-in-one-shot-out model built around a three-way hardware-oracle comparison; it has no
+// notion of a multi-instruction span or of re-executing the same address after mutating it, and a
+// hardware oracle has nothing to say about "did the JIT's own cache invalidation fire correctly"
+// regardless -- that question only has meaning relative to this project's own interpreter, which is
+// exactly what these tests already have on hand).
+//
+// Instructions are hand-encoded directly to raw bytes rather than built via
+// iced_x86::InstructionFactory + Encoder: the vendored port's InstructionFactory picks an
+// immediate operand's OpKind (IMMEDIATE8 vs IMMEDIATE32 vs IMMEDIATE32TO64 etc.) through
+// get_immediate_op_kind() in instruction_create.cpp, which is an unconditional stub always
+// returning UNKNOWN_OP_KIND (see the comment block there) -- the encoder then validates the
+// resulting instruction against Code's real expected operand shape and rejects it. Same "iced_x86's
+// non-decoder tables are unreliable, don't trust them" finding this project has already hit for
+// rflags/flow_control (see [[iced-x86-rflags-stub]]), just in a third table. Every other
+// instruction-generating test in this codebase (ImmediateFormsMatchInterpreter,
+// ShiftRotateChainMatchInterpreter, the RCL/RCR chain tests, etc.) already sidesteps this the same
+// way -- hand-encoded bytes, not the factory -- for exactly this reason.
+
+namespace {
+
+constexpr std::uint64_t kBase = 0x1000;
+constexpr std::uint64_t kDataBase = 0x2000;
+constexpr std::uint64_t kStackMid = 0x5000;
+constexpr std::uint64_t kAluStatusFlagsMask =
+    seven::kFlagCF | seven::kFlagPF | seven::kFlagAF | seven::kFlagZF | seven::kFlagSF | seven::kFlagOF;
+
+// Register index pool excludes RSP (4) -- reserved for genuine stack semantics via PUSH/POP -- and
+// RBP (5) -- reserved as the fixed memory-operand base below, so a generated instruction can never
+// clobber the address later memory operands in the same chain depend on (a pop/alu writing rbp
+// would otherwise send later [rbp+disp] operands to an unmapped, effectively random address, which
+// is a bug in the generator's addressing scheme, not a real JIT-vs-interpreter divergence to catch).
+// Indices double directly as both seven::CpuState::gpr[] indices and x86 ModRM/opcode register
+// field values -- rax=0,rcx=1,rdx=2,rbx=3,rsp=4,rbp=5,rsi=6,rdi=7 is both conventions at once, so no
+// translation table is needed anywhere below. Staying within 0-7 also means no REX.R/X/B extension
+// bit is ever needed, only REX.W for 64-bit width.
+constexpr std::array<int, 6> kGprPool = {0, 1, 2, 3, 6, 7};
+constexpr int kMemBaseIndex = 5;  // rbp, fixed -- never a member of kGprPool
+
+using Rng = std::mt19937_64;
+
+seven::CpuState fuzz_seed_state() {
+  seven::CpuState state{};
+  state.mode = seven::ExecutionMode::long64;
+  state.rip = kBase;
+  state.gpr[0] = 0x0000'0000'FFFF'FFF0ull;  // rax
+  state.gpr[1] = 0x0000'0000'0000'0011ull;  // rcx
+  state.gpr[2] = 0x0000'0000'8000'0001ull;  // rdx
+  state.gpr[3] = 0x0000'0000'0000'0007ull;  // rbx
+  state.gpr[4] = kStackMid;                 // rsp
+  state.gpr[5] = kDataBase;                 // rbp -- fixed memory-operand base
+  state.gpr[6] = 0x0F0F'0F0F'0F0F'0F0Full;   // rsi
+  state.gpr[7] = 0x1234'5678'9ABC'DEF0ull;   // rdi
+  return state;
+}
+
+int pick_reg(Rng& rng) {
+  std::uniform_int_distribution<std::size_t> dist(0, kGprPool.size() - 1);
+  return kGprPool[dist(rng)];
+}
+
+int pick_width(Rng& rng) {
+  std::uniform_int_distribution<int> dist(0, 1);
+  return dist(rng) == 0 ? 4 : 8;
+}
+
+void emit_rex_w(std::vector<std::uint8_t>& out, int width) {
+  if (width == 8) out.push_back(0x48);
+}
+
+std::uint8_t modrm(std::uint8_t mod, std::uint8_t reg, std::uint8_t rm) {
+  return static_cast<std::uint8_t>((mod << 6) | ((reg & 7) << 3) | (rm & 7));
+}
+
+void emit_le32(std::vector<std::uint8_t>& out, std::int32_t v) {
+  const auto u = static_cast<std::uint32_t>(v);
+  out.push_back(static_cast<std::uint8_t>(u));
+  out.push_back(static_cast<std::uint8_t>(u >> 8));
+  out.push_back(static_cast<std::uint8_t>(u >> 16));
+  out.push_back(static_cast<std::uint8_t>(u >> 24));
+}
+
+// ADD/OR/ADC/SBB/AND/SUB/XOR/CMP, in the exact order their opcode bytes and group1 /digit values
+// both increment -- see the x86 opcode map: Ev,Gv forms are 0x01 + 8*index, Gv,Ev forms are
+// 0x03 + 8*index, and 0x81/0x83 (group 1 immediate forms) use the same index as the ModRM /digit.
+enum class AluOp { kAdd, kOr, kAdc, kSbb, kAnd, kSub, kXor, kCmp };
+constexpr int kAluOpCount = 8;
+
+void emit_alu_reg_reg(std::vector<std::uint8_t>& out, AluOp op, int width, int dst, int src) {
+  emit_rex_w(out, width);
+  out.push_back(static_cast<std::uint8_t>(0x01 + 8 * static_cast<int>(op)));
+  out.push_back(modrm(3, static_cast<std::uint8_t>(src), static_cast<std::uint8_t>(dst)));
+}
+
+void emit_alu_reg_imm8(std::vector<std::uint8_t>& out, AluOp op, int width, int dst, std::int8_t imm) {
+  emit_rex_w(out, width);
+  out.push_back(0x83);
+  out.push_back(modrm(3, static_cast<std::uint8_t>(op), static_cast<std::uint8_t>(dst)));
+  out.push_back(static_cast<std::uint8_t>(imm));
+}
+
+void emit_alu_reg_imm32(std::vector<std::uint8_t>& out, AluOp op, int width, int dst, std::int32_t imm) {
+  emit_rex_w(out, width);
+  out.push_back(0x81);
+  out.push_back(modrm(3, static_cast<std::uint8_t>(op), static_cast<std::uint8_t>(dst)));
+  emit_le32(out, imm);
+}
+
+// [rbp+disp8], reg -- disp constrained to [0,127] so mod=01 (1-byte disp) always suffices; mod=00
+// with rm=101(RBP) would decode as RIP-relative instead of [rbp], so mod=01 is mandatory here even
+// for disp==0, never mod=00.
+void emit_alu_mem_reg(std::vector<std::uint8_t>& out, AluOp op, int width, std::int8_t disp, int src) {
+  emit_rex_w(out, width);
+  out.push_back(static_cast<std::uint8_t>(0x01 + 8 * static_cast<int>(op)));
+  out.push_back(modrm(1, static_cast<std::uint8_t>(src), kMemBaseIndex));
+  out.push_back(static_cast<std::uint8_t>(disp));
+}
+
+void emit_alu_reg_mem(std::vector<std::uint8_t>& out, AluOp op, int width, int dst, std::int8_t disp) {
+  emit_rex_w(out, width);
+  out.push_back(static_cast<std::uint8_t>(0x03 + 8 * static_cast<int>(op)));
+  out.push_back(modrm(1, static_cast<std::uint8_t>(dst), kMemBaseIndex));
+  out.push_back(static_cast<std::uint8_t>(disp));
+}
+
+void emit_alu_mem_imm8(std::vector<std::uint8_t>& out, AluOp op, int width, std::int8_t disp, std::int8_t imm) {
+  emit_rex_w(out, width);
+  out.push_back(0x83);
+  out.push_back(modrm(1, static_cast<std::uint8_t>(op), kMemBaseIndex));
+  out.push_back(static_cast<std::uint8_t>(disp));
+  out.push_back(static_cast<std::uint8_t>(imm));
+}
+
+// SHL/SHR/SAR/ROL/ROR/RCL/RCR, mapped to their real ModRM /digit values (not contiguous: ROL=0,
+// ROR=1, RCL=2, RCR=3, SHL=4, SHR=5, SAR=7 -- 6 is an undefined/alias slot, deliberately skipped).
+enum class ShiftOp { kShl, kShr, kSar, kRol, kRor, kRcl, kRcr };
+constexpr int kShiftOpCount = 7;
+std::uint8_t shift_digit(ShiftOp op) {
+  switch (op) {
+    case ShiftOp::kRol: return 0;
+    case ShiftOp::kRor: return 1;
+    case ShiftOp::kRcl: return 2;
+    case ShiftOp::kRcr: return 3;
+    case ShiftOp::kShl: return 4;
+    case ShiftOp::kShr: return 5;
+    case ShiftOp::kSar: return 7;
+  }
+  return 0;
+}
+
+void emit_shift_reg_1(std::vector<std::uint8_t>& out, ShiftOp op, int width, int dst) {
+  emit_rex_w(out, width);
+  out.push_back(0xD1);
+  out.push_back(modrm(3, shift_digit(op), static_cast<std::uint8_t>(dst)));
+}
+
+void emit_shift_reg_imm8(std::vector<std::uint8_t>& out, ShiftOp op, int width, int dst, std::uint8_t count) {
+  emit_rex_w(out, width);
+  out.push_back(0xC1);
+  out.push_back(modrm(3, shift_digit(op), static_cast<std::uint8_t>(dst)));
+  out.push_back(count);
+}
+
+void emit_shift_reg_cl(std::vector<std::uint8_t>& out, ShiftOp op, int width, int dst) {
+  emit_rex_w(out, width);
+  out.push_back(0xD3);
+  out.push_back(modrm(3, shift_digit(op), static_cast<std::uint8_t>(dst)));
+}
+
+void emit_push_reg(std::vector<std::uint8_t>& out, int reg) {
+  out.push_back(static_cast<std::uint8_t>(0x50 + reg));
+}
+void emit_pop_reg(std::vector<std::uint8_t>& out, int reg) {
+  out.push_back(static_cast<std::uint8_t>(0x58 + reg));
+}
+void emit_push_imm8(std::vector<std::uint8_t>& out, std::int8_t imm) {
+  out.push_back(0x6A);
+  out.push_back(static_cast<std::uint8_t>(imm));
+}
+void emit_push_imm32(std::vector<std::uint8_t>& out, std::int32_t imm) {
+  out.push_back(0x68);
+  emit_le32(out, imm);
+}
+void emit_push_mem(std::vector<std::uint8_t>& out, std::int8_t disp) {
+  out.push_back(0xFF);
+  out.push_back(modrm(1, 6, kMemBaseIndex));
+  out.push_back(static_cast<std::uint8_t>(disp));
+}
+void emit_pop_mem(std::vector<std::uint8_t>& out, std::int8_t disp) {
+  out.push_back(0x8F);
+  out.push_back(modrm(1, 0, kMemBaseIndex));
+  out.push_back(static_cast<std::uint8_t>(disp));
+}
+
+// One random instruction from the pool BlockCompiler is expected to ALWAYS compile (natively or
+// via the callout bridge, never a decline) -- see the category list in BlockCompiler's class doc
+// comment. Memory-operand shifts/rotates are deliberately excluded: they're the one category still
+// in scope elsewhere that BlockCompiler declines (register operand only), so generating one here
+// would violate the always-fully-compiles invariant these tests rely on rather than exercise a real
+// gap.
+void emit_random_instruction(std::vector<std::uint8_t>& out, Rng& rng) {
+  std::uniform_int_distribution<int> category(0, 12);
+  std::uniform_int_distribution<int> op_dist(0, kAluOpCount - 1);
+  std::uniform_int_distribution<int> shift_op_dist(0, kShiftOpCount - 1);
+  std::uniform_int_distribution<std::int32_t> imm32_dist(INT32_MIN, INT32_MAX);
+  std::uniform_int_distribution<int> imm8_dist(-128, 127);
+  std::uniform_int_distribution<int> disp_dist(0, 127);
+  std::uniform_int_distribution<int> count_dist(0, 63);
+
+  const int width = pick_width(rng);
+  const auto op = static_cast<AluOp>(op_dist(rng));
+  const auto shift_op = static_cast<ShiftOp>(shift_op_dist(rng));
+
+  switch (category(rng)) {
+    case 0: emit_alu_reg_reg(out, op, width, pick_reg(rng), pick_reg(rng)); break;
+    case 1: emit_alu_reg_imm8(out, op, width, pick_reg(rng), static_cast<std::int8_t>(imm8_dist(rng))); break;
+    case 2: emit_alu_reg_imm32(out, op, width, pick_reg(rng), imm32_dist(rng)); break;
+    case 3: emit_alu_mem_reg(out, op, width, static_cast<std::int8_t>(disp_dist(rng)), pick_reg(rng)); break;
+    case 4: emit_alu_reg_mem(out, op, width, pick_reg(rng), static_cast<std::int8_t>(disp_dist(rng))); break;
+    case 5: emit_alu_mem_imm8(out, op, width, static_cast<std::int8_t>(disp_dist(rng)), static_cast<std::int8_t>(imm8_dist(rng))); break;
+    case 6: emit_shift_reg_1(out, shift_op, width, pick_reg(rng)); break;
+    case 7: emit_shift_reg_imm8(out, shift_op, width, pick_reg(rng), static_cast<std::uint8_t>(count_dist(rng))); break;
+    case 8: emit_shift_reg_cl(out, shift_op, width, pick_reg(rng)); break;
+    case 9: emit_push_reg(out, pick_reg(rng)); break;
+    case 10: emit_push_imm32(out, imm32_dist(rng)); break;
+    case 11: emit_push_mem(out, static_cast<std::int8_t>(disp_dist(rng))); break;
+    case 12:
+    default: emit_pop_reg(out, pick_reg(rng)); break;
+  }
+}
+
+std::vector<std::uint8_t> generate_chain_bytes(Rng& rng, int length) {
+  std::vector<std::uint8_t> bytes;
+  for (int i = 0; i < length; ++i) emit_random_instruction(bytes, rng);
+  return bytes;
+}
+
+std::vector<iced_x86::Instruction> decode_all(const std::vector<std::uint8_t>& bytes) {
+  std::vector<iced_x86::Instruction> instrs;
+  iced_x86::Decoder decoder(64, std::span<const std::uint8_t>(bytes.data(), bytes.size()), kBase,
+      iced_x86::DecoderOptions::NO_INVALID_CHECK);
+  for (;;) {
+    const auto decoded = decoder.decode();
+    if (!decoded.has_value()) break;
+    instrs.push_back(*decoded);
+  }
+  return instrs;
+}
+
+void liveness_for(const std::vector<iced_x86::Instruction>& instrs,
+                   std::vector<const iced_x86::Instruction*>& instr_ptrs,
+                   std::vector<std::uint64_t>& dead_masks) {
+  std::vector<seven::FlagLivenessInstr> liveness_instrs;
+  liveness_instrs.reserve(instrs.size());
+  for (const auto& instr : instrs) liveness_instrs.push_back({&instr, 0});
+  seven::compute_flag_liveness(liveness_instrs);
+
+  instr_ptrs.clear();
+  dead_masks.clear();
+  for (const auto& li : liveness_instrs) {
+    instr_ptrs.push_back(li.instr);
+    dead_masks.push_back(li.dead_flags_mask);
+  }
+}
+
+std::string hex_dump(const std::vector<std::uint8_t>& bytes) {
+  std::ostringstream out;
+  out << std::hex;
+  for (const auto b : bytes) out << static_cast<int>(b) << ' ';
+  return out.str();
+}
+
+void map_fuzz_regions(seven::Memory& memory) {
+  memory.map(kBase, 0x1000);
+  memory.map(kDataBase, 0x1000);
+  memory.map(kStackMid - 0x1000, 0x2000);
+}
+
+constexpr std::uint64_t kDefaultSeed = 0xC0FFEE'1234ull;
+constexpr int kTrials = 2000;
+constexpr int kMinChainLength = 1;
+constexpr int kMaxChainLength = 8;
+
+}  // namespace
+
+TEST(KuberaJitFuzz, RandomStraightLineChainsMatchInterpreter) {
+  Rng rng(kDefaultSeed);
+  std::uniform_int_distribution<int> length_dist(kMinChainLength, kMaxChainLength);
+
+  for (int trial = 0; trial < kTrials; ++trial) {
+    const int length = length_dist(rng);
+    const auto bytes = generate_chain_bytes(rng, length);
+    const auto instrs = decode_all(bytes);
+    ASSERT_EQ(instrs.size(), static_cast<std::size_t>(length))
+        << "trial " << trial << " failed to decode back to " << length << " instructions: " << hex_dump(bytes);
+
+    std::vector<const iced_x86::Instruction*> instr_ptrs;
+    std::vector<std::uint64_t> dead_masks;
+    liveness_for(instrs, instr_ptrs, dead_masks);
+
+    seven_jit::BlockCompiler compiler;
+    const auto compiled = compiler.compile(instr_ptrs, dead_masks);
+    ASSERT_TRUE(compiled.has_value())
+        << "trial " << trial << " declined entirely: " << hex_dump(bytes);
+    ASSERT_EQ(compiled->instructions_compiled(), instrs.size())
+        << "trial " << trial << " partial-prefix stop, expected full compile: " << hex_dump(bytes);
+
+    seven::CpuState jit_state = fuzz_seed_state();
+    seven::Memory jit_memory{};
+    map_fuzz_regions(jit_memory);
+    const auto jit_result = compiled->run(jit_state, jit_memory);
+    ASSERT_EQ(jit_result.instructions_completed, instrs.size())
+        << "trial " << trial << " compiled block faulted unexpectedly: " << hex_dump(bytes);
+
+    seven::CpuState interp_state = fuzz_seed_state();
+    seven::Memory interp_memory{};
+    map_fuzz_regions(interp_memory);
+    ASSERT_TRUE(interp_memory.write(kBase, bytes.data(), bytes.size()));
+    seven::Executor executor{};
+    const auto interp_result = executor.run(interp_state, interp_memory, instrs.size());
+    ASSERT_EQ(interp_result.reason, seven::StopReason::execution_limit)
+        << "trial " << trial << " interpreter faulted unexpectedly: " << hex_dump(bytes);
+
+    for (std::size_t i = 0; i < 16; ++i) {
+      EXPECT_EQ(jit_state.gpr[i], interp_state.gpr[i])
+          << "trial " << trial << " gpr[" << i << "], seed 0x" << std::hex << kDefaultSeed
+          << ", bytes: " << hex_dump(bytes);
+    }
+    EXPECT_EQ(jit_state.rflags & kAluStatusFlagsMask, interp_state.rflags & kAluStatusFlagsMask)
+        << "trial " << trial << " rflags, seed 0x" << std::hex << kDefaultSeed << ", bytes: " << hex_dump(bytes);
+
+    std::array<std::uint8_t, 0x1000> jit_data{};
+    std::array<std::uint8_t, 0x1000> interp_data{};
+    ASSERT_TRUE(jit_memory.read(kDataBase, jit_data.data(), jit_data.size()));
+    ASSERT_TRUE(interp_memory.read(kDataBase, interp_data.data(), interp_data.size()));
+    EXPECT_EQ(jit_data, interp_data) << "trial " << trial << " data page mismatch, bytes: " << hex_dump(bytes);
+
+    std::array<std::uint8_t, 0x2000> jit_stack{};
+    std::array<std::uint8_t, 0x2000> interp_stack{};
+    ASSERT_TRUE(jit_memory.read(kStackMid - 0x1000, jit_stack.data(), jit_stack.size()));
+    ASSERT_TRUE(interp_memory.read(kStackMid - 0x1000, interp_stack.data(), interp_stack.size()));
+    EXPECT_EQ(jit_stack, interp_stack) << "trial " << trial << " stack mismatch, bytes: " << hex_dump(bytes);
+  }
+}
+
+// Self-modifying-code fuzzing: generalizes the hand-written SMC tests
+// (InvalidatesCacheOnSelfModifyingWrite, HintedSuccessorStillDetectsSelfModifyingWriteBeforeReuse in
+// kubera_jit_executor_tests.cpp) across many random block shapes instead of one or two fixed
+// chains. Each trial builds TWO same-length-per-position ALU chains (chain A and chain B) -- for
+// each position, a random width/register pair is picked once, then a DIFFERENT random op for A vs
+// B at that same width/registers, which guarantees identical encoded length per instruction (same
+// ModRM, same REX-or-not) without needing a general byte-length search. Runs chain A through
+// JitExecutor (populating the cache), overwrites the SAME code address with chain B's bytes, runs
+// again from the same rip on the SAME evolving CpuState, and compares the result against an
+// interpreter that simply keeps interpreting: first chain A, then (after the same overwrite) chain
+// B, on its own separately-evolving state. If JitExecutor failed to notice the code changed and
+// replayed the stale compiled block for chain A instead of picking up chain B, this comparison
+// would diverge.
+TEST(KuberaJitFuzz, RandomSelfModifyingChainsMatchInterpreter) {
+  Rng rng(kDefaultSeed ^ 0x5EED'0000ull);
+  std::uniform_int_distribution<int> length_dist(kMinChainLength, kMaxChainLength);
+  std::uniform_int_distribution<int> op_dist(0, kAluOpCount - 1);
+
+  for (int trial = 0; trial < kTrials / 4; ++trial) {
+    const int length = length_dist(rng);
+    std::vector<std::uint8_t> bytes_a;
+    std::vector<std::uint8_t> bytes_b;
+    for (int i = 0; i < length; ++i) {
+      const int width = pick_width(rng);
+      const int reg1 = pick_reg(rng);
+      const int reg2 = pick_reg(rng);
+      const auto op_a = static_cast<AluOp>(op_dist(rng));
+      auto op_b = static_cast<AluOp>(op_dist(rng));
+      while (op_b == op_a) op_b = static_cast<AluOp>(op_dist(rng));
+
+      emit_alu_reg_reg(bytes_a, op_a, width, reg1, reg2);
+      emit_alu_reg_reg(bytes_b, op_b, width, reg1, reg2);
+    }
+    ASSERT_EQ(bytes_a.size(), bytes_b.size()) << "same width/registers must encode to the same length";
+
+    seven::CpuState jit_state = fuzz_seed_state();
+    seven::Memory jit_memory{};
+    map_fuzz_regions(jit_memory);
+    ASSERT_TRUE(jit_memory.write(kBase, bytes_a.data(), bytes_a.size()));
+    seven_jit::JitExecutor jit_executor;
+    jit_state.rip = kBase;
+    const auto first_result = jit_executor.run(jit_state, jit_memory, static_cast<std::size_t>(length));
+    ASSERT_EQ(first_result.reason, seven::StopReason::execution_limit) << "trial " << trial;
+    const auto compiles_before = jit_executor.compile_count();
+
+    ASSERT_TRUE(jit_memory.write(kBase, bytes_b.data(), bytes_b.size()));
+    jit_state.rip = kBase;
+    const auto second_result = jit_executor.run(jit_state, jit_memory, static_cast<std::size_t>(length));
+    ASSERT_EQ(second_result.reason, seven::StopReason::execution_limit) << "trial " << trial;
+    EXPECT_GT(jit_executor.compile_count(), compiles_before)
+        << "trial " << trial << " chain B must force a real recompile, not replay chain A's stale block";
+
+    seven::CpuState interp_state = fuzz_seed_state();
+    seven::Memory interp_memory{};
+    map_fuzz_regions(interp_memory);
+    ASSERT_TRUE(interp_memory.write(kBase, bytes_a.data(), bytes_a.size()));
+    seven::Executor executor{};
+    interp_state.rip = kBase;
+    const auto interp_first = executor.run(interp_state, interp_memory, static_cast<std::size_t>(length));
+    ASSERT_EQ(interp_first.reason, seven::StopReason::execution_limit) << "trial " << trial;
+
+    ASSERT_TRUE(interp_memory.write(kBase, bytes_b.data(), bytes_b.size()));
+    interp_state.rip = kBase;
+    const auto interp_second = executor.run(interp_state, interp_memory, static_cast<std::size_t>(length));
+    ASSERT_EQ(interp_second.reason, seven::StopReason::execution_limit) << "trial " << trial;
+
+    for (std::size_t i = 0; i < 16; ++i) {
+      EXPECT_EQ(jit_state.gpr[i], interp_state.gpr[i])
+          << "trial " << trial << " gpr[" << i << "] after SMC, seed 0x" << std::hex
+          << (kDefaultSeed ^ 0x5EED'0000ull) << ", A: " << hex_dump(bytes_a) << ", B: " << hex_dump(bytes_b);
+    }
+    EXPECT_EQ(jit_state.rflags & kAluStatusFlagsMask, interp_state.rflags & kAluStatusFlagsMask)
+        << "trial " << trial << " rflags after SMC";
+  }
+}
