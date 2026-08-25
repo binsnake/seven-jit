@@ -622,18 +622,42 @@ bool classify_branch(const iced_x86::Instruction& instr, DescribedBranch& out) {
   return false;
 }
 
+// After a successful slow-path access, refreshes this address's jit_tlb slot from Memory's own
+// page_data()/page_permissions() -- so a miss now warms the cache emit_mem_call's fast path checks
+// next time the same page is touched. Only bothers for a single-page access (the fast path never
+// caches or trusts anything else) and only when nothing could need to intercept this address
+// anyway (jit_fast_path_blocked) -- populating a slot the fast path would never be allowed to use
+// is just wasted work, not unsound, but there's no reason to do it.
+void refresh_jit_tlb_slot(seven::Memory* memory, std::uint64_t address, std::size_t size) {
+  if (memory->jit_fast_path_blocked) return;
+  if ((address % seven::Memory::kPageSize) + size > seven::Memory::kPageSize) return;
+  const auto page = address / seven::Memory::kPageSize;
+  auto* data = memory->page_data(page);
+  if (data == nullptr) return;
+  auto& slot = memory->jit_tlb[page & (seven::Memory::kJitTlbSize - 1)];
+  slot.guest_page = page;
+  slot.host_data = data;
+  slot.permissions = memory->page_permissions(page);
+}
+
 // Thin trampolines around seven::Memory::read/write, called from compiled code. Their entire
 // purpose is presenting a plain 4-argument C-style ABI (memory, address, buffer, size) that raw
 // asmjit codegen can call directly -- Memory::read/write are non-static member functions with a
 // defaulted 5th (MemoryAccessKind) parameter, neither of which is something compiled code can call
 // through cleanly. Resolving that default here (data_read/data_write, matching what an ALU
-// operand's memory access always means) happens once, at C++ compile time.
+// operand's memory access always means) happens once, at C++ compile time. Both also refresh the
+// jit_tlb slot for this address on success -- see refresh_jit_tlb_slot and emit_mem_call's fast
+// path in BlockCompiler::compile below.
 bool seven_jit_mem_read(seven::Memory* memory, std::uint64_t address, void* dst, std::size_t size) {
-  return memory->read(address, dst, size);
+  if (!memory->read(address, dst, size)) return false;
+  refresh_jit_tlb_slot(memory, address, size);
+  return true;
 }
 
 bool seven_jit_mem_write(seven::Memory* memory, std::uint64_t address, const void* src, std::size_t size) {
-  return memory->write(address, src, size);
+  if (!memory->write(address, src, size)) return false;
+  refresh_jit_tlb_slot(memory, address, size);
+  return true;
 }
 
 // True if any explicit operand is an XMM/YMM/ZMM/MM register. Dispatching a SIMD instruction
@@ -826,13 +850,94 @@ std::optional<CompiledBlock> BlockCompiler::compile(std::span<const iced_x86::In
     }
   };
 
-  // Calls seven_jit_mem_read/write(memory_reg, mem_addr, &scratch_slot, width). On failure (AL==0),
-  // records `fault_index` and mem_addr as this call's return value / *fault_address_out and jumps
-  // straight to the shared epilogue -- every earlier instruction's effects (including this one's
-  // own flag write, if the fault is on a destination write-back) are already committed by that
-  // point, matching how seven_core's own handlers set flags before attempting the write-back (see
-  // add.cpp's handle_code_ADD_RM8_R8 -- set_add_flags runs before write_operand's fault check).
+  // JIT-visible fast-path memory TLB: mirrors seven::Memory's public JitTlbSlot layout via offsetof,
+  // the same way gpr_off/rflags_off/rip_off above mirror CpuState's layout. See JitTlbSlot's own
+  // doc comment (memory.hpp) for the invalidation contract this leans on -- Memory clears/gates it
+  // on every operation that could make a cached host_data pointer or permissions byte stale; this
+  // file only ever reads it (fast path) or repopulates one slot at a time (slow path, in the
+  // trampolines below), never invents its own coherence rule.
+  using JitTlbSlot = seven::Memory::JitTlbSlot;
+  const auto jit_blocked_off = static_cast<std::int32_t>(offsetof(seven::Memory, jit_fast_path_blocked));
+  const auto jit_hits_off = static_cast<std::int32_t>(offsetof(seven::Memory, jit_fast_path_hits));
+  const auto jit_tlb_off = static_cast<std::int32_t>(offsetof(seven::Memory, jit_tlb));
+  const auto slot_page_off = static_cast<std::int32_t>(offsetof(JitTlbSlot, guest_page));
+  const auto slot_data_off = static_cast<std::int32_t>(offsetof(JitTlbSlot, host_data));
+  const auto slot_perm_off = static_cast<std::int32_t>(offsetof(JitTlbSlot, permissions));
+  const auto slot_size = static_cast<std::int32_t>(sizeof(JitTlbSlot));
+  constexpr std::uint64_t kJitTlbMask = seven::Memory::kJitTlbSize - 1;
+  constexpr std::uint8_t kWritePermBit = static_cast<std::uint8_t>(seven::MemoryPermission::write);
+
+  // Calls seven_jit_mem_read/write(memory_reg, mem_addr, &scratch_slot, width) on a miss. On
+  // failure (AL==0), records `fault_index` and mem_addr as this call's return value /
+  // *fault_address_out and jumps straight to the shared epilogue -- every earlier instruction's
+  // effects (including this one's own flag write, if the fault is on a destination write-back) are
+  // already committed by that point, matching how seven_core's own handlers set flags before
+  // attempting the write-back (see add.cpp's handle_code_ADD_RM8_R8 -- set_add_flags runs before
+  // write_operand's fault check).
+  //
+  // Before ever making that call, tries a fast path: a single-page access whose page has a valid
+  // entry in Memory::jit_tlb, with the right permission bit set for this access's direction, is
+  // read/written directly against the cached host pointer -- no call, no argument marshalling, no
+  // callee prologue/epilogue. Falls through to the exact same slow path on ANY doubt at all
+  // (globally blocked by a hook/MMIO/passthrough, crosses a page boundary, this page isn't cached,
+  // or the cached permission bit doesn't allow this access) -- correctness never depends on the
+  // fast path firing, only throughput does. The slow-path trampolines populate/refresh the
+  // relevant slot on every call, so a miss now warms the cache for next time.
   const auto emit_mem_call = [&](void* trampoline, int width, std::size_t fault_index) {
+    const bool is_write = trampoline == reinterpret_cast<void*>(&seven_jit_mem_write);
+    const auto slow_path = a.new_label();
+    const auto fast_done = a.new_label();
+
+    a.cmp(asmjit::x86::byte_ptr(memory_reg, jit_blocked_off), asmjit::imm(0));
+    a.j(asmjit::x86::CondCode::kNZ, slow_path);
+
+    // Single-page check: (mem_addr & 0xFFF) must leave room for `width` more bytes before the page
+    // ends. An access straddling two pages is never cached by the slow path below either, so it
+    // would never hit this way anyway -- this just avoids computing a wrong host pointer for one.
+    a.mov(asmjit::x86::rax, mem_addr);
+    a.and_(asmjit::x86::rax, asmjit::imm(0xFFF));
+    a.cmp(asmjit::x86::rax, asmjit::imm(0x1000 - width));
+    a.j(asmjit::x86::CondCode::kA, slow_path);
+
+    a.mov(asmjit::x86::rdx, mem_addr);
+    a.shr(asmjit::x86::rdx, 12);  // guest page index
+
+    a.mov(asmjit::x86::r8, asmjit::x86::rdx);
+    a.and_(asmjit::x86::r8, asmjit::imm(kJitTlbMask));
+    a.imul(asmjit::x86::r8, asmjit::x86::r8, asmjit::imm(slot_size));
+    a.lea(asmjit::x86::r8, asmjit::x86::ptr(memory_reg, asmjit::x86::r8, 0, jit_tlb_off));  // r8 = &slot
+
+    a.cmp(asmjit::x86::qword_ptr(asmjit::x86::r8, slot_page_off), asmjit::x86::rdx);
+    a.j(asmjit::x86::CondCode::kNE, slow_path);
+
+    const std::uint8_t required_perm = is_write ? kWritePermBit : seven::kMemoryPermissionAll;
+    a.test(asmjit::x86::byte_ptr(asmjit::x86::r8, slot_perm_off), asmjit::imm(required_perm));
+    a.j(asmjit::x86::CondCode::kZ, slow_path);
+
+    a.mov(asmjit::x86::r10, asmjit::x86::qword_ptr(asmjit::x86::r8, slot_data_off));
+    a.add(asmjit::x86::r10, asmjit::x86::rax);  // rax still holds the page offset from above
+
+    if (is_write) {
+      if (width == 8) {
+        a.mov(asmjit::x86::rax, asmjit::x86::qword_ptr(asmjit::x86::rsp, kScratchSlotOffset));
+        a.mov(asmjit::x86::qword_ptr(asmjit::x86::r10), asmjit::x86::rax);
+      } else {
+        a.mov(asmjit::x86::eax, asmjit::x86::dword_ptr(asmjit::x86::rsp, kScratchSlotOffset));
+        a.mov(asmjit::x86::dword_ptr(asmjit::x86::r10), asmjit::x86::eax);
+      }
+    } else {
+      if (width == 8) {
+        a.mov(asmjit::x86::rax, asmjit::x86::qword_ptr(asmjit::x86::r10));
+        a.mov(asmjit::x86::qword_ptr(asmjit::x86::rsp, kScratchSlotOffset), asmjit::x86::rax);
+      } else {
+        a.mov(asmjit::x86::eax, asmjit::x86::dword_ptr(asmjit::x86::r10));
+        a.mov(asmjit::x86::dword_ptr(asmjit::x86::rsp, kScratchSlotOffset), asmjit::x86::eax);
+      }
+    }
+    a.inc(asmjit::x86::qword_ptr(memory_reg, jit_hits_off));
+    a.jmp(fast_done);
+
+    a.bind(slow_path);
     a.mov(asmjit::x86::rcx, memory_reg);
     a.mov(asmjit::x86::rdx, mem_addr);
     a.lea(asmjit::x86::r8, asmjit::x86::qword_ptr(asmjit::x86::rsp, kScratchSlotOffset));
@@ -846,6 +951,8 @@ std::optional<CompiledBlock> BlockCompiler::compile(std::span<const iced_x86::In
     a.mov(asmjit::x86::qword_ptr(fault_out), mem_addr);
     a.jmp(epilogue);
     a.bind(ok);
+
+    a.bind(fast_done);
   };
 
   // Calls seven_jit_callout(state, memory_reg, instr_ptr, next_rip). instr_ptr and next_rip are

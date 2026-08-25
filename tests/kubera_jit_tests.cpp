@@ -477,6 +477,138 @@ TEST(KuberaJit, MemoryOperandsMatchInterpreter) {
   EXPECT_EQ(jit_data, interp_data) << "memory write-back must match the interpreter byte for byte";
 }
 
+TEST(KuberaJit, MemoryFastPathTlbEngagesOnRepeatedAccessToSameAddress) {
+  // add eax, [rbx+8], run the SAME compiled block against the SAME Memory instance repeatedly --
+  // the first run is necessarily a miss (nothing cached yet), but every run after that should hit
+  // Memory::jit_tlb directly instead of calling seven_jit_mem_read at all. jit_fast_path_hits is
+  // the only way to tell "hit the fast path" apart from "took the slow path and got the same
+  // answer anyway" -- see emit_mem_call's doc comment in block_compiler.cpp.
+  const std::vector<std::uint8_t> bytes = {0x03, 0x43, 0x08};  // add eax, [rbx+8]
+  const auto instrs = decode_all(bytes);
+  ASSERT_EQ(instrs.size(), 1u);
+  std::vector<const iced_x86::Instruction*> instr_ptrs;
+  std::vector<std::uint64_t> dead_masks;
+  liveness_for(instrs, instr_ptrs, dead_masks);
+
+  seven_jit::BlockCompiler compiler;
+  const auto compiled = compiler.compile(instr_ptrs, dead_masks);
+  ASSERT_TRUE(compiled.has_value());
+
+  constexpr std::uint64_t kDataBase = 0x2000;
+  seven::Memory memory{};
+  memory.map(kDataBase, 0x1000, seven::kMemoryPermissionReadWrite);
+  ASSERT_TRUE(memory.write(kDataBase + 8, std::uint32_t{100}));
+
+  seven::CpuState state = seed_state();
+  state.gpr[3] = kDataBase;  // rbx
+  state.gpr[0] = 0;          // eax -- accumulate from a known baseline
+
+  constexpr int kRuns = 20;
+  for (int i = 0; i < kRuns; ++i) {
+    ASSERT_EQ(compiled->run(state, memory).instructions_completed, 1u);
+  }
+
+  EXPECT_EQ(static_cast<std::uint32_t>(state.gpr[0]), 100u * kRuns);
+  EXPECT_EQ(memory.jit_fast_path_hits, static_cast<std::uint64_t>(kRuns - 1))
+      << "the first run populates the slot (a miss); every run after that should hit it directly";
+}
+
+TEST(KuberaJit, MemoryFastPathTlbDeclinesPageStraddlingAccessAndStaysCorrect) {
+  // add rax, [rbx+0xFFC] with rbx pointing 4 bytes from the end of a page -- an 8-byte access here
+  // covers offsets 0xFFC..0x1003, genuinely spanning into the NEXT page (0xFFC + 8 == 0x1004 >
+  // 0x1000; note 0xFF8 would NOT straddle -- 0xFF8 + 8 == 0x1000 exactly, still fully the last 8
+  // bytes of THIS page, which is why this test deliberately doesn't use that boundary value). The
+  // fast path's single-page check must decline this on every run (never populate or hit a slot for
+  // it), always falling through to the ordinary trampoline/Memory::read path, which already knows
+  // how to walk a multi-page access.
+  const std::vector<std::uint8_t> bytes = {0x48, 0x03, 0x83, 0xFC, 0x0F, 0x00, 0x00};  // add rax, [rbx+0xFFC]
+  const auto instrs = decode_all(bytes);
+  ASSERT_EQ(instrs.size(), 1u);
+  std::vector<const iced_x86::Instruction*> instr_ptrs;
+  std::vector<std::uint64_t> dead_masks;
+  liveness_for(instrs, instr_ptrs, dead_masks);
+
+  seven_jit::BlockCompiler compiler;
+  const auto compiled = compiler.compile(instr_ptrs, dead_masks);
+  ASSERT_TRUE(compiled.has_value());
+
+  constexpr std::uint64_t kDataBase = 0x2000;
+  seven::Memory memory{};
+  memory.map(kDataBase, 0x2000, seven::kMemoryPermissionReadWrite);  // two adjacent pages
+  const std::uint64_t straddling_addr = kDataBase + 0xFFC;
+  const std::uint64_t seed_value = 0x1122334455667788ull;
+  ASSERT_TRUE(memory.write(straddling_addr, seed_value));
+
+  seven::CpuState state = seed_state();
+  state.gpr[3] = kDataBase;  // rbx
+  state.gpr[0] = 0;          // rax
+
+  constexpr int kRuns = 10;
+  for (int i = 0; i < kRuns; ++i) {
+    ASSERT_EQ(compiled->run(state, memory).instructions_completed, 1u);
+  }
+
+  EXPECT_EQ(state.gpr[0], seed_value * kRuns);
+  EXPECT_EQ(memory.jit_fast_path_hits, 0u) << "a page-straddling access must never hit the fast path";
+}
+
+TEST(KuberaJit, MemoryFastPathTlbStaysBlockedWhileAccessHookRegisteredThenResumes) {
+  // The fast path is a BlockCompiler-level shortcut, entirely below JitExecutor's own
+  // jit_bypass_eligible() gate (which never even reaches compiled code at all once any access hook
+  // is registered) -- CompiledBlock::run() can be, and in this file routinely is, called directly
+  // without going through JitExecutor. So emit_mem_call's own jit_fast_path_blocked check is the
+  // ONLY thing standing between a compiled memory access and silently bypassing a hook Memory
+  // itself has no other way to know matters here -- the load-bearing safety property for this
+  // feature, the same role HintedSuccessorStillDetectsSelfModifyingWriteBeforeReuse plays for
+  // block chaining.
+  const std::vector<std::uint8_t> bytes = {0x03, 0x43, 0x08};  // add eax, [rbx+8]
+  const auto instrs = decode_all(bytes);
+  ASSERT_EQ(instrs.size(), 1u);
+  std::vector<const iced_x86::Instruction*> instr_ptrs;
+  std::vector<std::uint64_t> dead_masks;
+  liveness_for(instrs, instr_ptrs, dead_masks);
+
+  seven_jit::BlockCompiler compiler;
+  const auto compiled = compiler.compile(instr_ptrs, dead_masks);
+  ASSERT_TRUE(compiled.has_value());
+
+  constexpr std::uint64_t kDataBase = 0x2000;
+  seven::Memory memory{};
+  memory.map(kDataBase, 0x1000, seven::kMemoryPermissionReadWrite);
+  ASSERT_TRUE(memory.write(kDataBase + 8, std::uint32_t{100}));
+
+  seven::CpuState state = seed_state();
+  state.gpr[3] = kDataBase;  // rbx
+
+  // Warm up hook-free first -- establishes the fast path DOES engage under ordinary conditions,
+  // so the assertions below actually mean something.
+  for (int i = 0; i < 5; ++i) {
+    ASSERT_EQ(compiled->run(state, memory).instructions_completed, 1u);
+  }
+  const auto hits_before_hook = memory.jit_fast_path_hits;
+  EXPECT_GT(hits_before_hook, 0u);
+
+  int hook_calls = 0;
+  const auto hook_id = memory.add_access_hook([&](const seven::MemoryAccessEvent&) {
+    ++hook_calls;
+    return true;
+  });
+
+  constexpr int kHookedRuns = 5;
+  for (int i = 0; i < kHookedRuns; ++i) {
+    ASSERT_EQ(compiled->run(state, memory).instructions_completed, 1u);
+  }
+  EXPECT_EQ(hook_calls, kHookedRuns) << "the hook must fire on every access while it's registered";
+  EXPECT_EQ(memory.jit_fast_path_hits, hits_before_hook)
+      << "jit_fast_path_blocked must have gated the fast path off entirely while the hook was active";
+
+  ASSERT_TRUE(memory.remove_access_hook(hook_id));
+  for (int i = 0; i < 5; ++i) {
+    ASSERT_EQ(compiled->run(state, memory).instructions_completed, 1u);
+  }
+  EXPECT_GT(memory.jit_fast_path_hits, hits_before_hook) << "removing the hook should let the fast path resume";
+}
+
 TEST(KuberaJit, MidBlockMemoryFaultPreservesEarlierEffectsAndReportsFaultingAddress) {
   // add eax, ecx ; add eax, [rbx+0x7F] -- rbx points at an address that's never mapped, so the
   // second instruction faults. The point: the FIRST instruction's flag write must already be
