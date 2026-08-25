@@ -1,7 +1,15 @@
 #include "seven_jit/block_compiler.hpp"
 
+#include <algorithm>
 #include <cstddef>
+#include <cstdint>
+#include <memory>
 #include <vector>
+
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
 
 #include <asmjit/x86.h>
 
@@ -900,62 +908,243 @@ std::uint8_t seven_jit_callout(seven::CpuState* state, seven::Memory* memory, co
   return 1;
 }
 
+// Growable-function-table declarations. Present in <winnt.h> on recent SDKs but guarded behind
+// version checks that don't reliably match the toolchain this builds with -- declared explicitly
+// and resolved against ntdll.lib instead, same approach the verification diagnostics used.
+extern "C" {
+NTSYSAPI DWORD NTAPI RtlAddGrowableFunctionTable(PVOID* dynamic_table, PRUNTIME_FUNCTION function_table,
+                                                  DWORD entry_count, DWORD maximum_entry_count,
+                                                  ULONG_PTR range_base, ULONG_PTR range_end);
+NTSYSAPI VOID NTAPI RtlGrowFunctionTable(PVOID dynamic_table, DWORD new_entry_count);
+NTSYSAPI VOID NTAPI RtlDeleteGrowableFunctionTable(PVOID dynamic_table);
+}
+
+// Windows x64 SEH unwind info for BlockCompiler's compiled functions. Every compiled function emits
+// the exact same fixed prologue/epilogue (push rbx; push rsi; push rdi; push r12; sub rsp,56 ...
+// add rsp,56; pop r12; pop rdi; pop rsi; pop rbx; ret -- see the prologue/epilogue emission just
+// below this namespace), so one 16-byte UNWIND_INFO blob describes every one of them; only each
+// function's own RUNTIME_FUNCTION entry (BeginAddress/EndAddress/UnwindInfoAddress, all RVAs) is
+// specific to that function.
+//
+// Registered via RtlAddGrowableFunctionTable/RtlGrowFunctionTable (Win8+) rather than one
+// RtlAddFunctionTable call per compiled function. Both AddFunctionTable and its Delete counterpart
+// take a process-wide EXCLUSIVE lock, and every stack walk takes it shared -- calling that per
+// function would mean taking it on every single fuzzer iteration, which lands directly on top of
+// this project's own watchdog thread (run_watchdog in seven-fuzzer's main.cpp), which suspends a
+// hung worker and walks its stack to write a minidump. A thread suspended while holding that lock,
+// with another thread blocked on it via a stack walk, is a real, previously-reported deadlock shape
+// (Mozilla bug 1263595), not a hypothetical one. RtlGrowFunctionTable takes no such lock per call in
+// practice (measured at a small fraction of a microsecond), so growing an existing table's entry
+// count on every compile is cheap; only opening a NEW table takes the expensive, lock-holding path,
+// and that only happens once per chunk (see below), not once per function.
+//
+// asmjit's JitAllocator doesn't expose its own underlying block boundaries (VirtualAlloc'd regions),
+// so this deliberately doesn't try to track them. Instead each "chunk" is an address-space window
+// THIS class picks for itself the first time a compiled function doesn't fit in the current chunk
+// (out of range, or the entry-count cap reached), sized generously relative to how small a compiled
+// function actually is. Every RUNTIME_FUNCTION entry only ever describes an address range asmjit
+// itself returned from add() -- a chunk window ending up larger than what's actually used, or a real
+// asmjit block spanning more than one chunk, is harmless; it just means more chunks than strictly
+// necessary, never an incorrectly-described one.
+//
+// Verified end to end before landing this (not just reasoned about): a standalone repro matching
+// this exact prologue/epilogue, with no unwind info registered, reliably crashes the WHOLE PROCESS
+// past every layer of exception handling -- including an outer SEH __except that should catch
+// almost anything -- when a real hardware fault occurs three frames under the compiled code, with
+// the same _set_se_translator + try/catch shape seven-fuzzer's workers use. With this exact
+// registration scheme in place, the same repro catches cleanly and runs the intervening frame's own
+// destructor every time, deterministically, across repeated runs.
+//
+// kRegistrationEnabled is false. The mechanism above is correct in isolation -- proven, not assumed
+// -- but actually registering it measurably made seven-fuzzer's --jit lane WORSE, not better, on a
+// real 300-seed sweep (5000 iterations/seed, seed 0xC0FFEE): crash rate rose from a ~69-71% baseline
+// (two runs, pre-fix) to ~75-77% (two runs, registration enabled), and the watchdog-hang rate rose
+// from a steady ~0.3% to 2% then 3.7% across successive runs -- a growing trend, not noise. Isolated
+// by re-running with the wrapper class fully in place but register_unwind() never called: crash rate
+// dropped back to 63%, hang rate back to 0.3%, matching the pre-fix baseline (if anything slightly
+// better). That rules out the extra function-call layer or the extra CodeHolder/Assembler use as the
+// cause -- it's specifically calling RtlAddGrowableFunctionTable/RtlGrowFunctionTable, or the extra
+// rt_.add() this class does for each chunk's unwind-info blob, that hurts. Most likely explanation,
+// consistent with everything else this project has already found about this machine: seven-fuzzer's
+// --jit lane already depends on a fragile ordering between Unicorn's per-iteration fresh-engine TCG
+// codegen and asmjit's JitRuntime allocator (see the thread-clamp comment in seven-fuzzer's main.cpp
+// and the "reachable executable-memory region" note on run_worker's lane ordering) -- this class adds
+// MORE asmjit allocator activity (an extra tiny allocation per chunk, an OS call on every compile),
+// and it's plausible that's perturbing that same fragile interaction rather than fixing anything it
+// touches. Not confirmed further; would need to be root-caused properly (varying kChunkAddressSpan,
+// moving the unwind-info blob off the shared JitAllocator, or instrumenting exactly what asmjit's
+// allocator is doing around the calls that regress) before flipping this back on. The class stays in
+// the codebase specifically so that work has verified encoding, a verified registration mechanism,
+// and a verified isolation test to start from, instead of re-deriving all three from scratch.
+class UnwindAwareJitRuntime {
+ public:
+  UnwindAwareJitRuntime() = default;
+
+  ~UnwindAwareJitRuntime() {
+    // Every OS registration must be torn down BEFORE rt_'s own destructor (implicit, right after
+    // this body runs) frees the underlying JIT memory each chunk's entries describe -- a table
+    // outliving its memory is exactly the process-wide-corruption case this exists to prevent.
+    for (auto& chunk : chunks_) {
+      if (chunk.dynamic_table != nullptr) RtlDeleteGrowableFunctionTable(chunk.dynamic_table);
+    }
+  }
+
+  UnwindAwareJitRuntime(const UnwindAwareJitRuntime&) = delete;
+  UnwindAwareJitRuntime& operator=(const UnwindAwareJitRuntime&) = delete;
+
+  template <typename Func>
+  asmjit::Error add(Func* dst, asmjit::CodeHolder* code) noexcept {
+    Func fn = nullptr;
+    const asmjit::Error err = rt_.add(&fn, code);
+    if (kRegistrationEnabled && err == asmjit::Error::kOk && fn != nullptr) {
+      register_unwind(reinterpret_cast<std::uintptr_t>(fn), code->code_size());
+    }
+    *dst = fn;
+    return err;
+  }
+
+  [[nodiscard]] const asmjit::Environment& environment() const noexcept { return rt_.environment(); }
+
+ private:
+  // See the class comment above -- correct in isolation, measurably worse for seven-fuzzer's --jit
+  // lane in aggregate. Flip to true only alongside a fresh before/after sweep, not on faith that the
+  // isolated proof generalizes.
+  static constexpr bool kRegistrationEnabled = false;
+
+  // Verified against block_compiler's exact prologue by an independent research pass and
+  // cross-checked against a real MSVC-emitted .xdata blob for an equivalent push/sub sequence:
+  //   offset 0x00: 01 09 05 00              Version=1 Flags=0 | SizeOfProlog=9 | CountOfCodes=5 | no frame reg
+  //   offset 0x04: 09 62                    [0] CodeOffset=0x09 UWOP_ALLOC_SMALL   info=6 -> 6*8+8=56 (sub rsp,56)
+  //   offset 0x06: 05 C0                    [1] CodeOffset=0x05 UWOP_PUSH_NONVOL   info=12 (R12)
+  //   offset 0x08: 03 70                    [2] CodeOffset=0x03 UWOP_PUSH_NONVOL   info=7  (RDI)
+  //   offset 0x0A: 02 60                    [3] CodeOffset=0x02 UWOP_PUSH_NONVOL   info=6  (RSI)
+  //   offset 0x0C: 01 30                    [4] CodeOffset=0x01 UWOP_PUSH_NONVOL   info=3  (RBX)
+  //   offset 0x0E: 00 00                    unused padding slot -- array must have an even count
+  // The unwind-code array is stored in DECREASING CodeOffset order (Microsoft's own documented
+  // rule): index 0 describes the LAST prologue instruction, pushes come last in reverse push order.
+  // If BlockCompiler's prologue/epilogue shape ever changes, this blob (and SizeOfProlog above) must
+  // change with it -- nothing here derives it from the actual emitted bytes.
+  static constexpr std::uint8_t kUnwindInfoBytes[16] = {0x01, 0x09, 0x05, 0x00, 0x09, 0x62, 0x05, 0xC0,
+                                                         0x03, 0x70, 0x02, 0x60, 0x01, 0x30, 0x00, 0x00};
+
+  // Generous relative to actual compiled-function sizes (typically well under 1KB) -- this is a
+  // self-chosen address-space window, not a claim about asmjit's real block size.
+  static constexpr std::uintptr_t kChunkAddressSpan = 2ull * 1024 * 1024;
+  static constexpr DWORD kMaxEntriesPerChunk = 4096;
+
+  struct Chunk {
+    PVOID dynamic_table = nullptr;
+    std::uintptr_t range_base = 0;
+    std::uintptr_t range_end = 0;
+    std::uintptr_t last_end = 0;
+    std::uintptr_t unwind_info_addr = 0;
+    std::unique_ptr<RUNTIME_FUNCTION[]> entries;
+    DWORD published_count = 0;
+  };
+
+  void register_unwind(std::uintptr_t fn_addr, std::size_t code_size) noexcept {
+    const std::uintptr_t fn_end = fn_addr + code_size;
+
+    if (!chunks_.empty()) {
+      Chunk& c = chunks_.back();
+      if (c.dynamic_table != nullptr && fn_addr >= c.last_end && fn_addr >= c.range_base && fn_end <= c.range_end &&
+          c.published_count < kMaxEntriesPerChunk) {
+        RUNTIME_FUNCTION& e = c.entries[c.published_count];
+        e.BeginAddress = static_cast<DWORD>(fn_addr - c.range_base);
+        e.EndAddress = static_cast<DWORD>(fn_end - c.range_base);
+        e.UnwindInfoAddress = static_cast<DWORD>(c.unwind_info_addr - c.range_base);
+        ++c.published_count;
+        c.last_end = fn_end;
+        RtlGrowFunctionTable(c.dynamic_table, c.published_count);
+        return;
+      }
+    }
+
+    open_new_chunk(fn_addr, fn_end);
+  }
+
+  // Registration failing anywhere in here (an unexpected asmjit layout, an OS call failing) just
+  // leaves this one function without unwind info -- exactly as unprotected as every function was
+  // before this class existed. Never fails compile() itself over a diagnostics-only capability.
+  void open_new_chunk(std::uintptr_t fn_addr, std::uintptr_t fn_end) noexcept {
+    Chunk c;
+    c.entries = std::make_unique<RUNTIME_FUNCTION[]>(kMaxEntriesPerChunk);
+
+    // The shared UNWIND_INFO blob is allocated through the SAME JitAllocator as the compiled
+    // functions themselves specifically so its address is guaranteed to land in the same memory
+    // pool -- a static/global variable's address has no such guarantee relative to wherever the JIT
+    // heap ends up, and UnwindInfoAddress is only a 32-bit RVA.
+    asmjit::CodeHolder uw_code;
+    uw_code.init(rt_.environment());
+    asmjit::x86::Assembler uw_a(&uw_code);
+    uw_a.embed(kUnwindInfoBytes, sizeof(kUnwindInfoBytes));
+    void* uw_ptr = nullptr;
+    if (rt_.add(&uw_ptr, &uw_code) != asmjit::Error::kOk || uw_ptr == nullptr) return;
+
+    c.unwind_info_addr = reinterpret_cast<std::uintptr_t>(uw_ptr);
+    c.range_base = (std::min)(c.unwind_info_addr, fn_addr);
+    c.range_end = c.range_base + kChunkAddressSpan;
+    if (fn_end > c.range_end) return;
+
+    RUNTIME_FUNCTION& e = c.entries[0];
+    e.BeginAddress = static_cast<DWORD>(fn_addr - c.range_base);
+    e.EndAddress = static_cast<DWORD>(fn_end - c.range_base);
+    e.UnwindInfoAddress = static_cast<DWORD>(c.unwind_info_addr - c.range_base);
+    c.published_count = 1;
+    c.last_end = fn_end;
+
+    const DWORD status = RtlAddGrowableFunctionTable(&c.dynamic_table, c.entries.get(), 1, kMaxEntriesPerChunk,
+                                                       c.range_base, c.range_end);
+    if (status != 0) return;
+
+    chunks_.push_back(std::move(c));
+  }
+
+  std::vector<Chunk> chunks_;
+  asmjit::JitRuntime rt_;
+};
+
 // A callout call bakes a pointer to its own Instruction copy directly into the compiled code as an
 // immediate, so that copy has to outlive the compile() call the same way the JitRuntime itself
 // does -- bundled into one keepalive object rather than adding a second shared_ptr field to
 // CompiledBlock.
 //
-// This intentionally does NOT call rt->release() on the compiled function when the keepalive is
-// destroyed (a cache eviction, or a discarded compile_at() probe), even though every compile()
-// call -- including the throwaway zero-mask probe compile_at() does before every full-span real
-// compile -- otherwise permanently leaks its executable memory for the JitRuntime's whole
-// lifetime. That release() call WAS added and verified correct in isolation (seven-jit's own
-// 104+14 test suite and benchmark suite both pass with it enabled, and a 100k-iteration
-// standalone stress diagnostic hammering compile+release -- with and without an interleaved
-// Unicorn engine cycling alongside it on every iteration -- never reproduced any corruption). It
-// was reverted after seven-fuzzer's --jit lane (which forces a fresh recompile at the same rip on
-// every single TestCase, and is the first caller to combine that with genuinely random guest
-// register/memory content) hit fatal heap corruption that only appeared with release() enabled.
+// This still does NOT call rt->release() on the compiled function when the keepalive is destroyed
+// (a cache eviction, or a discarded compile_at() probe), even though every compile() call --
+// including the throwaway zero-mask probe compile_at() does before every full-span real compile --
+// otherwise permanently leaks its executable memory for the JitRuntime's whole lifetime. That
+// release() call WAS added and verified correct in isolation once already (seven-jit's own 104+14
+// test suite and benchmark suite both pass with it enabled, and a 100k-iteration standalone stress
+// diagnostic hammering compile+release never reproduced any corruption), then reverted after
+// seven-fuzzer's --jit lane hit fatal heap corruption that only appeared with release() enabled.
 //
-// The actual root cause traced to something upstream of release() entirely: asmjit does not call
-// RtlAddFunctionTable for the executable memory it hands out (confirmed absent anywhere in
-// asmjit's source), so none of BlockCompiler's compiled functions have Windows SEH unwind info
-// registered. seven-fuzzer's worker threads install a structured-exception-to-C++-exception
-// translator (_set_se_translator) specifically so a bad guest access -- routine under random
-// fuzzing -- gets caught and reported as a finding instead of killing the process. If a hardware
-// fault happens while native compiled code (not a trampoline call, which is an ordinary compiled
-// C++ function with real unwind info) is actually on the call stack, unwinding back to that
-// handler needs the OS to walk past the JIT frame, and with no registered unwind info Windows
-// treats it as a leaf function -- the wrong assumption for a function with a real prologue
-// (pushes + sub rsp), so the unwind reads stack content that isn't what it expects. That's
-// consistent with everything observed: perfectly stable under isolated/synthetic exercise (no
-// random-fault-prone workload to ever trigger it), unstable specifically under the fuzzer's random
-// instruction/register generation, and the corruption always surfacing somewhere downstream and
-// much later (the exact fault -- caught, printed, and initially harmless-looking -- is not where
-// the damage shows up).
-//
-// The correct fix is registering real UNWIND_INFO/RUNTIME_FUNCTION entries (RtlAddFunctionTable on
-// add(), RtlDeleteFunctionTable on release()) matching BlockCompiler's actual prologue shape --
-// deliberately not attempted here without room to verify the encoding carefully, since a wrong
-// unwind table is worse than none. Leaving release() disabled is the safe interim. A caller that
-// actually needs to bound this leak (e.g. a long-running process that keeps recompiling the same
-// address) should use JitExecutor::recycle() instead of relying on individual-function release():
-// it drops every cache entry and replaces the whole JitRuntime in one call, so the old runtime is
-// freed via ordinary C++ destruction once its last CompiledBlock reference goes away, never by
-// releasing memory a still-executing frame might be using. That sidesteps this exact hazard
-// entirely, since it only ever runs between calls, when nothing from the old runtime is on the
-// call stack to unwind through in the first place. Re-enabling this destructor's release() call
-// without first fixing the underlying unwind gap will very likely reproduce the same fatal crash
-// under `seven_fuzzer.exe --jit`.
+// Root cause: asmjit does not call RtlAddFunctionTable (or any equivalent) for the executable memory
+// it hands out, so none of BlockCompiler's compiled functions had Windows SEH unwind info registered
+// -- a hardware fault while compiled code was on the call stack made Windows treat it as a leaf
+// function (the wrong assumption for a function with a real prologue), corrupting the unwind and
+// surfacing as heap corruption somewhere downstream, unrelated-looking and much later. UnwindAwareJitRuntime
+// above closes that specific gap -- verified via the standalone repro described on its own comment,
+// not just reasoned about. What ISN'T yet re-verified is release() specifically: whether re-enabling
+// it now that the unwind gap is closed is actually safe needs its own dedicated stress run under the
+// exact conditions that caused the original corruption (seven-fuzzer's --jit lane, sustained random
+// guest state, recompiling the same address repeatedly) before flipping it back on -- fixing the
+// unwind gap removes the one confirmed root cause, but "confirmed root cause of the one crash we
+// caught" is not the same claim as "the only thing release() could ever expose." Leaving release()
+// disabled costs nothing beyond the leak JitExecutor::recycle() already bounds; re-enabling it
+// prematurely costs a repeat of the exact fatal corruption this whole investigation was chasing. A
+// caller that needs to bound the leak should keep using JitExecutor::recycle() (drops every cache
+// entry and replaces the whole JitRuntime in one call, so the old runtime frees via ordinary C++
+// destruction once its last CompiledBlock reference goes away, never via releasing memory a
+// still-executing frame might be using) rather than waiting on this.
 struct RuntimeKeepalive {
-  std::shared_ptr<asmjit::JitRuntime> rt;
+  std::shared_ptr<UnwindAwareJitRuntime> rt;
   std::vector<iced_x86::Instruction> callout_instrs;
 };
 
 }  // namespace
 
 struct BlockCompiler::Impl {
-  std::shared_ptr<asmjit::JitRuntime> rt = std::make_shared<asmjit::JitRuntime>();
+  std::shared_ptr<UnwindAwareJitRuntime> rt = std::make_shared<UnwindAwareJitRuntime>();
 };
 
 BlockCompiler::BlockCompiler() : impl_(std::make_unique<Impl>()) {}

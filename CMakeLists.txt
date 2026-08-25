@@ -192,6 +192,12 @@ add_library(seven_jit STATIC
 )
 target_include_directories(seven_jit PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/seven_jit/include")
 target_link_libraries(seven_jit PUBLIC seven_core asmjit::asmjit)
+if(WIN32)
+  # RtlAddGrowableFunctionTable/RtlGrowFunctionTable/RtlDeleteGrowableFunctionTable
+  # (block_compiler.cpp's UnwindAwareJitRuntime) resolve against ntdll, not a
+  # normal SDK import lib.
+  target_link_libraries(seven_jit PUBLIC ntdll)
+endif()
 if(MSVC)
   target_compile_options(seven_jit PRIVATE /WX-)
 endif()
