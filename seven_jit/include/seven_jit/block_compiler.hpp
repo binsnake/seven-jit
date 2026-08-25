@@ -101,9 +101,9 @@ class CompiledBlock {
 // LOOPNE, a direct read of guest rflags' ZF bit) -- no far forms.
 // A branch is always the LAST instruction a compile() call emits; see
 // ends_in_branch() below for how the caller has to treat a branch-terminated block differently
-// from a straight-line one. PUSH/POP, register and immediate forms only (no memory-operand
-// PUSH/POP yet) -- neither touches a flag, so unlike everything else above they need no
-// flag-liveness interaction at all.
+// from a straight-line one. PUSH/POP -- register, immediate, and memory-operand forms, same
+// addressing rules as every other memory operand above -- neither touches a flag, so unlike
+// everything else above they need no flag-liveness interaction at all.
 //
 // Anything else the compiler doesn't have codegen for gets a callout instead, IF it can't change
 // control flow, isn't a trap-kind instruction, and can't fault (seven::can_fault()) -- it calls out

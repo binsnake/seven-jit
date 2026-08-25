@@ -1915,11 +1915,14 @@ TEST(KuberaJit, PushRm64LongFormRegisterOperandMatchesInterpreter) {
   EXPECT_EQ(jit_pushed, jit_state.gpr[0]);
 }
 
-TEST(KuberaJit, PushRm64MemoryOperandDeclinesCompilation) {
-  // push qword ptr [rax] (FF /6, ModRM = 00 110 000) -- a memory-operand PUSH stays out of scope
-  // for this v1, same as every other deliberately-narrowed feature in this compiler. Must decline
-  // rather than silently miscompile it.
-  const std::vector<std::uint8_t> bytes = {0xFF, 0x30};
+TEST(KuberaJit, PushMemoryOperandMatchesInterpreter) {
+  // push qword ptr [rbx+8] (FF /6, ModRM = 01 110 011, disp8) -- the source is memory, not a
+  // register, so this exercises the read-source-then-push_width path rather than the
+  // read-register-then-push_width one PushRspPushesPreDecrementValueMatchingInterpreter covers.
+  constexpr std::uint64_t kDataBase = 0x2000;
+  constexpr std::uint64_t kStack = 0x4000;
+  constexpr std::uint64_t kSourceValue = 0x1122'3344'5566'7788ull;
+  const std::vector<std::uint8_t> bytes = {0xFF, 0x73, 0x08};  // push qword ptr [rbx+8]
   const auto instrs = decode_all(bytes);
   ASSERT_EQ(instrs.size(), 1u);
   ASSERT_EQ(instrs[0].code(), iced_x86::Code::PUSH_RM64);
@@ -1930,7 +1933,290 @@ TEST(KuberaJit, PushRm64MemoryOperandDeclinesCompilation) {
 
   seven_jit::BlockCompiler compiler;
   const auto compiled = compiler.compile(instr_ptrs, dead_masks);
-  EXPECT_FALSE(compiled.has_value());
+  ASSERT_TRUE(compiled.has_value());
+  EXPECT_EQ(compiled->instructions_compiled(), 1u);
+
+  seven::CpuState jit_state = seed_state();
+  jit_state.gpr[3] = kDataBase;  // rbx
+  jit_state.gpr[4] = kStack;     // rsp
+  seven::Memory jit_memory{};
+  jit_memory.map(kDataBase, 0x1000);
+  jit_memory.map(kStack - 0x1000, 0x2000);
+  ASSERT_TRUE(jit_memory.write(kDataBase + 8, &kSourceValue, sizeof(kSourceValue)));
+  const auto jit_result = compiled->run(jit_state, jit_memory);
+  EXPECT_EQ(jit_result.instructions_completed, 1u);
+  EXPECT_EQ(jit_state.gpr[4], kStack - 8);
+  std::uint64_t jit_pushed = 0;
+  ASSERT_TRUE(jit_memory.read(kStack - 8, &jit_pushed, sizeof(jit_pushed)));
+  EXPECT_EQ(jit_pushed, kSourceValue);
+
+  seven::CpuState interp_state = seed_state();
+  interp_state.gpr[3] = kDataBase;
+  interp_state.gpr[4] = kStack;
+  seven::Memory memory{};
+  seven::Executor executor{};
+  memory.map(kBase, 0x1000);
+  ASSERT_TRUE(memory.write(kBase, bytes.data(), bytes.size()));
+  memory.map(kDataBase, 0x1000);
+  ASSERT_TRUE(memory.write(kDataBase + 8, &kSourceValue, sizeof(kSourceValue)));
+  memory.map(kStack - 0x1000, 0x2000);
+  const auto step_result = executor.step(interp_state, memory);
+  ASSERT_EQ(step_result.reason, seven::StopReason::none);
+
+  EXPECT_EQ(jit_state.gpr[4], interp_state.gpr[4]);
+  std::uint64_t interp_pushed = 0;
+  ASSERT_TRUE(memory.read(kStack - 8, &interp_pushed, sizeof(interp_pushed)));
+  EXPECT_EQ(jit_pushed, interp_pushed);
+}
+
+TEST(KuberaJit, PopMemoryOperandMatchesInterpreter) {
+  // pop qword ptr [rbx+8] (8F /0, ModRM = 01 000 011, disp8) -- the destination is memory, not a
+  // register, exercising pop_operand_width's read-then-advance-then-write_operand sequence with a
+  // memory write_operand rather than a register one.
+  constexpr std::uint64_t kDataBase = 0x2000;
+  constexpr std::uint64_t kStack = 0x4000;
+  constexpr std::uint64_t kPoppedValue = 0x1122'3344'5566'7788ull;
+  const std::vector<std::uint8_t> bytes = {0x8F, 0x43, 0x08};  // pop qword ptr [rbx+8]
+  const auto instrs = decode_all(bytes);
+  ASSERT_EQ(instrs.size(), 1u);
+  ASSERT_EQ(instrs[0].code(), iced_x86::Code::POP_RM64);
+
+  std::vector<const iced_x86::Instruction*> instr_ptrs;
+  std::vector<std::uint64_t> dead_masks;
+  liveness_for(instrs, instr_ptrs, dead_masks);
+
+  seven_jit::BlockCompiler compiler;
+  const auto compiled = compiler.compile(instr_ptrs, dead_masks);
+  ASSERT_TRUE(compiled.has_value());
+  EXPECT_EQ(compiled->instructions_compiled(), 1u);
+
+  seven::CpuState jit_state = seed_state();
+  jit_state.gpr[3] = kDataBase;  // rbx
+  jit_state.gpr[4] = kStack;     // rsp
+  seven::Memory jit_memory{};
+  jit_memory.map(kDataBase, 0x1000);
+  jit_memory.map(kStack - 0x1000, 0x2000);
+  ASSERT_TRUE(jit_memory.write(kStack, &kPoppedValue, sizeof(kPoppedValue)));
+  const auto jit_result = compiled->run(jit_state, jit_memory);
+  EXPECT_EQ(jit_result.instructions_completed, 1u);
+  EXPECT_EQ(jit_state.gpr[4], kStack + 8);
+  std::uint64_t jit_written = 0;
+  ASSERT_TRUE(jit_memory.read(kDataBase + 8, &jit_written, sizeof(jit_written)));
+  EXPECT_EQ(jit_written, kPoppedValue);
+
+  seven::CpuState interp_state = seed_state();
+  interp_state.gpr[3] = kDataBase;
+  interp_state.gpr[4] = kStack;
+  seven::Memory memory{};
+  seven::Executor executor{};
+  memory.map(kBase, 0x1000);
+  ASSERT_TRUE(memory.write(kBase, bytes.data(), bytes.size()));
+  memory.map(kDataBase, 0x1000);
+  memory.map(kStack - 0x1000, 0x2000);
+  ASSERT_TRUE(memory.write(kStack, &kPoppedValue, sizeof(kPoppedValue)));
+  const auto step_result = executor.step(interp_state, memory);
+  ASSERT_EQ(step_result.reason, seven::StopReason::none);
+
+  EXPECT_EQ(jit_state.gpr[4], interp_state.gpr[4]);
+  std::uint64_t interp_written = 0;
+  ASSERT_TRUE(memory.read(kDataBase + 8, &interp_written, sizeof(interp_written)));
+  EXPECT_EQ(jit_written, interp_written);
+}
+
+TEST(KuberaJit, PushMemoryOperandThroughRspResolvesAgainstOldRsp) {
+  // push qword ptr [rsp+8] -- the source operand addresses through rsp itself. Interpreter order:
+  // read the source FIRST (against the OLD rsp), THEN decrement rsp. Getting this backwards (e.g.
+  // decrementing rsp before computing the source address) would silently read from the wrong slot.
+  constexpr std::uint64_t kStack = 0x4000;
+  constexpr std::uint64_t kValueAboveRsp = 0xAABB'CCDD'EEFF'0011ull;
+  const std::vector<std::uint8_t> bytes = {0xFF, 0x74, 0x24, 0x08};  // push qword ptr [rsp+8]
+  const auto instrs = decode_all(bytes);
+  ASSERT_EQ(instrs.size(), 1u);
+  ASSERT_EQ(instrs[0].code(), iced_x86::Code::PUSH_RM64);
+
+  std::vector<const iced_x86::Instruction*> instr_ptrs;
+  std::vector<std::uint64_t> dead_masks;
+  liveness_for(instrs, instr_ptrs, dead_masks);
+
+  seven_jit::BlockCompiler compiler;
+  const auto compiled = compiler.compile(instr_ptrs, dead_masks);
+  ASSERT_TRUE(compiled.has_value());
+
+  seven::CpuState jit_state = seed_state();
+  jit_state.gpr[4] = kStack;
+  seven::Memory jit_memory{};
+  jit_memory.map(kStack - 0x1000, 0x2000);
+  ASSERT_TRUE(jit_memory.write(kStack + 8, &kValueAboveRsp, sizeof(kValueAboveRsp)));
+  const auto jit_result = compiled->run(jit_state, jit_memory);
+  EXPECT_EQ(jit_result.instructions_completed, 1u);
+  EXPECT_EQ(jit_state.gpr[4], kStack - 8);
+  std::uint64_t jit_pushed = 0;
+  ASSERT_TRUE(jit_memory.read(kStack - 8, &jit_pushed, sizeof(jit_pushed)));
+  EXPECT_EQ(jit_pushed, kValueAboveRsp) << "[rsp+8] must resolve against the OLD rsp";
+
+  seven::CpuState interp_state = seed_state();
+  interp_state.gpr[4] = kStack;
+  seven::Memory memory{};
+  seven::Executor executor{};
+  memory.map(kBase, 0x1000);
+  ASSERT_TRUE(memory.write(kBase, bytes.data(), bytes.size()));
+  memory.map(kStack - 0x1000, 0x2000);
+  ASSERT_TRUE(memory.write(kStack + 8, &kValueAboveRsp, sizeof(kValueAboveRsp)));
+  const auto step_result = executor.step(interp_state, memory);
+  ASSERT_EQ(step_result.reason, seven::StopReason::none);
+
+  EXPECT_EQ(jit_state.gpr[4], interp_state.gpr[4]);
+  std::uint64_t interp_pushed = 0;
+  ASSERT_TRUE(memory.read(kStack - 8, &interp_pushed, sizeof(interp_pushed)));
+  EXPECT_EQ(jit_pushed, interp_pushed);
+}
+
+TEST(KuberaJit, PopMemoryOperandThroughRspResolvesAgainstAdvancedRsp) {
+  // pop qword ptr [rsp+8] -- the destination operand addresses through rsp itself. Interpreter
+  // order: pop_width already advanced rsp before write_operand_checked computes the destination
+  // address, so [rsp+8] means 8 bytes above the ALREADY-ADVANCED rsp, not the pre-pop one.
+  constexpr std::uint64_t kStack = 0x4000;
+  constexpr std::uint64_t kPoppedValue = 0xAABB'CCDD'EEFF'0011ull;
+  const std::vector<std::uint8_t> bytes = {0x8F, 0x44, 0x24, 0x08};  // pop qword ptr [rsp+8]
+  const auto instrs = decode_all(bytes);
+  ASSERT_EQ(instrs.size(), 1u);
+  ASSERT_EQ(instrs[0].code(), iced_x86::Code::POP_RM64);
+
+  std::vector<const iced_x86::Instruction*> instr_ptrs;
+  std::vector<std::uint64_t> dead_masks;
+  liveness_for(instrs, instr_ptrs, dead_masks);
+
+  seven_jit::BlockCompiler compiler;
+  const auto compiled = compiler.compile(instr_ptrs, dead_masks);
+  ASSERT_TRUE(compiled.has_value());
+
+  seven::CpuState jit_state = seed_state();
+  jit_state.gpr[4] = kStack;
+  seven::Memory jit_memory{};
+  jit_memory.map(kStack - 0x1000, 0x2000);
+  ASSERT_TRUE(jit_memory.write(kStack, &kPoppedValue, sizeof(kPoppedValue)));
+  const auto jit_result = compiled->run(jit_state, jit_memory);
+  EXPECT_EQ(jit_result.instructions_completed, 1u);
+  EXPECT_EQ(jit_state.gpr[4], kStack + 8);
+  std::uint64_t jit_written = 0;
+  // Destination is [new_rsp + 8] == kStack + 16, not [old_rsp + 8] == kStack + 8.
+  ASSERT_TRUE(jit_memory.read(kStack + 16, &jit_written, sizeof(jit_written)));
+  EXPECT_EQ(jit_written, kPoppedValue) << "[rsp+8] must resolve against the ADVANCED rsp";
+
+  seven::CpuState interp_state = seed_state();
+  interp_state.gpr[4] = kStack;
+  seven::Memory memory{};
+  seven::Executor executor{};
+  memory.map(kBase, 0x1000);
+  ASSERT_TRUE(memory.write(kBase, bytes.data(), bytes.size()));
+  memory.map(kStack - 0x1000, 0x2000);
+  ASSERT_TRUE(memory.write(kStack, &kPoppedValue, sizeof(kPoppedValue)));
+  const auto step_result = executor.step(interp_state, memory);
+  ASSERT_EQ(step_result.reason, seven::StopReason::none);
+
+  EXPECT_EQ(jit_state.gpr[4], interp_state.gpr[4]);
+  std::uint64_t interp_written = 0;
+  ASSERT_TRUE(memory.read(kStack + 16, &interp_written, sizeof(interp_written)));
+  EXPECT_EQ(jit_written, interp_written);
+}
+
+TEST(KuberaJit, PushMemoryOperandFaultsOnUnmappedSourceLeavesRspUntouched) {
+  // push qword ptr [rbx+8] where the SOURCE is unmapped but the stack is fine -- matches
+  // push_operand_width's ordering: the source read happens BEFORE push_width ever touches rsp, so
+  // a source fault must leave rsp completely untouched, unlike the destination-write fault
+  // PushFaultsOnUnmappedStackAndReportsDecrementedAddress covers (rsp IS decremented there).
+  constexpr std::uint64_t kUnmappedData = 0x2000;
+  constexpr std::uint64_t kStack = 0x4000;
+  const std::vector<std::uint8_t> bytes = {0xFF, 0x73, 0x08};  // push qword ptr [rbx+8]
+  const auto instrs = decode_all(bytes);
+  ASSERT_EQ(instrs.size(), 1u);
+
+  std::vector<const iced_x86::Instruction*> instr_ptrs;
+  std::vector<std::uint64_t> dead_masks;
+  liveness_for(instrs, instr_ptrs, dead_masks);
+
+  seven_jit::BlockCompiler compiler;
+  const auto compiled = compiler.compile(instr_ptrs, dead_masks);
+  ASSERT_TRUE(compiled.has_value());
+
+  seven::CpuState jit_state = seed_state();
+  jit_state.gpr[3] = kUnmappedData;
+  jit_state.gpr[4] = kStack;
+  seven::Memory jit_memory{};
+  jit_memory.map(kStack - 0x1000, 0x2000);  // stack mapped, [rbx+8] is not
+  const auto jit_result = compiled->run(jit_state, jit_memory);
+  ASSERT_EQ(jit_result.instructions_completed, 0u);
+  ASSERT_TRUE(jit_result.fault_address.has_value());
+  EXPECT_EQ(*jit_result.fault_address, kUnmappedData + 8);
+  EXPECT_EQ(jit_state.gpr[4], kStack) << "a source-read fault must leave rsp untouched";
+}
+
+TEST(KuberaJit, PopMemoryOperandFaultsOnUnmappedDestinationLeavesRspAdvanced) {
+  // pop qword ptr [rbx+8] where the stack read succeeds but the DESTINATION is unmapped -- matches
+  // pop_operand_width's ordering: pop_width already advanced rsp before write_operand_checked ever
+  // runs, so a destination-write fault must leave rsp already advanced, same as the register-form
+  // PopFaultsOnUnmappedStackLeavesRspUntouched test's stack-read fault leaves it untouched (the two
+  // tests cover opposite ends of pop_operand_width's ordering).
+  constexpr std::uint64_t kUnmappedData = 0x2000;
+  constexpr std::uint64_t kStack = 0x4000;
+  constexpr std::uint64_t kPoppedValue = 0x1122'3344'5566'7788ull;
+  const std::vector<std::uint8_t> bytes = {0x8F, 0x43, 0x08};  // pop qword ptr [rbx+8]
+  const auto instrs = decode_all(bytes);
+  ASSERT_EQ(instrs.size(), 1u);
+
+  std::vector<const iced_x86::Instruction*> instr_ptrs;
+  std::vector<std::uint64_t> dead_masks;
+  liveness_for(instrs, instr_ptrs, dead_masks);
+
+  seven_jit::BlockCompiler compiler;
+  const auto compiled = compiler.compile(instr_ptrs, dead_masks);
+  ASSERT_TRUE(compiled.has_value());
+
+  seven::CpuState jit_state = seed_state();
+  jit_state.gpr[3] = kUnmappedData;  // [rbx+8] not mapped
+  jit_state.gpr[4] = kStack;
+  seven::Memory jit_memory{};
+  jit_memory.map(kStack - 0x1000, 0x2000);
+  ASSERT_TRUE(jit_memory.write(kStack, &kPoppedValue, sizeof(kPoppedValue)));
+  const auto jit_result = compiled->run(jit_state, jit_memory);
+  ASSERT_EQ(jit_result.instructions_completed, 0u);
+  ASSERT_TRUE(jit_result.fault_address.has_value());
+  EXPECT_EQ(*jit_result.fault_address, kUnmappedData + 8);
+  EXPECT_EQ(jit_state.gpr[4], kStack + 8) << "rsp is already advanced even though the destination write faulted";
+}
+
+TEST(KuberaJit, PushRm64MemoryOperandRipRelativeMatchesInterpreter) {
+  // push qword ptr [rip+disp] -- confirms the RIP-relative (kAbsolute) MemOperand kind, not just
+  // base+disp32, works through the same push-memory codegen path.
+  constexpr std::uint64_t kStack = 0x4000;
+  constexpr std::uint64_t kSourceValue = 0xDEAD'BEEF'CAFE'BABEull;
+  // push qword ptr [rip+0] -- FF /6 with a RIP-relative ModRM (mod=00, rm=101), disp32=0.
+  const std::vector<std::uint8_t> bytes = {0xFF, 0x35, 0x00, 0x00, 0x00, 0x00};
+  const auto instrs = decode_all(bytes);
+  ASSERT_EQ(instrs.size(), 1u);
+  ASSERT_EQ(instrs[0].code(), iced_x86::Code::PUSH_RM64);
+  ASSERT_EQ(instrs[0].memory_base(), iced_x86::Register::RIP);
+  const auto target = instrs[0].ip_rel_memory_address();
+
+  std::vector<const iced_x86::Instruction*> instr_ptrs;
+  std::vector<std::uint64_t> dead_masks;
+  liveness_for(instrs, instr_ptrs, dead_masks);
+
+  seven_jit::BlockCompiler compiler;
+  const auto compiled = compiler.compile(instr_ptrs, dead_masks);
+  ASSERT_TRUE(compiled.has_value());
+
+  seven::CpuState jit_state = seed_state();
+  jit_state.gpr[4] = kStack;
+  seven::Memory jit_memory{};
+  jit_memory.map(kBase, 0x1000);
+  jit_memory.map(kStack - 0x1000, 0x2000);
+  ASSERT_TRUE(jit_memory.write(target, &kSourceValue, sizeof(kSourceValue)));
+  const auto jit_result = compiled->run(jit_state, jit_memory);
+  EXPECT_EQ(jit_result.instructions_completed, 1u);
+  std::uint64_t jit_pushed = 0;
+  ASSERT_TRUE(jit_memory.read(kStack - 8, &jit_pushed, sizeof(jit_pushed)));
+  EXPECT_EQ(jit_pushed, kSourceValue);
 }
 
 TEST(KuberaJit, RclRcrByOneAndImm8ChainMatchesInterpreter) {
