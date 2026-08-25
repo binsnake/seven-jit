@@ -81,13 +81,18 @@ class CompiledBlock {
 // Scope (deliberately small -- see Phase 2 notes): ADD/SUB/AND/OR/XOR/CMP/ADC/SBB with a register,
 // immediate, or memory operand; SHL/SHR/SAR/ROL/ROR by 1 or an imm8 count, register operand only
 // (CL-form, RCL/RCR, and memory forms of shifts/rotates are all out of scope). 32-bit and 64-bit
-// widths only. Memory operands are restricted to base-register-plus-disp32 addressing -- no
-// SIB/index*scale, no RIP-relative, no absolute (no-base) addressing. At most one operand per
-// instruction can be memory (matches the actual x86 encodings: these forms never have two memory
-// operands). Direct near control flow: JMP/Jcc (all 16 conditions) and CALL/RET, rel8/rel32 forms
-// only -- no indirect JMP/CALL (register or memory target), no far forms, no JECXZ/JRCXZ/LOOP. A
-// branch is always the LAST instruction a compile() call emits; see ends_in_branch() below for how
-// the caller has to treat a branch-terminated block differently from a straight-line one.
+// widths only. Memory operands cover base-register-plus-disp32, SIB (base+index*scale+disp32), and
+// RIP-relative addressing -- no absolute (no-base, non-RIP) addressing, no FS/GS segment overrides
+// (this compiler doesn't apply a segment base, so those decline rather than silently compute the
+// wrong address), no 32-bit address size. At most one operand per instruction can be memory
+// (matches the actual x86 encodings: these forms never have two memory operands). Near control
+// flow: JMP/Jcc (all 16 conditions) and CALL/RET, rel8/rel32 direct forms; JMP/CALL RM64/RM32
+// indirect forms (register or memory target, same addressing rules as above -- RM32 is included
+// because that's how a real `jmp reg`/`call [mem]` decodes without a redundant REX.W, even though
+// it's architecturally a 64-bit indirect branch in long mode) -- no far forms, no JECXZ/JRCXZ/LOOP.
+// A branch is always the LAST instruction a compile() call emits; see
+// ends_in_branch() below for how the caller has to treat a branch-terminated block differently
+// from a straight-line one.
 //
 // Anything else the compiler doesn't have codegen for gets a callout instead, IF it can't change
 // control flow, isn't a trap-kind instruction, and can't fault (seven::can_fault()) -- it calls out

@@ -71,22 +71,63 @@ bool resolve_gpr(Register reg, int& width, unsigned& index) {
   return false;
 }
 
-// A base-register-plus-disp32 guest memory operand -- the only addressing form this compiler
-// supports. base_index indexes state->gpr[], the same way a register operand's index does.
+// A guest memory operand: base+disp32, base+index*scale+disp32 (SIB), or RIP-relative (already
+// resolved to an absolute compile-time-constant target by iced's decoder). Absolute no-base
+// addressing (a bare disp32, no base or index register at all) stays out of scope -- rare in
+// practice and not needed by anything this compiler has been asked to cover yet.
 struct MemOperand {
-  unsigned base_index = 0;
-  std::int32_t disp = 0;
+  enum class Kind { kBaseDisp, kBaseIndexDisp, kAbsolute };
+  Kind kind = Kind::kBaseDisp;
+  unsigned base_index = 0;    // valid for kBaseDisp/kBaseIndexDisp -- indexes state->gpr[]
+  unsigned index_reg = 0;     // valid for kBaseIndexDisp -- indexes state->gpr[]
+  std::uint32_t scale_shift = 0;  // valid for kBaseIndexDisp -- 0/1/2/3 for a *1/*2/*4/*8 scale
+  std::int32_t disp = 0;      // valid for kBaseDisp/kBaseIndexDisp
+  std::uint64_t abs_target = 0;   // valid for kAbsolute
 };
 
-// SIB (index*scale), RIP-relative, and absolute (no-base) addressing are all out of scope --
-// declining them here just means "stop compiling here," the same as any other unsupported form.
+// FS/GS-relative addressing needs a segment base this compiler doesn't apply -- seven's own
+// memory_address() (handler_helpers.cpp) adds state.fs_base/gs_base for those two specifically,
+// everything else (including no prefix at all) is treated as flat/zero. Declining here rather
+// than silently computing the wrong address was a real gap this compiler already had before SIB
+// support existed (nothing checked segment_prefix() at all); worth closing now rather than
+// widening its blast radius by compiling more instructions that could carry it.
 bool resolve_memory_operand(const iced_x86::Instruction& instr, MemOperand& out) {
-  if (instr.is_ip_rel_memory_operand()) return false;
-  if (instr.memory_index() != Register::NONE) return false;
+  const auto seg = instr.segment_prefix();
+  if (seg == Register::FS || seg == Register::GS) return false;
+
+  if (instr.memory_base() == Register::RIP) {
+    out.kind = MemOperand::Kind::kAbsolute;
+    out.abs_target = instr.ip_rel_memory_address();
+    return true;
+  }
+  if (instr.memory_base() == Register::EIP) return false;  // 32-bit address size, out of scope
+
   unsigned base_index = 0;
   if (!gpr64_index(instr.memory_base(), base_index)) return false;
-  out.base_index = base_index;
   out.disp = static_cast<std::int32_t>(instr.memory_displacement32());
+
+  if (instr.memory_index() == Register::NONE) {
+    out.kind = MemOperand::Kind::kBaseDisp;
+    out.base_index = base_index;
+    return true;
+  }
+
+  unsigned index_index = 0;
+  if (!gpr64_index(instr.memory_index(), index_index)) return false;
+
+  std::uint32_t shift = 0;
+  switch (instr.memory_index_scale()) {
+    case 1: shift = 0; break;
+    case 2: shift = 1; break;
+    case 4: shift = 2; break;
+    case 8: shift = 3; break;
+    default: return false;
+  }
+
+  out.kind = MemOperand::Kind::kBaseIndexDisp;
+  out.base_index = base_index;
+  out.index_reg = index_index;
+  out.scale_shift = shift;
   return true;
 }
 
@@ -402,9 +443,11 @@ bool describe_shift(const iced_x86::Instruction& instr, DescribedShift& out) {
   return true;
 }
 
-// Direct near control flow only -- no indirect JMP/CALL (register or memory target), no far
-// forms, no JECXZ/JRCXZ/LOOP (not flag-based, would need a register-compare branch this compiler
-// doesn't emit anywhere else), no RETF/IRET (mode-switching). Always compiled as the LAST
+// Near control flow, direct and now indirect too -- no far forms, no JECXZ/JRCXZ/LOOP (not
+// flag-based, would need a register-compare branch this compiler doesn't emit anywhere else), no
+// RETF/IRET (mode-switching). Indirect JMP/CALL cover both the RM64 and RM32-labeled encodings
+// (register or base/SIB/RIP-relative memory target) -- see the comment on the JMP_RM64/CALL_RM64
+// case below for why RM32 has to be included too, not just RM64. Always compiled as the LAST
 // instruction of a span: unlike every other instruction this compiler supports, a branch changes
 // where execution continues, and this compiler has no notion of stitching two compiled blocks
 // together directly -- it relies on JitExecutor's existing rip-keyed cache to pick up whatever
@@ -413,14 +456,20 @@ bool describe_shift(const iced_x86::Instruction& instr, DescribedShift& out) {
 // already stops lifting at any non-`FlowControl::NEXT` instruction (see executor.cpp), so a branch
 // is already the last instruction in any liveness-computed span, and it never writes a flag itself
 // -- there is no way for it to sit between an elided write and its covering instruction.
-enum class BranchKind { kJmp, kJcc, kCall, kRet };
+enum class BranchKind { kJmp, kJcc, kCall, kRet, kJmpIndirect, kCallIndirect };
 
 struct DescribedBranch {
   BranchKind kind = BranchKind::kJmp;
   asmjit::x86::CondCode cond = asmjit::x86::CondCode::kO;  // valid only for kJcc
   std::uint64_t target = 0;       // valid for kJmp/kJcc/kCall -- a compile-time-constant near target
-  std::uint64_t fallthrough = 0;  // valid for kJcc (not-taken) and kCall (the pushed return address)
+  std::uint64_t fallthrough = 0;  // valid for kJcc (not-taken) and kCall/kCallIndirect (pushed return address)
   std::uint16_t ret_imm16 = 0;    // valid only for kRet -- extra bytes RET adds to rsp
+
+  // kJmpIndirect/kCallIndirect only -- the target isn't a compile-time constant, it's read from a
+  // register or memory operand at runtime, the same way an ALU instruction's memory operand is.
+  bool target_is_memory = false;
+  unsigned target_reg_index = 0;  // valid if !target_is_memory
+  MemOperand target_mem{};        // valid if target_is_memory
 };
 
 // Hand-mapped from iced_x86::Code straight to the matching native asmjit::x86::CondCode, rather
@@ -453,6 +502,40 @@ bool classify_branch(const iced_x86::Instruction& instr, DescribedBranch& out) {
       out.kind = BranchKind::kRet;
       out.ret_imm16 = instr.immediate16();
       return true;
+    // JMP_RM32/CALL_RM32 are included deliberately, not just RM64: iced labels the Code by the
+    // ENCODED operand size, and near indirect JMP/CALL has no way to encode a 32-bit operand size
+    // in long mode at all -- a plain `jmp rax`/`call [rbx]` with no REX.W (the overwhelmingly
+    // common case; REX.W is redundant here so real compilers don't emit it) decodes as the RM32
+    // Code even though it's architecturally a full 64-bit indirect branch. The interpreter's own
+    // handle_code_{JMP,CALL}_RM32 already special-cases exactly this for long64 mode (see
+    // control_flow_internal.hpp's read_near_target_width, which promotes a register operand to
+    // its 64-bit form and always reads 8 bytes for a memory operand). This compiler is long64-mode
+    // only throughout, so there's no runtime mode check to make -- both RM32 and RM64 forms always
+    // mean "read a 64-bit target," they just differ in how iced happened to label the register
+    // operand's width, which resolve_gpr already looks past (it only cares about the register
+    // INDEX here, not the label).
+    case Code::JMP_RM64:
+    case Code::JMP_RM32:
+    case Code::CALL_RM64:
+    case Code::CALL_RM32: {
+      const bool is_jmp = instr.code() == Code::JMP_RM64 || instr.code() == Code::JMP_RM32;
+      out.kind = is_jmp ? BranchKind::kJmpIndirect : BranchKind::kCallIndirect;
+      if (instr.op0_kind() == iced_x86::OpKind::REGISTER) {
+        int w = 0;
+        unsigned idx = 0;
+        if (!resolve_gpr(instr.op_register(0), w, idx)) return false;
+        out.target_is_memory = false;
+        out.target_reg_index = idx;
+      } else if (instr.op0_kind() == iced_x86::OpKind::MEMORY) {
+        MemOperand mem;
+        if (!resolve_memory_operand(instr, mem)) return false;
+        out.target_is_memory = true;
+        out.target_mem = mem;
+      } else {
+        return false;
+      }
+      return true;
+    }
     default:
       break;
   }
@@ -591,11 +674,17 @@ std::optional<CompiledBlock> BlockCompiler::compile(std::span<const iced_x86::In
 
   // [rsp+0, rsp+32) is shadow space for any call this function makes (required by the Windows x64
   // ABI regardless of whether the callee uses it); [rsp+32, rsp+40) is this function's own 8-byte
-  // scratch slot for marshalling a memory operand's value across a read/write call. 4 pushes (32
-  // bytes) + sub rsp,40 keeps rsp 16-aligned at every `call` site (entry rsp is 8 mod 16, per the
-  // standard convention of a `call` having just pushed an 8-byte return address).
+  // scratch slot for marshalling a memory operand's value across a read/write call; [rsp+40,
+  // rsp+48) is a second slot, used only by indirect CALL to hold its already-resolved target
+  // across the return-address push's own call (which reuses the first slot) -- the target can't
+  // just be reloaded from its source register/memory after the push, since the push may have just
+  // changed rsp itself (a target operand that reads through rsp, e.g. `call qword ptr [rsp]`,
+  // would otherwise read the wrong address). 4 pushes (32 bytes) + sub rsp,48 keeps rsp 16-aligned
+  // at every `call` site (entry rsp is 8 mod 16, per the standard convention of a `call` having
+  // just pushed an 8-byte return address).
   constexpr std::int32_t kScratchSlotOffset = 32;
-  constexpr std::int32_t kFrameSize = 40;
+  constexpr std::int32_t kTargetSlotOffset = 40;
+  constexpr std::int32_t kFrameSize = 48;
 
   a.push(asmjit::x86::rbx);
   a.push(asmjit::x86::rsi);
@@ -621,10 +710,28 @@ std::optional<CompiledBlock> BlockCompiler::compile(std::span<const iced_x86::In
   const auto rip_off = static_cast<int32_t>(offsetof(seven::CpuState, rip));
   const auto rsp_off = gpr_off + 4 * 8;  // state->gpr[4] == RSP
 
-  // Computes mem_addr = state->gpr[base_index] + disp.
+  // Computes mem_addr for any of the three MemOperand kinds this compiler resolves. kAbsolute
+  // (RIP-relative) needs no register reads at all -- iced's decoder already folded the
+  // displacement against next_ip into a fixed absolute address at decode time, so it's just as
+  // much a compile-time constant as a direct branch target. kBaseIndexDisp uses scratch_flags (r8)
+  // as a throwaway temp for the index value -- safe because load_address always runs before
+  // anything else touches r8 for this instruction (its real job, holding the flag-merge result,
+  // starts later).
   const auto load_address = [&](const MemOperand& mem) {
-    a.mov(mem_addr, asmjit::x86::qword_ptr(state, gpr_off + static_cast<int32_t>(mem.base_index) * 8));
-    if (mem.disp != 0) a.add(mem_addr, asmjit::imm(mem.disp));
+    switch (mem.kind) {
+      case MemOperand::Kind::kAbsolute:
+        a.mov(mem_addr, asmjit::imm(mem.abs_target));
+        break;
+      case MemOperand::Kind::kBaseDisp:
+        a.mov(mem_addr, asmjit::x86::qword_ptr(state, gpr_off + static_cast<int32_t>(mem.base_index) * 8));
+        if (mem.disp != 0) a.add(mem_addr, asmjit::imm(mem.disp));
+        break;
+      case MemOperand::Kind::kBaseIndexDisp:
+        a.mov(mem_addr, asmjit::x86::qword_ptr(state, gpr_off + static_cast<int32_t>(mem.base_index) * 8));
+        a.mov(scratch_flags, asmjit::x86::qword_ptr(state, gpr_off + static_cast<int32_t>(mem.index_reg) * 8));
+        a.lea(mem_addr, asmjit::x86::ptr(mem_addr, scratch_flags, mem.scale_shift, mem.disp));
+        break;
+    }
   };
 
   // Calls seven_jit_mem_read/write(memory_reg, mem_addr, &scratch_slot, width). On failure (AL==0),
@@ -961,6 +1068,49 @@ std::optional<CompiledBlock> BlockCompiler::compile(std::span<const iced_x86::In
           a.mov(asmjit::x86::qword_ptr(state, rip_off), scratch_dst);
           a.add(mem_addr, asmjit::imm(8 + branch.ret_imm16));
           a.mov(asmjit::x86::qword_ptr(state, rsp_off), mem_addr);
+          break;
+        }
+        case BranchKind::kJmpIndirect: {
+          // Resolve the target, then just write it -- no push, nothing else to order around.
+          if (branch.target_is_memory) {
+            load_address(branch.target_mem);
+            emit_mem_call(reinterpret_cast<void*>(&seven_jit_mem_read), 8, i);
+            a.mov(scratch_dst, asmjit::x86::qword_ptr(asmjit::x86::rsp, kScratchSlotOffset));
+          } else {
+            const auto reg_off = gpr_off + static_cast<int32_t>(branch.target_reg_index) * 8;
+            a.mov(scratch_dst, asmjit::x86::qword_ptr(state, reg_off));
+          }
+          a.mov(asmjit::x86::qword_ptr(state, rip_off), scratch_dst);
+          break;
+        }
+        case BranchKind::kCallIndirect: {
+          // Matches call_rm_width's exact ordering (control_flow_internal.hpp): the target is
+          // read FIRST -- if that faults (a memory-operand target), the stack is never touched at
+          // all, matching read_near_target_width failing before push_width ever runs. Only once
+          // the target is resolved does rsp get decremented and the return address pushed, same
+          // ordering and same fault semantics as the direct-CALL case above.
+          if (branch.target_is_memory) {
+            load_address(branch.target_mem);
+            emit_mem_call(reinterpret_cast<void*>(&seven_jit_mem_read), 8, i);
+            a.mov(scratch_dst, asmjit::x86::qword_ptr(asmjit::x86::rsp, kScratchSlotOffset));
+          } else {
+            const auto reg_off = gpr_off + static_cast<int32_t>(branch.target_reg_index) * 8;
+            a.mov(scratch_dst, asmjit::x86::qword_ptr(state, reg_off));
+          }
+          // Stash the resolved target across the push's own call -- can't just reload it from
+          // source afterward, since the target operand might itself read through rsp (`call
+          // qword ptr [rsp]`), which the push is about to change.
+          a.mov(asmjit::x86::qword_ptr(asmjit::x86::rsp, kTargetSlotOffset), scratch_dst);
+
+          a.mov(mem_addr, asmjit::x86::qword_ptr(state, rsp_off));
+          a.sub(mem_addr, asmjit::imm(8));
+          a.mov(asmjit::x86::qword_ptr(state, rsp_off), mem_addr);
+          a.mov(scratch_dst, asmjit::imm(branch.fallthrough));
+          a.mov(asmjit::x86::qword_ptr(asmjit::x86::rsp, kScratchSlotOffset), scratch_dst);
+          emit_mem_call(reinterpret_cast<void*>(&seven_jit_mem_write), 8, i);
+
+          a.mov(scratch_dst, asmjit::x86::qword_ptr(asmjit::x86::rsp, kTargetSlotOffset));
+          a.mov(asmjit::x86::qword_ptr(state, rip_off), scratch_dst);
           break;
         }
       }

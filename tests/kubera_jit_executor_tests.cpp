@@ -382,3 +382,51 @@ TEST(KuberaJitExecutor, CallJumpsToCalleeAndRetReturnsToCallerAcrossSeparateCach
   EXPECT_EQ(jit_state.gpr[4], kStack2) << "rsp back to its pre-call value";
   EXPECT_EQ(jit_state.rip, interp_state.rip);
 }
+
+TEST(KuberaJitExecutor, IndirectCallThroughRegisterJumpsToCalleeAndRetReturnsToCaller) {
+  // Same shape as the direct-CALL test above, but the caller uses `call rax` (an indirect,
+  // runtime-resolved target) instead of a compile-time-constant rel32 -- proves the JitExecutor
+  // integration doesn't care how a compiled block arrived at its next rip value, direct or
+  // indirect, since it only ever reads state.rip back out and looks it up in the cache.
+  constexpr std::uint64_t kCallee = kBase + 0x100;
+  const std::vector<std::uint8_t> caller_bytes = {
+      0xFF, 0xD0,  // call rax
+      0x01, 0xC8,  // add eax, ecx
+      0xCC,        // int3 -- never executed, just stops the lifter cleanly
+  };
+  const std::vector<std::uint8_t> callee_bytes = {
+      0x01, 0xD8,  // add eax, ebx
+      0xC3,        // ret
+  };
+  constexpr std::uint64_t kStack2 = 0x6000;
+
+  seven::Memory jit_memory{};
+  jit_memory.map(kBase, 0x1000);
+  ASSERT_TRUE(jit_memory.write(kBase, caller_bytes.data(), caller_bytes.size()));
+  ASSERT_TRUE(jit_memory.write(kCallee, callee_bytes.data(), callee_bytes.size()));
+  jit_memory.map(kStack2 - 0x1000, 0x2000);
+  seven::CpuState jit_state = seed_state();
+  jit_state.gpr[4] = kStack2;
+  jit_state.gpr[0] = kCallee;  // rax -- the call's target
+  seven_jit::JitExecutor jit_executor;
+  const auto jit_result = jit_executor.run(jit_state, jit_memory, 4);
+  ASSERT_EQ(jit_result.reason, seven::StopReason::execution_limit);
+  EXPECT_EQ(jit_executor.cache_size(), 3u) << "caller-before-call, callee, caller-after-return";
+
+  seven::Memory interp_memory{};
+  interp_memory.map(kBase, 0x1000);
+  ASSERT_TRUE(interp_memory.write(kBase, caller_bytes.data(), caller_bytes.size()));
+  ASSERT_TRUE(interp_memory.write(kCallee, callee_bytes.data(), callee_bytes.size()));
+  interp_memory.map(kStack2 - 0x1000, 0x2000);
+  seven::CpuState interp_state = seed_state();
+  interp_state.gpr[4] = kStack2;
+  interp_state.gpr[0] = kCallee;
+  seven::Executor interpreter{};
+  const auto interp_result = interpreter.run(interp_state, interp_memory, 4);
+  ASSERT_EQ(interp_result.reason, seven::StopReason::execution_limit);
+
+  EXPECT_EQ(jit_state.gpr[0], interp_state.gpr[0]) << "eax";
+  EXPECT_EQ(jit_state.gpr[4], interp_state.gpr[4]) << "rsp back to its pre-call value";
+  EXPECT_EQ(jit_state.gpr[4], kStack2) << "rsp back to its pre-call value";
+  EXPECT_EQ(jit_state.rip, interp_state.rip);
+}
