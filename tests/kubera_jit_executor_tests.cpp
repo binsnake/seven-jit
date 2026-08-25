@@ -3,6 +3,7 @@
 
 #include <gtest/gtest.h>
 
+#include "kubera_test_support.hpp"
 #include "seven/handler_helpers.hpp"
 #include "seven_jit/jit_executor.hpp"
 
@@ -131,6 +132,49 @@ TEST(KuberaJitExecutor, CalloutInstructionCompilesInlineAndStaysCachedAcrossVisi
   for (std::size_t i = 0; i < 8; ++i) {
     EXPECT_EQ(state.gpr[i], interp_state.gpr[i]) << "gpr[" << i << "]";
   }
+  EXPECT_EQ(state.rflags & kAluStatusFlagsMask, interp_state.rflags & kAluStatusFlagsMask);
+}
+
+TEST(KuberaJitExecutor, SimdInstructionReachedViaCalloutMatchesInterpreter) {
+  // add eax, ecx ; movaps xmm0, xmm1 (callout -- XMM/YMM/ZMM registers are now callout-eligible,
+  // gated by seven::Executor::simd_profile_allows() the same way step_impl() gates
+  // dispatch_handler() before running a SIMD instruction, see classify_callout) ; sub eax, ebx.
+  // Proves the callout bridge actually dispatches SIMD correctly end to end, not just that it no
+  // longer declines. This build's SEVEN_SIMD_PROFILE is AVX512 (see CMakeLists.txt), so every
+  // XMM/YMM/ZMM width and VEX/EVEX encoding is allowed -- simd_profile_allows() declining under a
+  // narrower compiled-in profile isn't exercised here since that's a compile-time constant this
+  // test binary doesn't control, not a runtime code path.
+  const std::vector<std::uint8_t> bytes = {
+      0x01, 0xC8,        // add eax, ecx
+      0x0F, 0x28, 0xC1,  // movaps xmm0, xmm1
+      0x29, 0xD8,        // sub eax, ebx
+  };
+  seven::Memory memory{};
+  memory.map(kBase, 0x1000);
+  ASSERT_TRUE(memory.write(kBase, bytes.data(), bytes.size()));
+
+  seven::CpuState state = seed_state();
+  kubera::test::set_xmm_u64(state, 1, 0x1122'3344'5566'7788ull, 0x99AA'BBCC'DDEE'FF00ull);
+  seven_jit::JitExecutor jit_executor;
+  const auto result = jit_executor.run(state, memory, 3);
+  ASSERT_EQ(result.reason, seven::StopReason::execution_limit);
+  EXPECT_EQ(jit_executor.cache_size(), 1u)
+      << "all three instructions should compile as one block via the callout bridge";
+
+  seven::CpuState interp_state = seed_state();
+  kubera::test::set_xmm_u64(interp_state, 1, 0x1122'3344'5566'7788ull, 0x99AA'BBCC'DDEE'FF00ull);
+  seven::Memory interp_memory{};
+  interp_memory.map(kBase, 0x1000);
+  ASSERT_TRUE(interp_memory.write(kBase, bytes.data(), bytes.size()));
+  seven::Executor interpreter{};
+  const auto interp_result = interpreter.run(interp_state, interp_memory, 3);
+  ASSERT_EQ(interp_result.reason, seven::StopReason::execution_limit);
+
+  for (std::size_t i = 0; i < 8; ++i) {
+    EXPECT_EQ(state.gpr[i], interp_state.gpr[i]) << "gpr[" << i << "]";
+  }
+  EXPECT_EQ(kubera::test::xmm_u64(state, 0, 0), kubera::test::xmm_u64(interp_state, 0, 0));
+  EXPECT_EQ(kubera::test::xmm_u64(state, 0, 1), kubera::test::xmm_u64(interp_state, 0, 1));
   EXPECT_EQ(state.rflags & kAluStatusFlagsMask, interp_state.rflags & kAluStatusFlagsMask);
 }
 

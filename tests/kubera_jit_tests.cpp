@@ -664,10 +664,11 @@ TEST(KuberaJit, MidBlockMemoryFaultPreservesEarlierEffectsAndReportsFaultingAddr
 }
 
 TEST(KuberaJit, PartialPrefixStopsAtUnsupportedInstruction) {
-  // add eax, ecx ; movaps xmm0, xmm1 -- MOVAPS is out of scope for both native codegen and the
-  // callout bridge (SIMD registers, see touches_vector_register), so the compiler must still
-  // compile the supported prefix rather than fail outright.
-  const std::vector<std::uint8_t> bytes = {0x01, 0xC8, 0x0F, 0x28, 0xC1};
+  // add eax, ecx ; movq mm0, mm1 -- legacy MMX registers are out of scope for both native codegen
+  // and the callout bridge (see touches_mmx_register -- unlike XMM/YMM/ZMM, simd_profile_allows()
+  // doesn't gate MMX at all, so it stays excluded unconditionally regardless of SIMD profile), so
+  // the compiler must still compile the supported prefix rather than fail outright.
+  const std::vector<std::uint8_t> bytes = {0x01, 0xC8, 0x0F, 0x6F, 0xC1};
   const auto instrs = decode_all(bytes);
   ASSERT_EQ(instrs.size(), 2u);
 
@@ -682,8 +683,8 @@ TEST(KuberaJit, PartialPrefixStopsAtUnsupportedInstruction) {
 }
 
 TEST(KuberaJit, RejectsWhenFirstInstructionUnsupported) {
-  // movaps xmm0, xmm1 alone -- compile() must return nullopt when nothing at all is compilable.
-  const std::vector<std::uint8_t> bytes = {0x0F, 0x28, 0xC1};
+  // movq mm0, mm1 alone -- compile() must return nullopt when nothing at all is compilable.
+  const std::vector<std::uint8_t> bytes = {0x0F, 0x6F, 0xC1};
   const auto instrs = decode_all(bytes);
   ASSERT_EQ(instrs.size(), 1u);
 

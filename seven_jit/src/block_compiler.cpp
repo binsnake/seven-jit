@@ -729,15 +729,14 @@ bool seven_jit_mem_write(seven::Memory* memory, std::uint64_t address, const voi
   return true;
 }
 
-// True if any explicit operand is an XMM/YMM/ZMM/MM register. Dispatching a SIMD instruction
-// through the interpreter's real handler would also need Executor's simd_profile_allows() gate
-// (AVX/AVX-512 enablement, vector width vs. the configured SIMD profile) -- this bridge doesn't
-// wire that up, so SIMD stays out of scope for it rather than risk skipping that check.
-bool touches_vector_register(const iced_x86::Instruction& instr) {
+// True if any explicit operand is a legacy MMX (MM0-MM7) register. seven::Executor::
+// simd_profile_allows() only reasons about the XMM/YMM/ZMM AVX/AVX-512 profile -- it doesn't gate
+// MMX at all -- and MMX's callout-bridge safety hasn't been separately audited, so it stays
+// excluded outright rather than assumed safe by omission.
+bool touches_mmx_register(const iced_x86::Instruction& instr) {
   for (std::uint32_t i = 0; i < instr.op_count(); ++i) {
     if (instr.op_kind(i) != iced_x86::OpKind::REGISTER) continue;
     const auto reg = instr.op_register(i);
-    if (reg >= iced_x86::Register::XMM0 && reg <= iced_x86::Register::ZMM31) return true;
     if (reg >= iced_x86::Register::MM0 && reg <= iced_x86::Register::MM7) return true;
   }
   return false;
@@ -780,17 +779,21 @@ bool terminates_outside_memory_fault(iced_x86::Code code) {
 // Eligible for the callout bridge below: no control-flow change (rules out CALL/RET/JMP/Jcc/LOOP/
 // JECXZ/INT/IRET -- all their next-rip semantics, which this bridge doesn't replicate), not a
 // trap-kind instruction (SYSCALL/CPUID/RDTSC/RDTSCP/INT* -- those need trap-hook dispatch, not
-// this), no SIMD register operand (see touches_vector_register), can't fault, and can't terminate
-// through some other, non-fault path either (see terminates_outside_memory_fault). The can't-fault
-// check is what actually matters for flag-liveness soundness: can_fault() is the same classifier
-// compute_flag_liveness uses to force an earlier flag write to stay live across anything that
-// might fault before its "cover" runs -- an instruction this bridge routes through
+// this), no legacy MMX register operand (see touches_mmx_register), allowed under the compiled-in
+// AVX/AVX-512/max-vector-width profile (seven::Executor::simd_profile_allows -- the exact gate
+// step_impl() applies before calling dispatch_handler() for a SIMD instruction; a no-op true for
+// any non-SIMD instruction, so it's safe to call unconditionally here), can't fault, and can't
+// terminate through some other, non-fault path either (see terminates_outside_memory_fault). The
+// can't-fault check is what actually matters for flag-liveness soundness: can_fault() is the same
+// classifier compute_flag_liveness uses to force an earlier flag write to stay live across
+// anything that might fault before its "cover" runs -- an instruction this bridge routes through
 // dispatch_handler() is no different from one BlockCompiler compiles directly, so it needs the
 // exact same treatment, not a separately-maintained guess.
 bool classify_callout(const iced_x86::Instruction& instr) {
   if (iced_x86::InstructionExtensions::flow_control(instr) != iced_x86::FlowControl::NEXT) return false;
   if (seven::Executor::is_trap_instruction(instr.code())) return false;
-  if (touches_vector_register(instr)) return false;
+  if (touches_mmx_register(instr)) return false;
+  if (!seven::Executor::simd_profile_allows(instr)) return false;
   if (seven::can_fault(instr)) return false;
   if (terminates_outside_memory_fault(instr.code())) return false;
   return true;
