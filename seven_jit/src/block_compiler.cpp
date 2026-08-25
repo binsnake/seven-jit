@@ -904,6 +904,44 @@ std::uint8_t seven_jit_callout(seven::CpuState* state, seven::Memory* memory, co
 // immediate, so that copy has to outlive the compile() call the same way the JitRuntime itself
 // does -- bundled into one keepalive object rather than adding a second shared_ptr field to
 // CompiledBlock.
+//
+// This intentionally does NOT call rt->release() on the compiled function when the keepalive is
+// destroyed (a cache eviction, or a discarded compile_at() probe), even though every compile()
+// call -- including the throwaway zero-mask probe compile_at() does before every full-span real
+// compile -- otherwise permanently leaks its executable memory for the JitRuntime's whole
+// lifetime. That release() call WAS added and verified correct in isolation (seven-jit's own
+// 104+14 test suite and benchmark suite both pass with it enabled, and a 100k-iteration
+// standalone stress diagnostic hammering compile+release -- with and without an interleaved
+// Unicorn engine cycling alongside it on every iteration -- never reproduced any corruption). It
+// was reverted after seven-fuzzer's --jit lane (which forces a fresh recompile at the same rip on
+// every single TestCase, and is the first caller to combine that with genuinely random guest
+// register/memory content) hit fatal heap corruption that only appeared with release() enabled.
+//
+// The actual root cause traced to something upstream of release() entirely: asmjit does not call
+// RtlAddFunctionTable for the executable memory it hands out (confirmed absent anywhere in
+// asmjit's source), so none of BlockCompiler's compiled functions have Windows SEH unwind info
+// registered. seven-fuzzer's worker threads install a structured-exception-to-C++-exception
+// translator (_set_se_translator) specifically so a bad guest access -- routine under random
+// fuzzing -- gets caught and reported as a finding instead of killing the process. If a hardware
+// fault happens while native compiled code (not a trampoline call, which is an ordinary compiled
+// C++ function with real unwind info) is actually on the call stack, unwinding back to that
+// handler needs the OS to walk past the JIT frame, and with no registered unwind info Windows
+// treats it as a leaf function -- the wrong assumption for a function with a real prologue
+// (pushes + sub rsp), so the unwind reads stack content that isn't what it expects. That's
+// consistent with everything observed: perfectly stable under isolated/synthetic exercise (no
+// random-fault-prone workload to ever trigger it), unstable specifically under the fuzzer's random
+// instruction/register generation, and the corruption always surfacing somewhere downstream and
+// much later (the exact fault -- caught, printed, and initially harmless-looking -- is not where
+// the damage shows up).
+//
+// The correct fix is registering real UNWIND_INFO/RUNTIME_FUNCTION entries (RtlAddFunctionTable on
+// add(), RtlDeleteFunctionTable on release()) matching BlockCompiler's actual prologue shape --
+// deliberately not attempted here without room to verify the encoding carefully, since a wrong
+// unwind table is worse than none. Leaving release() disabled is the safe interim: the leak is a
+// known, bounded-severity tradeoff (matters only for extremely long-running processes that
+// recompile the same address relentlessly), while the corruption this was masking is not bounded
+// at all. Re-enabling this destructor's release() call without first fixing the underlying unwind
+// gap will very likely reproduce the same fatal crash under `seven_fuzzer.exe --jit`.
 struct RuntimeKeepalive {
   std::shared_ptr<asmjit::JitRuntime> rt;
   std::vector<iced_x86::Instruction> callout_instrs;
@@ -952,12 +990,21 @@ std::optional<CompiledBlock> BlockCompiler::compile(std::span<const iced_x86::In
   // across the return-address push's own call (which reuses the first slot) -- the target can't
   // just be reloaded from its source register/memory after the push, since the push may have just
   // changed rsp itself (a target operand that reads through rsp, e.g. `call qword ptr [rsp]`,
-  // would otherwise read the wrong address). 4 pushes (32 bytes) + sub rsp,48 keeps rsp 16-aligned
-  // at every `call` site (entry rsp is 8 mod 16, per the standard convention of a `call` having
-  // just pushed an 8-byte return address).
+  // would otherwise read the wrong address). [rsp+48, rsp+56) is unused padding, needed purely for
+  // alignment: entry rsp is 8 mod 16 (the standard convention right after a `call` has pushed its
+  // 8-byte return address), the 4 pushes above are 32 bytes (a multiple of 16, so they don't change
+  // that remainder), and only a `sub rsp,N` with N itself 8 mod 16 brings rsp back to a real 16
+  // boundary -- 48 is 0 mod 16 and silently leaves rsp still 8 mod 16 at every call site this
+  // function makes, which is exactly wrong for `call`. This was a real, previously-unnoticed bug:
+  // found via seven-fuzzer's seven-jit lane hitting a genuine misaligned-stack crash several frames
+  // deep inside the callout bridge's interpreter call chain (a `movaps` local store in
+  // math::wide_integer::operator<<, itself several calls under seven_jit_callout ->
+  // handle_code_ORPD_XMM_XMMM128), not caught by this project's own tests because none of their
+  // memory-operand/callout call sites happened to route into code sensitive enough to visibly crash
+  // on a misaligned stack.
   constexpr std::int32_t kScratchSlotOffset = 32;
   constexpr std::int32_t kTargetSlotOffset = 40;
-  constexpr std::int32_t kFrameSize = 48;
+  constexpr std::int32_t kFrameSize = 56;
 
   a.push(asmjit::x86::rbx);
   a.push(asmjit::x86::rsi);
