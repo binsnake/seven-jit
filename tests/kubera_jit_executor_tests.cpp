@@ -1177,6 +1177,64 @@ TEST(KuberaJitExecutor, AStoreIntoTheBlockStillRunningIsSeenByTheRestOfIt) {
   EXPECT_EQ(jit_state.rip, interp_state.rip);
 }
 
+TEST(KuberaJitExecutor, AMaskedSimdStoreIntoTheBlockIsNotInlinedIntoIt) {
+  // maskmovdqu writes up to 16 bytes at [rdi], but the destination is an implicit ES:[rDI] operand
+  // rather than an OpKind::MEMORY one, so can_fault() reported false and the callout bridge happily
+  // inlined it. The rest of the block then kept running the bytes it was compiled from even though
+  // the store had just rewritten them, which the interpreter (re-decoding every instruction) does
+  // not do. Same divergence the plain-store case above covers, reached by a path the SMC guard
+  // could not see.
+  const std::vector<std::uint8_t> bytes = {
+      0x66, 0x0F, 0xF7, 0xC1,  // maskmovdqu xmm0, xmm1  -- rdi points at the next instruction
+      0x01, 0xC8,              // add eax, ecx           -- rewritten to `sub eax, ecx`
+      0xF4,                    // hlt
+  };
+
+  const auto seed = [] {
+    seven::CpuState state{};
+    state.mode = seven::ExecutionMode::long64;
+    state.rip = kBase;
+    state.rflags = 0x202;
+    state.gpr[0] = 0x28;       // eax
+    state.gpr[1] = 5;          // ecx
+    state.gpr[7] = kBase + 4;  // rdi: the add right after the maskmovdqu
+    // Every mask byte's MSB set, so all 16 bytes of the source are stored.
+    for (int i = 0; i < 16; ++i) {
+      state.vectors[1].value |= seven::SimdUint(0xFFu) << (i * 8);
+    }
+    // 29 C8 = sub eax, ecx ; F4 = hlt ; then nops, so the whole 16-byte store is well defined.
+    const std::uint8_t replacement[16] = {0x29, 0xC8, 0xF4, 0x90, 0x90, 0x90, 0x90, 0x90,
+                                          0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90};
+    for (int i = 0; i < 16; ++i) {
+      state.vectors[0].value |= seven::SimdUint(replacement[i]) << (i * 8);
+    }
+    return state;
+  };
+
+  seven::Memory jit_memory{};
+  jit_memory.map(kBase, 0x1000, seven::kMemoryPermissionAll);
+  ASSERT_TRUE(jit_memory.write(kBase, bytes.data(), bytes.size()));
+  seven::CpuState jit_state = seed();
+  seven_jit::JitExecutor jit;
+  (void)jit.run(jit_state, jit_memory, 2);
+
+  seven::Memory interp_memory{};
+  interp_memory.map(kBase, 0x1000, seven::kMemoryPermissionAll);
+  ASSERT_TRUE(interp_memory.write(kBase, bytes.data(), bytes.size()));
+  seven::CpuState interp_state = seed();
+  seven::Executor interpreter{};
+  (void)interpreter.run(interp_state, interp_memory, 2);
+
+  std::uint8_t rewritten = 0;
+  ASSERT_TRUE(interp_memory.read(kBase + 4, &rewritten, 1));
+  EXPECT_EQ(rewritten, 0x29) << "sanity: the masked store has to have rewritten the opcode byte";
+  EXPECT_EQ(interp_state.gpr[0], 0x23u) << "sanity: the interpreter must run the rewritten sub";
+
+  EXPECT_EQ(jit_state.gpr[0], interp_state.gpr[0])
+      << "eax: the compiled block ran the instruction it was compiled from, not the one now there";
+  EXPECT_EQ(jit_state.rip, interp_state.rip);
+}
+
 TEST(KuberaJitExecutor, SelfModifyingCodeRecyclesInsteadOfGrowingForever) {
   // A guest that rewrites the block it is about to run recompiles the same address every pass, and
   // individual compiled functions are never released (see block_compiler.cpp's RuntimeKeepalive
