@@ -236,8 +236,14 @@ seven::ExecutionResult JitExecutor::run(seven::CpuState& state, seven::Memory& m
       for (std::size_t i = 0; i < run_result.instructions_completed; ++i) completed_bytes += entry.instr_lengths[i];
       state.rip = rip + completed_bytes;
       const auto fault_index = run_result.instructions_completed;
-      const seven::ExceptionInfo exception{seven::StopReason::page_fault, run_result.fault_address.value_or(0), 0};
-      return seven::ExecutionResult{seven::StopReason::page_fault, static_cast<std::uint64_t>(retired), exception,
+      // Compiled code only ever stops on a memory fault, but a callout'd instruction stops with
+      // whatever its handler returned -- a #DE out of a register-form DIV, or an opcode that isn't
+      // implemented at all. Reporting all of those as a page fault would diverge from the
+      // interpreter on the same instruction.
+      const auto reason = run_result.stop_reason != seven::StopReason::none ? run_result.stop_reason
+                                                                            : seven::StopReason::page_fault;
+      const seven::ExceptionInfo exception{reason, run_result.fault_address.value_or(0), 0};
+      return seven::ExecutionResult{reason, static_cast<std::uint64_t>(retired), exception,
                                      entry.instr_codes[fault_index]};
     }
 

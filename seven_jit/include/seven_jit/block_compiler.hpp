@@ -15,6 +15,14 @@ class Memory;
 
 namespace seven_jit {
 
+namespace detail {
+// Where the callout bridge parks the stop reason of a handler that came back non-none, for
+// CompiledBlock::run() to pick up. Without it every early stop looked like a memory fault to the
+// caller, so a #DE out of a register-form DIV, or a genuinely unimplemented opcode, was reported
+// as a page fault. Thread-local because a compiled block runs on the calling thread.
+[[nodiscard]] seven::StopReason& callout_stop_reason() noexcept;
+}  // namespace detail
+
 // Native-code-compiled prefix of a lifted basic block. Running `entry` executes the effects of up
 // to `instructions_compiled()` instructions of whatever span was passed to BlockCompiler::compile,
 // in program order, directly against the CpuState and Memory passed in. A memory-operand
@@ -39,6 +47,8 @@ class CompiledBlock {
   struct RunResult {
     std::size_t instructions_completed = 0;
     std::optional<std::uint64_t> fault_address;
+    // none for a memory fault in compiled code; otherwise the reason the callout'd handler gave.
+    seven::StopReason stop_reason = seven::StopReason::none;
   };
 
   CompiledBlock() noexcept = default;
@@ -60,10 +70,14 @@ class CompiledBlock {
 
   [[nodiscard]] RunResult run(seven::CpuState& state, seven::Memory& memory) const noexcept {
     std::uint64_t fault_address = 0;
+    detail::callout_stop_reason() = seven::StopReason::none;
     const std::uint64_t completed = entry_(&state, &memory, &fault_address);
     RunResult result;
     result.instructions_completed = static_cast<std::size_t>(completed);
-    if (result.instructions_completed < instructions_compiled_) result.fault_address = fault_address;
+    if (result.instructions_completed < instructions_compiled_) {
+      result.fault_address = fault_address;
+      result.stop_reason = detail::callout_stop_reason();
+    }
     return result;
   }
 

@@ -1004,3 +1004,41 @@ TEST(KuberaJitExecutor, CompiledConditionalJumpDoesNotLeakGuestDirectionFlagInto
   EXPECT_EQ(host_eflags & seven::kFlagDF, 0u)
       << "compiled Jcc left the guest's DF set in the REAL host EFLAGS after returning";
 }
+
+TEST(KuberaJitExecutor, DivideErrorInsideABlockMatchesTheInterpreter) {
+  // DIV is in can_fault()'s explicit list, so classify_callout declines it and the block simply
+  // ends before it, leaving the #DE to the interpreter. Pinning that down here because the JIT
+  // reports a stop reason of its own for an early block exit, and it would be easy to regress into
+  // reporting a page fault for a divide error the day DIV stops being excluded.
+  const std::vector<std::uint8_t> bytes = {
+      0x01, 0xC8,  // add eax, ecx     (compiled natively, so the block is a real block)
+      0xF7, 0xF3,  // div ebx          (callout; ebx is zeroed below)
+  };
+
+  const auto seed = [] {
+    auto state = seed_state();
+    state.gpr[0] = 1;  // rax
+    state.gpr[1] = 0;  // rcx, so the add leaves rax at 1
+    state.gpr[2] = 0;  // rdx
+    state.gpr[3] = 0;  // rbx, the divisor
+    return state;
+  };
+
+  seven::Memory jit_memory{};
+  jit_memory.map(kBase, 0x1000);
+  ASSERT_TRUE(jit_memory.write(kBase, bytes.data(), bytes.size()));
+  seven_jit::JitExecutor jit_executor;
+  seven::CpuState jit_state = seed();
+  const auto jit_result = jit_executor.run(jit_state, jit_memory, 2);
+
+  seven::Memory interp_memory{};
+  interp_memory.map(kBase, 0x1000);
+  ASSERT_TRUE(interp_memory.write(kBase, bytes.data(), bytes.size()));
+  seven::CpuState interp_state = seed();
+  seven::Executor interpreter{};
+  const auto interp_result = interpreter.run(interp_state, interp_memory, 2);
+
+  EXPECT_EQ(interp_result.reason, seven::StopReason::divide_error) << "sanity: the interpreter must #DE here";
+  EXPECT_EQ(jit_result.reason, interp_result.reason);
+  EXPECT_EQ(jit_state.rip, interp_state.rip) << "rip must be left at the faulting instruction either way";
+}

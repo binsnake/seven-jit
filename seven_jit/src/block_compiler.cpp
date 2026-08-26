@@ -23,6 +23,15 @@
 
 namespace seven_jit {
 
+namespace detail {
+
+seven::StopReason& callout_stop_reason() noexcept {
+  thread_local seven::StopReason reason = seven::StopReason::none;
+  return reason;
+}
+
+}  // namespace detail
+
 namespace {
 
 using iced_x86::Register;
@@ -924,7 +933,14 @@ std::uint8_t seven_jit_callout(seven::CpuState* state, seven::Memory* memory, co
   seven::detail::set_dead_flags_mask(0);
   seven::ExecutionContext ctx{*state, *memory, *instr, next_rip, false};
   const auto result = seven::Executor::dispatch_handler(ctx, instr->code());
-  if (result.reason != seven::StopReason::none) return 0;
+  if (result.reason != seven::StopReason::none) {
+    // terminates_outside_memory_fault above is an allowlist of confirmed cases, not a proof that
+    // nothing else here can stop. A register-form DIV by zero is the obvious one it misses, and an
+    // opcode that simply isn't in handled_codes.def is another. Hand the real reason back rather
+    // than let the caller assume a memory fault.
+    detail::callout_stop_reason() = result.reason;
+    return 0;
+  }
   state->rip = ctx.control_flow_taken ? seven::mask_instruction_pointer(*state, state->rip) : ctx.next_rip;
   state->gpr[4] = seven::mask_stack_pointer(*state, state->gpr[4]);
   return 1;
