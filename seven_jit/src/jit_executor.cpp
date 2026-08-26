@@ -277,6 +277,19 @@ seven::ExecutionResult JitExecutor::run(seven::CpuState& state, seven::Memory& m
     const auto run_result = entry.block.run(state, memory);
     retired += run_result.instructions_completed;
 
+    if (run_result.code_changed) {
+      // A store this block made landed on an executable page, so whatever follows it here may not
+      // be the instructions it was compiled from any more. Everything through that store is
+      // committed; advance past it and let the next pass re-resolve the block, which is where the
+      // page epochs actually get rechecked. Dropping the hint matters -- it points at this entry,
+      // which is exactly the one that may now be stale.
+      std::uint64_t completed_bytes = 0;
+      for (std::size_t i = 0; i < run_result.instructions_completed; ++i) completed_bytes += entry.instr_lengths[i];
+      state.rip = rip + completed_bytes;
+      hint_source = nullptr;
+      continue;
+    }
+
     if (run_result.instructions_completed < entry.instructions_covered) {
       // A memory operand -- including a CALL's push or a RET's pop -- faulted partway through.
       // rip is left at the faulting instruction (matches Executor::step_impl, which only advances

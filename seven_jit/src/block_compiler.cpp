@@ -826,10 +826,15 @@ bool seven_jit_mem_read(seven::Memory* memory, std::uint64_t address, void* dst,
   return true;
 }
 
-bool seven_jit_mem_write(seven::Memory* memory, std::uint64_t address, const void* src, std::size_t size) {
-  if (!memory->write(address, src, size)) return false;
+// 0 on failure, 1 on success, 2 on success where the write also moved the code epoch -- which
+// Memory::write does exactly when the written page is executable, i.e. when some compiled block may
+// have just been invalidated, possibly the one making this call. The caller stops at the end of the
+// current instruction in that case; see kCodeChangedOffset.
+std::uint8_t seven_jit_mem_write(seven::Memory* memory, std::uint64_t address, const void* src, std::size_t size) {
+  const auto epoch_before = memory->code_epoch();
+  if (!memory->write(address, src, size)) return 0;
   refresh_jit_tlb_slot(memory, address, size);
-  return true;
+  return memory->code_epoch() != epoch_before ? 2u : 1u;
 }
 
 // True if any explicit operand is a legacy MMX (MM0-MM7) register. seven::Executor::
@@ -1258,6 +1263,11 @@ std::optional<CompiledBlock> BlockCompiler::compile(std::span<const iced_x86::In
   // on a misaligned stack.
   constexpr std::int32_t kScratchSlotOffset = 32;
   constexpr std::int32_t kTargetSlotOffset = 40;
+  // Sticky flag, set by the write path below whenever a store lands on an executable page. The
+  // block has to stop at the end of that instruction: the bytes of any instruction after it may
+  // have just changed, and staleness is only rechecked when the caller picks a block, never while
+  // one is running. Lives in the frame's alignment padding, which nothing else uses.
+  constexpr std::int32_t kCodeChangedOffset = 48;
   constexpr std::int32_t kFrameSize = 56;
 
   a.push(asmjit::x86::rbx);
@@ -1265,6 +1275,7 @@ std::optional<CompiledBlock> BlockCompiler::compile(std::span<const iced_x86::In
   a.push(asmjit::x86::rdi);
   a.push(asmjit::x86::r12);
   a.sub(asmjit::x86::rsp, asmjit::imm(kFrameSize));
+  a.mov(asmjit::x86::byte_ptr(asmjit::x86::rsp, kCodeChangedOffset), asmjit::imm(0));
   a.mov(state, asmjit::x86::rcx);
   a.mov(memory_reg, asmjit::x86::rdx);
   a.mov(fault_out, asmjit::x86::r8);
@@ -1342,8 +1353,22 @@ std::optional<CompiledBlock> BlockCompiler::compile(std::span<const iced_x86::In
   // or the cached permission bit doesn't allow this access) -- correctness never depends on the
   // fast path firing, only throughput does. The slow-path trampolines populate/refresh the
   // relevant slot on every call, so a miss now warms the cache for next time.
+  // The guest page range this block's own bytes occupy. instrs may be longer than what ends up
+  // compiling, which only makes the range wider than it needs to be -- erring towards stopping the
+  // block one time too many is free, erring the other way is the bug this guards.
+  const auto block_first_page = instrs.front()->ip() / seven::Memory::kPageSize;
+  const auto block_last_byte = instrs.back()->ip() + (instrs.back()->length() - 1);
+  const auto block_last_page = block_last_byte < instrs.front()->ip()
+                                   ? ~std::uint64_t{0} / seven::Memory::kPageSize
+                                   : block_last_byte / seven::Memory::kPageSize;
+
+  // Set by emit_mem_call whenever the instruction being compiled stores to guest memory, cleared at
+  // the top of each iteration. Decides, at compile time, which instructions need the runtime
+  // code-changed check emitted after them -- see emit_stop_if_code_changed.
+  bool wrote_memory = false;
   const auto emit_mem_call = [&](void* trampoline, int width, std::size_t fault_index) {
     const bool is_write = trampoline == reinterpret_cast<void*>(&seven_jit_mem_write);
+    if (is_write) wrote_memory = true;
     const auto slow_path = a.new_label();
     const auto fast_done = a.new_label();
 
@@ -1420,8 +1445,39 @@ std::optional<CompiledBlock> BlockCompiler::compile(std::span<const iced_x86::In
     a.mov(asmjit::x86::qword_ptr(fault_out), mem_addr);
     a.jmp(epilogue);
     a.bind(ok);
+    if (is_write) {
+      // al == 2 means the write moved the code epoch, i.e. it landed on an executable page and may
+      // have invalidated some compiled block. Only this block's own pages matter here -- a store
+      // that rewrites some other block is caught when that one is next resolved -- and both bounds
+      // are compile-time constants. r10 is dead at this point and this is the slow path only; a
+      // write to an executable page never takes the fast path (see the execute-bit test above).
+      const auto unchanged = a.new_label();
+      a.cmp(asmjit::x86::al, asmjit::imm(2));
+      a.j(asmjit::x86::CondCode::kNE, unchanged);
+      a.mov(asmjit::x86::r10, mem_addr);
+      a.shr(asmjit::x86::r10, 12);
+      a.cmp(asmjit::x86::r10, asmjit::imm(block_first_page));
+      a.j(asmjit::x86::CondCode::kB, unchanged);
+      a.cmp(asmjit::x86::r10, asmjit::imm(block_last_page));
+      a.j(asmjit::x86::CondCode::kA, unchanged);
+      a.mov(asmjit::x86::byte_ptr(asmjit::x86::rsp, kCodeChangedOffset), asmjit::imm(1));
+      a.bind(unchanged);
+    }
 
     a.bind(fast_done);
+  };
+
+  // Emitted at the end of any instruction that stored to memory: if that store landed on an
+  // executable page, the instructions after it in this block may no longer be the ones it was
+  // compiled from, so stop here and let the caller re-resolve rip from scratch. The high bit marks
+  // this as a clean stop rather than the fault an early return normally means.
+  const auto emit_stop_if_code_changed = [&](std::size_t completed) {
+    const auto keep_going = a.new_label();
+    a.cmp(asmjit::x86::byte_ptr(asmjit::x86::rsp, kCodeChangedOffset), asmjit::imm(0));
+    a.j(asmjit::x86::CondCode::kE, keep_going);
+    a.mov(asmjit::x86::rax, asmjit::imm(static_cast<std::uint64_t>(completed) | CompiledBlock::kCleanStopBit));
+    a.jmp(epilogue);
+    a.bind(keep_going);
   };
 
   // Calls seven_jit_callout(state, memory_reg, instr_ptr, next_rip). instr_ptr and next_rip are
@@ -1457,6 +1513,7 @@ std::optional<CompiledBlock> BlockCompiler::compile(std::span<const iced_x86::In
   std::size_t compiled = 0;
   bool ends_in_branch = false;
   for (std::size_t i = 0; i < instrs.size(); ++i) {
+    wrote_memory = false;
     DescribedInstr instr;
     if (describe(*instrs[i], instr)) {
       const bool is_64 = instr.width == 8;
@@ -1566,6 +1623,7 @@ std::optional<CompiledBlock> BlockCompiler::compile(std::span<const iced_x86::In
       }
 
       ++compiled;
+      if (wrote_memory) emit_stop_if_code_changed(compiled);
       continue;
     }
 
@@ -1713,6 +1771,7 @@ std::optional<CompiledBlock> BlockCompiler::compile(std::span<const iced_x86::In
       }
 
       ++compiled;
+      if (wrote_memory) emit_stop_if_code_changed(compiled);
       continue;
     }
 
@@ -1870,6 +1929,7 @@ std::optional<CompiledBlock> BlockCompiler::compile(std::span<const iced_x86::In
       a.mov(asmjit::x86::qword_ptr(state, dst_off), scratch_dst);
 
       ++compiled;
+      if (wrote_memory) emit_stop_if_code_changed(compiled);
       continue;
     }
 
@@ -1937,6 +1997,7 @@ std::optional<CompiledBlock> BlockCompiler::compile(std::span<const iced_x86::In
         emit_mem_call(reinterpret_cast<void*>(&seven_jit_mem_write), 8, i);
       }
       ++compiled;
+      if (wrote_memory) emit_stop_if_code_changed(compiled);
       continue;
     }
 
@@ -2135,6 +2196,7 @@ std::optional<CompiledBlock> BlockCompiler::compile(std::span<const iced_x86::In
       const auto next_rip = instr_ip + instrs[i]->length();
       emit_callout_call(&callout_instrs.back(), instr_ip, next_rip, i);
       ++compiled;
+      if (wrote_memory) emit_stop_if_code_changed(compiled);
       continue;
     }
 

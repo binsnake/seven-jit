@@ -1123,6 +1123,58 @@ TEST(KuberaJitExecutor, ATakenLoopInThirtyTwoBitModeEndsTheBlock) {
   EXPECT_EQ(jit_state.gpr[1], interp_state.gpr[1]) << "ecx";
 }
 
+TEST(KuberaJitExecutor, AStoreIntoTheBlockStillRunningIsSeenByTheRestOfIt) {
+  // Staleness is only checked when run() picks a cache entry, never again once the block is
+  // executing. A compiled store that lands on the block's own page bumps the page epoch correctly,
+  // but every instruction after it in the same block still runs the semantics compiled from the
+  // pre-store bytes. x86 requires the opposite -- a store into the instruction stream ahead of you
+  // takes effect -- and the interpreter, which re-decodes per instruction, gets it right.
+  const std::vector<std::uint8_t> bytes = {
+      0x01, 0x03,  // add dword ptr [rbx], eax   -- rbx points at the next instruction
+      0x01, 0xC8,  // add eax, ecx               -- rewritten to `sub eax, ecx` by the store above
+      0xF4,        // hlt   -- ends the block right here, so it is exactly the two above
+      0x90,        // padding, so the dword the store touches is fully inside this block
+  };
+
+  const auto seed = [] {
+    seven::CpuState state{};
+    state.mode = seven::ExecutionMode::long64;
+    state.rip = kBase;
+    state.rflags = 0x202;
+    state.gpr[0] = 0x28;      // eax: turns the 0x01 opcode byte at kBase+2 into 0x29
+    state.gpr[1] = 5;         // ecx
+    state.gpr[3] = kBase + 2; // rbx
+    return state;
+  };
+
+  seven::Memory jit_memory{};
+  jit_memory.map(kBase, 0x1000, seven::kMemoryPermissionAll);
+  ASSERT_TRUE(jit_memory.write(kBase, bytes.data(), bytes.size()));
+  seven::CpuState jit_state = seed();
+  seven_jit::JitExecutor jit;
+  (void)jit.run(jit_state, jit_memory, 2);
+  // One compile per instruction: the store ends its block, so the rewritten instruction after it
+  // is picked up by a fresh cache lookup that re-checks the page epoch. A single compile covering
+  // both is the broken shape.
+  EXPECT_EQ(jit.compile_count(), 2u) << "a store has to end the block it is in";
+
+  seven::Memory interp_memory{};
+  interp_memory.map(kBase, 0x1000, seven::kMemoryPermissionAll);
+  ASSERT_TRUE(interp_memory.write(kBase, bytes.data(), bytes.size()));
+  seven::CpuState interp_state = seed();
+  seven::Executor interpreter{};
+  (void)interpreter.run(interp_state, interp_memory, 2);
+
+  std::uint8_t rewritten = 0;
+  ASSERT_TRUE(interp_memory.read(kBase + 2, &rewritten, 1));
+  EXPECT_EQ(rewritten, 0x29) << "sanity: the store has to have rewritten the opcode byte";
+  EXPECT_EQ(interp_state.gpr[0], 0x23u) << "sanity: the interpreter must run the rewritten sub";
+
+  EXPECT_EQ(jit_state.gpr[0], interp_state.gpr[0])
+      << "eax: the compiled block ran the instruction it was compiled from, not the one now there";
+  EXPECT_EQ(jit_state.rip, interp_state.rip);
+}
+
 TEST(KuberaJitExecutor, SelfModifyingCodeRecyclesInsteadOfGrowingForever) {
   // A guest that rewrites the block it is about to run recompiles the same address every pass, and
   // individual compiled functions are never released (see block_compiler.cpp's RuntimeKeepalive

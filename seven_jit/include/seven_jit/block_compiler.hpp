@@ -49,7 +49,16 @@ class CompiledBlock {
     std::optional<std::uint64_t> fault_address;
     // none for a memory fault in compiled code; otherwise the reason the callout'd handler gave.
     seven::StopReason stop_reason = seven::StopReason::none;
+    // Set when the block stopped short of its full span without anything going wrong: a store it
+    // performed landed on an executable page, so the instructions after it may no longer be the
+    // ones it was compiled from. Everything up to and including that store is committed; the caller
+    // just has to advance rip by what completed and resolve the next block afresh.
+    bool code_changed = false;
   };
+
+  // Marks the count the entry function returns as a clean early stop rather than a fault. The count
+  // itself never exceeds the lifted span length, so the top bit is always free.
+  static constexpr std::uint64_t kCleanStopBit = 1ull << 63;
 
   CompiledBlock() noexcept = default;
   CompiledBlock(EntryFn entry, std::size_t instructions_compiled, bool ends_in_branch,
@@ -73,8 +82,9 @@ class CompiledBlock {
     detail::callout_stop_reason() = seven::StopReason::none;
     const std::uint64_t completed = entry_(&state, &memory, &fault_address);
     RunResult result;
-    result.instructions_completed = static_cast<std::size_t>(completed);
-    if (result.instructions_completed < instructions_compiled_) {
+    result.code_changed = (completed & kCleanStopBit) != 0;
+    result.instructions_completed = static_cast<std::size_t>(completed & ~kCleanStopBit);
+    if (!result.code_changed && result.instructions_completed < instructions_compiled_) {
       result.fault_address = fault_address;
       result.stop_reason = detail::callout_stop_reason();
     }
