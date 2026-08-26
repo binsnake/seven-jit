@@ -1112,3 +1112,32 @@ TEST(KuberaJitExecutor, SelfModifyingCodeRecyclesInsteadOfGrowingForever) {
   EXPECT_GT(jit.auto_recycle_count(), 0u) << "the compile count has to trip the bound on its own";
   EXPECT_LE(jit.cache_size(), 2u) << "a recycle drops every entry, so the cache never accumulates";
 }
+
+TEST(JitExecutor, ReusingOneJitAcrossTwoMemoriesDoesNotReuseTheirBlocks) {
+  // A cached block is judged fresh by comparing its recorded page epochs against the Memory it is
+  // handed, and those counters are per-Memory and all start near zero. Handed a second Memory, an
+  // entry compiled from the first one's bytes matched on epoch and ran native code for instructions
+  // that were not there any more.
+  seven_jit::JitExecutor jit{};
+  seven::CpuState state{};
+  state.mode = seven::ExecutionMode::long64;
+  state.rflags = 0x202;
+
+  seven::Memory first{};
+  first.map(kBase, 0x1000, seven::kMemoryPermissionAll);
+  const auto add_then_halt = seven::parse_hex_bytes("48 83 C0 05 F4");  // add rax, 5 ; hlt
+  ASSERT_TRUE(first.write(kBase, add_then_halt.data(), add_then_halt.size()));
+  state.rip = kBase;
+  state.gpr[0] = 0;
+  ASSERT_EQ(jit.run(state, first, 8).reason, seven::StopReason::halted);
+  ASSERT_EQ(state.gpr[0], 5u);
+
+  seven::Memory second{};
+  second.map(kBase, 0x1000, seven::kMemoryPermissionAll);
+  const auto sub_then_halt = seven::parse_hex_bytes("48 83 E8 05 F4");  // sub rax, 5 ; hlt
+  ASSERT_TRUE(second.write(kBase, sub_then_halt.data(), sub_then_halt.size()));
+  state.rip = kBase;
+  state.gpr[0] = 100;
+  ASSERT_EQ(jit.run(state, second, 8).reason, seven::StopReason::halted);
+  EXPECT_EQ(state.gpr[0], 95u) << "the second memory ran the first memory's compiled block";
+}

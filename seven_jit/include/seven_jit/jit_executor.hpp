@@ -189,6 +189,8 @@ class JitExecutor {
   std::size_t recycle_threshold_ = kDefaultRecycleThreshold;
   std::size_t compiles_since_recycle_ = 0;
   std::size_t auto_recycles_ = 0;
+  // Which Memory the block cache was compiled from -- see run(). 0 is never a real instance id.
+  std::uint64_t cache_memory_instance_ = 0;
 };
 
 }  // namespace seven_jit

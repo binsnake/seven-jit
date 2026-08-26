@@ -168,6 +168,14 @@ bool JitExecutor::cache_entry_stale(const CacheEntry& entry, const seven::Memory
 
 seven::ExecutionResult JitExecutor::run(seven::CpuState& state, seven::Memory& memory, std::size_t max_instructions) {
   std::size_t retired = 0;
+  if (cache_memory_instance_ != memory.instance_id()) {
+    // Every block in the cache is judged fresh by comparing its recorded page epochs against this
+    // Memory's, and those counters are per-Memory and all start near zero. Handed a different
+    // Memory -- a second guest, or one rebuilt in a loop -- an entry compiled from the first one's
+    // bytes matches on epoch and runs native code for instructions that are not there any more.
+    cache_.clear();
+    cache_memory_instance_ = memory.instance_id();
+  }
   // Block chaining: the entry that ran on the PREVIOUS iteration, whose successor_hints might
   // already know where this iteration's rip leads -- see CacheEntry::successor_hints. Reset to
   // nullptr on any path that doesn't run a compiled block (interpreter fallback), since there's no
