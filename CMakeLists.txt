@@ -234,6 +234,7 @@ add_executable(seven_benchmarks
   benchmarks/bench_call_ret_roundtrip.cpp
   benchmarks/bench_push_pop_prologue.cpp
   benchmarks/bench_callout_bridge_mix.cpp
+  benchmarks/bench_unrelated_code_write.cpp
   benchmarks/bench_mixed_representative_workload.cpp
 )
 target_link_libraries(seven_benchmarks PRIVATE seven_core seven_jit)

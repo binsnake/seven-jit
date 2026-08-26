@@ -21,6 +21,7 @@ int main() {
       bench::run_call_ret_roundtrip(),
       bench::run_push_pop_prologue(),
       bench::run_callout_bridge_mix(),
+      bench::run_unrelated_code_write(),
       bench::run_mixed_representative_workload(),
   };
 
