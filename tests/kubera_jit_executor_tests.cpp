@@ -1,6 +1,8 @@
 #include <cstdint>
 #include <vector>
 
+#include <intrin.h>
+
 #include <gtest/gtest.h>
 
 #include "kubera_test_support.hpp"
@@ -970,4 +972,35 @@ TEST(KuberaJitExecutor, FastPathReadIsBlockedAfterUnmap) {
   state.rip = kBase;
   const auto result = jit_executor.run(state, memory, 1);
   EXPECT_EQ(result.reason, seven::StopReason::page_fault);
+}
+
+TEST(KuberaJitExecutor, CompiledConditionalJumpDoesNotLeakGuestDirectionFlagIntoHost) {
+  // BlockCompiler's Jcc codegen restores the WHOLE guest rflags word into native EFLAGS via
+  // push+popfq so real hardware can evaluate the branch condition. That's fine for the
+  // condition-code bits it actually needs, but DF (unlike TF/IF/reserved bits, which are either
+  // forced or ignored at ring 3) is fully guest-controlled and is NOT restored afterward. Left set,
+  // the real CPU's direction flag stays 1 for every rep movs/stos-based operation the host runs
+  // next on this thread -- including CRT/STL internals -- silently running them backwards. This
+  // reproduced as genuine heap corruption in seven-fuzzer's --jit lane: a guest with rflags.DF=1
+  // executing nothing more exotic than a short conditional jump would corrupt an unrelated heap
+  // allocation the next time the host happened to free one nearby.
+  const std::vector<std::uint8_t> bytes = {0x74, 0x02};  // jz +2 (not taken here; ZF is clear)
+  seven::Memory memory{};
+  memory.map(kBase, 0x1000);
+  ASSERT_TRUE(memory.write(kBase, bytes.data(), bytes.size()));
+
+  seven::CpuState state = seed_state();
+  state.rflags = seven::kFlagDF;  // ZF clear, DF set -- guest fully controls this via `std`.
+  seven_jit::JitExecutor jit_executor;
+  constexpr std::size_t kAmpleLimit = 64;
+  // Only 2 bytes are written, so the lifter's natural block fills the rest from this page's zero
+  // bytes ("add [rax],al"), which isn't natively compilable and faults on whatever's in rax --
+  // same shape as SelfModifyingWriteViaCompiledCodeInvalidatesCache above. That fault is what
+  // forces this call through the real compiled Jcc rather than interpreter fallback, and reliably
+  // caps it at exactly the one retired instruction this test cares about.
+  ASSERT_EQ(jit_executor.run(state, memory, kAmpleLimit).reason, seven::StopReason::page_fault);
+
+  const std::uint64_t host_eflags = __readeflags();
+  EXPECT_EQ(host_eflags & seven::kFlagDF, 0u)
+      << "compiled Jcc left the guest's DF set in the REAL host EFLAGS after returning";
 }

@@ -1900,10 +1900,17 @@ std::optional<CompiledBlock> BlockCompiler::compile(std::span<const iced_x86::In
           // jit_bypass_eligible() before every block dispatch, and nothing this compiler supports
           // can set TF mid-block -- and every other bit POPFQ would otherwise touch (IF, reserved
           // bits) is either forced or silently ignored by the CPU at ring 3 regardless of what's
-          // popped.
+          // popped -- EXCEPT DF, which is fully guest-controlled and which the x64 ABI requires
+          // stay clear across a call boundary. Left alone, a guest with rflags.DF=1 leaves the
+          // REAL CPU's direction flag set for good after this popfq, silently reversing every
+          // rep movs/stos-based copy the host runs afterward (including CRT/STL internals) until
+          // something else clears it -- a genuine guest-triggered host memory corruption, not just
+          // a fidelity gap. cld right after consuming the popfq (Jcc itself never reads DF) closes
+          // it without disturbing the branch decision.
           a.mov(scratch_rflags, asmjit::x86::qword_ptr(state, rflags_off));
           a.push(scratch_rflags);
           a.popfq();
+          a.cld();
           const auto taken = a.new_label();
           const auto done = a.new_label();
           a.j(branch.cond, taken);
