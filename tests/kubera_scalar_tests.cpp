@@ -602,3 +602,271 @@ TEST(KuberaScalar, RdsspReportsNoShadowStack) {
 
 
 }  // namespace
+
+TEST(KuberaScalar, MovSegmentRegisterToAndFromMemoryUsesTheM16Form) {
+  constexpr std::uint64_t kData = 0x4000;
+
+  // 8C 03 -- mov word ptr [rbx], es. Default operand size in 64-bit mode makes this
+  // MOV_R32M16_SREG, whose handler used to write the register named by op 0 regardless of whether
+  // op 0 was a register at all. For a memory operand iced leaves op_register(0) as NONE, which
+  // write_register maps to gpr[0], so this stored nothing and destroyed rax instead.
+  run_single(seven::parse_hex_bytes("8C 03"),
+             [](seven::CpuState& state, seven::Memory& memory) {
+               memory.map(kData, 0x1000);
+               state.gpr[0] = 0xCAFEF00DDEADBEEFull;
+               state.gpr[3] = kData;
+               state.sreg[0] = 0x2B;
+             },
+             [](const seven::ExecutionResult& result, const seven::CpuState& state, const seven::Memory& memory) {
+               EXPECT_EQ(result.reason, seven::StopReason::none);
+               EXPECT_EQ(state.gpr[0], 0xCAFEF00DDEADBEEFull) << "rax is not an operand of this instruction";
+               std::uint16_t stored = 0;
+               ASSERT_TRUE(memory.read(kData, &stored, sizeof(stored)));
+               EXPECT_EQ(stored, 0x2Bu);
+             });
+
+  // 48 8C 03 -- REX.W mov word ptr [rbx], es. Still an m16 store.
+  run_single(seven::parse_hex_bytes("48 8C 03"),
+             [](seven::CpuState& state, seven::Memory& memory) {
+               memory.map(kData, 0x1000);
+               state.gpr[0] = 0x1111222233334444ull;
+               state.gpr[3] = kData;
+               state.sreg[0] = 0x33;
+             },
+             [](const seven::ExecutionResult& result, const seven::CpuState& state, const seven::Memory& memory) {
+               EXPECT_EQ(result.reason, seven::StopReason::none);
+               EXPECT_EQ(state.gpr[0], 0x1111222233334444ull);
+               std::uint16_t stored = 0;
+               ASSERT_TRUE(memory.read(kData, &stored, sizeof(stored)));
+               EXPECT_EQ(stored, 0x33u);
+             });
+
+  // 8C C8 -- mov eax, cs. The register form still zero-extends the selector to the full width.
+  run_single(seven::parse_hex_bytes("8C C8"),
+             [](seven::CpuState& state, seven::Memory&) {
+               state.gpr[0] = 0xFFFFFFFFFFFFFFFFull;
+               state.sreg[1] = 0x33;
+             },
+             [](const seven::ExecutionResult& result, const seven::CpuState& state, const seven::Memory&) {
+               EXPECT_EQ(result.reason, seven::StopReason::none);
+               EXPECT_EQ(state.gpr[0], 0x33u);
+             });
+}
+
+TEST(KuberaScalar, MovSegmentRegisterFromMemoryReadsOnlyTwoBytes) {
+  // 8E 03 -- mov es, word ptr [rbx]. The handler read 4 bytes (8 with REX.W) from an m16 operand,
+  // so an operand sitting in the last two bytes of a mapped page straddled into the next page and
+  // raised a #PF that hardware never raises.
+  constexpr std::uint64_t kData = 0x4000;
+  constexpr std::uint64_t kLastWord = kData + 0x1000 - 2;
+
+  run_single(seven::parse_hex_bytes("8E 03"),
+             [](seven::CpuState& state, seven::Memory& memory) {
+               memory.map(kData, 0x1000);
+               const std::uint16_t selector = 0x2B;
+               ASSERT_TRUE(memory.write(kLastWord, &selector, sizeof(selector)));
+               state.gpr[3] = kLastWord;
+             },
+             [](const seven::ExecutionResult& result, const seven::CpuState& state, const seven::Memory&) {
+               EXPECT_EQ(result.reason, seven::StopReason::none) << "an m16 load must not touch the next page";
+               EXPECT_EQ(state.sreg[0], 0x2Bu);
+             });
+
+  run_single(seven::parse_hex_bytes("48 8E 03"),
+             [](seven::CpuState& state, seven::Memory& memory) {
+               memory.map(kData, 0x1000);
+               const std::uint16_t selector = 0x33;
+               ASSERT_TRUE(memory.write(kLastWord, &selector, sizeof(selector)));
+               state.gpr[3] = kLastWord;
+             },
+             [](const seven::ExecutionResult& result, const seven::CpuState& state, const seven::Memory&) {
+               EXPECT_EQ(result.reason, seven::StopReason::none);
+               EXPECT_EQ(state.sreg[0], 0x33u);
+             });
+}
+
+TEST(KuberaScalar, FnsaveWritesOnlyTheArchitecturalImage) {
+  // fsave() ignored the size its handler passed and always validated and wrote 160 bytes: a
+  // 24-byte private environment plus eight 16-byte ST slots. The architectural FNSAVE image is
+  // 108 bytes (a 28-byte environment plus eight 10-byte slots) for the 32-bit form and 94 for the
+  // 16-bit one, so this scribbled 52 bytes of unrelated guest memory past the end of a correctly
+  // sized buffer, and refused a 108-byte buffer that ended on a page boundary.
+  constexpr std::uint64_t kSave = 0x4000;
+  seven::Executor executor{};
+  seven::CpuState state{};
+  seven::Memory memory{};
+  state.mode = seven::ExecutionMode::long64;
+  state.rip = kBase;
+  memory.map(kBase, 0x1000);
+  memory.map(kSave, 0x1000);
+  write_bytes(memory, kBase, seven::parse_hex_bytes("DD 33"));  // fnsave [rbx]
+  state.gpr[3] = kSave;
+
+  const std::vector<std::uint8_t> guard(64, 0xEE);
+  ASSERT_TRUE(memory.write(kSave + 108, guard.data(), guard.size()));
+  ASSERT_TRUE(state.x87_push(seven::X87Scalar(1)));
+
+  ASSERT_EQ(executor.step(state, memory).reason, seven::StopReason::none);
+
+  std::vector<std::uint8_t> after(guard.size(), 0);
+  ASSERT_TRUE(memory.read(kSave + 108, after.data(), after.size()));
+  EXPECT_EQ(after, guard) << "fnsave must not write past the 108-byte image";
+}
+
+TEST(KuberaScalar, FnsaveFrstorRoundTripKeepsTheStackWhenTopIsNotZero) {
+  // The environment's tag word is two bits per PHYSICAL register, but the data slots are
+  // top-relative. The old code built the tag word by physical index and then read and wrote the
+  // slots by ST index, so after an fld1 (which leaves TOP at 7) the save wrote ST0's data into a
+  // slot the restore then read as a different register, and ST(0) came back empty.
+  constexpr std::uint64_t kSave = 0x4000;
+  seven::Executor executor{};
+  seven::CpuState state{};
+  seven::Memory memory{};
+  state.mode = seven::ExecutionMode::long64;
+  state.rip = kBase;
+  memory.map(kBase, 0x1000);
+  memory.map(kSave, 0x1000);
+  // fld1; fnsave [rbx]; frstor [rbx]
+  write_bytes(memory, kBase, seven::parse_hex_bytes("D9 E8 DD 33 DD 23"));
+  state.gpr[3] = kSave;
+
+  ASSERT_EQ(executor.step(state, memory).reason, seven::StopReason::none);  // fld1
+  ASSERT_EQ(state.get_x87_top(), 7u) << "sanity: fld1 must decrement TOP to 7";
+  ASSERT_EQ(executor.step(state, memory).reason, seven::StopReason::none);  // fnsave
+  ASSERT_EQ(executor.step(state, memory).reason, seven::StopReason::none);  // frstor
+
+  EXPECT_EQ(state.get_x87_top(), 7u);
+  ASSERT_FALSE(state.x87_is_empty(0)) << "ST(0) must survive the round trip";
+  EXPECT_EQ(static_cast<double>(state.x87_get(0)), 1.0);
+}
+
+TEST(KuberaScalar, FnstenvWritesOnlyTheRequestedEnvironmentSize) {
+  // store_x87_env() wrote 26 bytes for both forms, so the 14-byte form clobbered 12 bytes past its
+  // image, and the 28-byte form left its last two bytes stale while laying the fields out at the
+  // 16-bit offsets.
+  constexpr std::uint64_t kEnv = 0x4000;
+  seven::Executor executor{};
+  seven::CpuState state{};
+  seven::Memory memory{};
+  state.mode = seven::ExecutionMode::long64;
+  state.rip = kBase;
+  memory.map(kBase, 0x1000);
+  memory.map(kEnv, 0x1000);
+  write_bytes(memory, kBase, seven::parse_hex_bytes("66 D9 33"));  // fnstenv [rbx], 14-byte form
+  state.gpr[3] = kEnv;
+
+  const std::vector<std::uint8_t> guard(32, 0xEE);
+  ASSERT_TRUE(memory.write(kEnv + 14, guard.data(), guard.size()));
+
+  ASSERT_EQ(executor.step(state, memory).reason, seven::StopReason::none);
+
+  std::vector<std::uint8_t> after(guard.size(), 0);
+  ASSERT_TRUE(memory.read(kEnv + 14, after.data(), after.size()));
+  EXPECT_EQ(after, guard) << "the 14-byte fnstenv must not write past its image";
+
+  // Control word round-trips at offset 0 in both forms.
+  std::uint16_t fcw = 0;
+  ASSERT_TRUE(memory.read(kEnv, &fcw, sizeof(fcw)));
+  EXPECT_EQ(fcw, state.get_x87_control_word());
+}
+
+TEST(KuberaScalar, FstpTbyteWritesTheArchitecturalEightyBitEncoding) {
+  // softfloat's extFloat80M swaps its two fields on LITTLEENDIAN, and the build only defined that
+  // for softfloat's own sources. seven_core therefore disagreed with the library it links about
+  // where signif and signExp live, so every direct field access read the wrong offset: 1.0 came
+  // out of encode_ext80 as ff3f followed by eight zero bytes instead of the real encoding. That
+  // corrupts every 80-bit memory format the guest can see, fstp tbyte included.
+  constexpr std::uint64_t kData = 0x4000;
+  seven::Executor executor{};
+  seven::CpuState state{};
+  seven::Memory memory{};
+  state.mode = seven::ExecutionMode::long64;
+  state.rip = kBase;
+  memory.map(kBase, 0x1000);
+  memory.map(kData, 0x1000);
+  write_bytes(memory, kBase, seven::parse_hex_bytes("D9 E8 DB 3B"));  // fld1; fstp tbyte ptr [rbx]
+  state.gpr[3] = kData;
+
+  ASSERT_EQ(executor.step(state, memory).reason, seven::StopReason::none);
+  ASSERT_EQ(executor.step(state, memory).reason, seven::StopReason::none);
+
+  std::vector<std::uint8_t> stored(10, 0);
+  ASSERT_TRUE(memory.read(kData, stored.data(), stored.size()));
+  // 1.0: significand 0x8000000000000000 little-endian, then the biased exponent 0x3FFF.
+  const std::vector<std::uint8_t> expected = {0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x80, 0xFF, 0x3F};
+  EXPECT_EQ(stored, expected);
+}
+
+TEST(KuberaScalar, LoopWithoutAnAddressSizePrefixCountsDownTheFullRcx) {
+  // E2 FE -- loop $-0. In 64-bit mode the default address size is 64, so this decrements RCX and
+  // branches while RCX is still nonzero. The counter register is chosen by the ADDRESS size, not
+  // the operand size, and iced's Jb2 decode handler was reading operand_size -- which is 32 here
+  // for want of a REX.W that LOOP can never have. That made the plain form decode as the ECX
+  // variant, so a 33-bit count collapsed to zero after one iteration instead of counting down.
+  run_single(seven::parse_hex_bytes("E2 FE"),
+             [](seven::CpuState& state, seven::Memory&) { state.gpr[1] = 0x0000'0001'0000'0001ull; },
+             [](const seven::ExecutionResult&, const seven::CpuState& state, const seven::Memory&) {
+               EXPECT_EQ(state.gpr[1], 0x0000'0001'0000'0000ull) << "loop decrements the full RCX";
+               EXPECT_EQ(state.rip, kBase) << "RCX is still nonzero, so the branch is taken";
+             });
+}
+
+TEST(KuberaScalar, LoopWithAnAddressSizePrefixCountsDownEcx) {
+  // 67 E2 FD -- the 0x67 form really does use ECX, and zero-extends it into RCX.
+  run_single(seven::parse_hex_bytes("67 E2 FD"),
+             [](seven::CpuState& state, seven::Memory&) { state.gpr[1] = 0x0000'0001'0000'0001ull; },
+             [](const seven::ExecutionResult&, const seven::CpuState& state, const seven::Memory&) {
+               EXPECT_EQ(state.gpr[1], 0ull) << "ECX drops to zero and zero-extends";
+               EXPECT_EQ(state.rip, kBase + 3) << "ECX hit zero, so the branch is not taken";
+             });
+}
+
+TEST(KuberaScalar, JrcxzTestsTheFullRcxNotJustEcx) {
+  // E3 FE -- jrcxz $-0. RCX's low half is zero but RCX itself is not, so this must NOT branch.
+  // Decoded as the JECXZ form it would branch, which is a visible control-flow divergence.
+  run_single(seven::parse_hex_bytes("E3 FE"),
+             [](seven::CpuState& state, seven::Memory&) { state.gpr[1] = 0x0000'0001'0000'0000ull; },
+             [](const seven::ExecutionResult&, const seven::CpuState& state, const seven::Memory&) {
+               EXPECT_EQ(state.gpr[1], 0x0000'0001'0000'0000ull) << "jrcxz never writes the counter";
+               EXPECT_EQ(state.rip, kBase + 2) << "RCX is nonzero, so the branch is not taken";
+             });
+}
+
+TEST(KuberaScalar, NearIndirectJumpThroughMemoryReadsAFullEightByteTarget) {
+  constexpr std::uint64_t kData = 0x4000;
+  constexpr std::uint64_t kTarget = 0x0000'0007'1234'5000ull;
+
+  // FF 27 -- jmp qword ptr [rdi]. FF /2 and FF /4 have a forced 64-bit operand size in long mode,
+  // but iced's Evj decode handler picked the code straight off operand_size, which is 32 without a
+  // REX.W these forms can never carry. That reported an RM32 form with a 4-byte memory size, so a
+  // target above 4GB came back truncated to its low half.
+  run_single(seven::parse_hex_bytes("FF 27"),
+             [kData, kTarget](seven::CpuState& state, seven::Memory& memory) {
+               memory.map(kData, 0x1000);
+               state.gpr[7] = kData;
+               ASSERT_TRUE(memory.write(kData, &kTarget, sizeof(kTarget)));
+             },
+             [kTarget](const seven::ExecutionResult&, const seven::CpuState& state, const seven::Memory&) {
+               EXPECT_EQ(state.rip, kTarget) << "the whole 64-bit target, not just its low half";
+             });
+}
+
+TEST(KuberaScalar, NearIndirectCallThroughARegisterUsesTheFullSixtyFourBits) {
+  constexpr std::uint64_t kStack = 0x8000;
+  constexpr std::uint64_t kTarget = 0x0000'0007'1234'5000ull;
+
+  // FF D1 -- call rcx. Same forced-64 rule as the jump above; decoded as an RM32 form the operand
+  // register came back as ECX, so the call landed at the low 32 bits of the target.
+  run_single(seven::parse_hex_bytes("FF D1"),
+             [kStack, kTarget](seven::CpuState& state, seven::Memory& memory) {
+               memory.map(kStack, 0x1000);
+               state.gpr[1] = kTarget;
+               state.gpr[4] = kStack + 0x800;
+             },
+             [kTarget](const seven::ExecutionResult&, const seven::CpuState& state, const seven::Memory& memory) {
+               EXPECT_EQ(state.rip, kTarget) << "the whole 64-bit target, not just its low half";
+               std::uint64_t pushed = 0;
+               ASSERT_TRUE(memory.read(state.gpr[4], &pushed, sizeof(pushed)));
+               EXPECT_EQ(pushed, kBase + 2) << "return address is the next instruction";
+             });
+}
