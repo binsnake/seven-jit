@@ -10,6 +10,12 @@
 #include "seven/handler_helpers.hpp"
 #include "seven_jit/block_compiler.hpp"
 
+// After the project headers, and with the macro guards: windows.h defines min/max as macros, which
+// collides with std::numeric_limits<seven::Float80>::min() in float80.hpp.
+#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
+#include <windows.h>
+
 // Differential tests for Phase 2's BlockCompiler: the compiled native path and the interpreter
 // must land on bit-identical CpuState for the same instructions and starting register values.
 // Correctness here rests on seven's ALU status flag bits matching real x86-64 EFLAGS bit
@@ -2510,4 +2516,37 @@ TEST(KuberaJit, PushfqIsAlsoNeverInlined) {
   const auto compiled = compiler.compile(instr_ptrs, dead_masks);
   ASSERT_TRUE(compiled.has_value());
   EXPECT_EQ(compiled->instructions_compiled(), 1u);
+}
+
+// asmjit maps its JIT pool RWX by default on Windows, which leaves one permanently writable and
+// executable region holding code the guest asked for. The compiler asks for a dual mapping instead,
+// so the writable alias sits at a different address and the page that actually runs is not
+// writable. Ask the OS rather than trusting the request went through.
+TEST(KuberaJit, CompiledCodeIsNotWritableThroughTheMappingItRunsFrom) {
+  const std::vector<std::uint8_t> bytes = {
+      0x01, 0xC8,  // add eax, ecx
+      0x29, 0xD8,  // sub eax, ebx
+  };
+  const auto instrs = decode_all(bytes);
+  ASSERT_EQ(instrs.size(), 2u);
+
+  std::vector<const iced_x86::Instruction*> instr_ptrs;
+  std::vector<std::uint64_t> dead_masks;
+  liveness_for(instrs, instr_ptrs, dead_masks);
+
+  seven_jit::BlockCompiler compiler;
+  const auto compiled = compiler.compile(instr_ptrs, dead_masks);
+  ASSERT_TRUE(compiled.has_value());
+  ASSERT_NE(compiled->entry_address(), nullptr);
+
+  MEMORY_BASIC_INFORMATION info{};
+  ASSERT_NE(VirtualQuery(compiled->entry_address(), &info, sizeof(info)), 0u);
+
+  constexpr DWORD kWritable = PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY;
+  if ((info.Protect & kWritable) != 0) {
+    GTEST_SKIP() << "dual mapping was refused in this environment (protect=0x" << std::hex << info.Protect
+                 << "), so the compiler fell back to asmjit's single RWX pool";
+  }
+  EXPECT_NE(info.Protect & (PAGE_EXECUTE | PAGE_EXECUTE_READ), 0u)
+      << "the block still has to be executable, protect=0x" << std::hex << info.Protect;
 }

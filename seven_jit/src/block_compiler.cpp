@@ -1038,7 +1038,31 @@ NTSYSAPI VOID NTAPI RtlDeleteGrowableFunctionTable(PVOID dynamic_table);
 // and a verified isolation test to start from, instead of re-deriving all three from scratch.
 class UnwindAwareJitRuntime {
  public:
-  UnwindAwareJitRuntime() = default;
+  // asmjit maps its JIT pool RWX by default and only switches to dual mapping where the OS
+  // forbids RWX outright, which Windows does not. That leaves one permanently writable and
+  // executable region for the life of the process, holding code whose shape (and baked-in
+  // immediates) the guest chose. Dual mapping puts the writable alias at a different address from
+  // the executable one, so nothing that manages to write can reach what runs.
+  //
+  // Probed rather than assumed: some hardening policies and endpoint products refuse an executable
+  // section mapping while still allowing RWX. Falling through to a failed add() would silently cost
+  // the JIT for the whole run, so ask once, here, before any block exists to be invalidated.
+  UnwindAwareJitRuntime() {
+    asmjit::JitAllocator::CreateParams dual{};
+    dual.options = asmjit::JitAllocatorOptions::kUseDualMapping;
+    rt_ = std::make_unique<asmjit::JitRuntime>(&dual);
+
+    asmjit::CodeHolder probe;
+    probe.init(rt_->environment());
+    asmjit::x86::Assembler probe_asm(&probe);
+    probe_asm.ret();
+    void* probe_fn = nullptr;
+    if (rt_->add(&probe_fn, &probe) != asmjit::Error::kOk || probe_fn == nullptr) {
+      rt_ = std::make_unique<asmjit::JitRuntime>();
+      return;
+    }
+    rt_->release(probe_fn);
+  }
 
   ~UnwindAwareJitRuntime() {
     // Every OS registration must be torn down BEFORE rt_'s own destructor (implicit, right after
@@ -1055,7 +1079,7 @@ class UnwindAwareJitRuntime {
   template <typename Func>
   asmjit::Error add(Func* dst, asmjit::CodeHolder* code) noexcept {
     Func fn = nullptr;
-    const asmjit::Error err = rt_.add(&fn, code);
+    const asmjit::Error err = rt_->add(&fn, code);
     if (kRegistrationEnabled && err == asmjit::Error::kOk && fn != nullptr) {
       register_unwind(reinterpret_cast<std::uintptr_t>(fn), code->code_size());
     }
@@ -1063,7 +1087,7 @@ class UnwindAwareJitRuntime {
     return err;
   }
 
-  [[nodiscard]] const asmjit::Environment& environment() const noexcept { return rt_.environment(); }
+  [[nodiscard]] const asmjit::Environment& environment() const noexcept { return rt_->environment(); }
 
  private:
   // See the class comment above -- correct in isolation, measurably worse for seven-fuzzer's --jit
@@ -1135,11 +1159,11 @@ class UnwindAwareJitRuntime {
     // pool -- a static/global variable's address has no such guarantee relative to wherever the JIT
     // heap ends up, and UnwindInfoAddress is only a 32-bit RVA.
     asmjit::CodeHolder uw_code;
-    uw_code.init(rt_.environment());
+    uw_code.init(rt_->environment());
     asmjit::x86::Assembler uw_a(&uw_code);
     uw_a.embed(kUnwindInfoBytes, sizeof(kUnwindInfoBytes));
     void* uw_ptr = nullptr;
-    if (rt_.add(&uw_ptr, &uw_code) != asmjit::Error::kOk || uw_ptr == nullptr) return;
+    if (rt_->add(&uw_ptr, &uw_code) != asmjit::Error::kOk || uw_ptr == nullptr) return;
 
     c.unwind_info_addr = reinterpret_cast<std::uintptr_t>(uw_ptr);
     c.range_base = (std::min)(c.unwind_info_addr, fn_addr);
@@ -1160,8 +1184,19 @@ class UnwindAwareJitRuntime {
     chunks_.push_back(std::move(c));
   }
 
+  // Dual mapping instead of asmjit's default. Without it the JIT arena is one RWX region for the
+  // life of the process, and its contents are shaped by whatever the guest asked to be compiled,
+  // immediates included. Dual mapping keeps the writable alias at a different address from the
+  // executable one, so nothing that gets a write can reach the code that runs. asmjit only turns
+  // this on by itself where the OS forbids RWX outright, which Windows does not.
+  static asmjit::JitAllocator::CreateParams jit_params() noexcept {
+    asmjit::JitAllocator::CreateParams params{};
+    params.options = asmjit::JitAllocatorOptions::kUseDualMapping;
+    return params;
+  }
+
   std::vector<Chunk> chunks_;
-  asmjit::JitRuntime rt_;
+  std::unique_ptr<asmjit::JitRuntime> rt_;
 };
 
 // A callout call bakes a pointer to its own Instruction copy directly into the compiled code as an

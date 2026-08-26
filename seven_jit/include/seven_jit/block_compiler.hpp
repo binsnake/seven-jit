@@ -69,6 +69,10 @@ class CompiledBlock {
         runtime_keepalive_(std::move(runtime_keepalive)) {}
 
   [[nodiscard]] bool valid() const noexcept { return entry_ != nullptr; }
+  // The executable mapping this block runs from. Exposed so a test can ask the OS what protection
+  // that page actually carries -- the compiler asks asmjit for a dual mapping so the writable alias
+  // lives somewhere else, and that is the sort of property worth checking rather than assuming.
+  [[nodiscard]] const void* entry_address() const noexcept { return reinterpret_cast<const void*>(entry_); }
   [[nodiscard]] std::size_t instructions_compiled() const noexcept { return instructions_compiled_; }
   // True if the last compiled instruction is a direct near JMP/Jcc/CALL/RET. When it is, and
   // run()'s RunResult reports full completion (no fault), the compiled code has already written
