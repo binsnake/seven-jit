@@ -1266,6 +1266,7 @@ std::optional<CompiledBlock> BlockCompiler::compile(std::span<const iced_x86::In
   const auto slot_size = static_cast<std::int32_t>(sizeof(JitTlbSlot));
   constexpr std::uint64_t kJitTlbMask = seven::Memory::kJitTlbSize - 1;
   constexpr std::uint8_t kWritePermBit = static_cast<std::uint8_t>(seven::MemoryPermission::write);
+  constexpr std::uint8_t kExecutePermBit = static_cast<std::uint8_t>(seven::MemoryPermission::execute);
 
   // Calls seven_jit_mem_read/write(memory_reg, mem_addr, &scratch_slot, width) on a miss. On
   // failure (AL==0), records `fault_index` and mem_addr as this call's return value /
@@ -1313,6 +1314,16 @@ std::optional<CompiledBlock> BlockCompiler::compile(std::span<const iced_x86::In
     const std::uint8_t required_perm = is_write ? kWritePermBit : seven::kMemoryPermissionAll;
     a.test(asmjit::x86::byte_ptr(asmjit::x86::r8, slot_perm_off), asmjit::imm(required_perm));
     a.j(asmjit::x86::CondCode::kZ, slow_path);
+
+    if (is_write) {
+      // Memory::write() bumps code_epoch_ (and the page's own entry->code_epoch) whenever the
+      // written page is also executable -- that's the only signal cache_entry_stale() has to
+      // invalidate a CompiledBlock after self-modifying code. This fast path stores straight into
+      // host_data and never calls write(), so an RWX page must always fall through to the slow-path
+      // trampoline instead, or a write here would silently never invalidate a stale cached block.
+      a.test(asmjit::x86::byte_ptr(asmjit::x86::r8, slot_perm_off), asmjit::imm(kExecutePermBit));
+      a.j(asmjit::x86::CondCode::kNZ, slow_path);
+    }
 
     a.mov(asmjit::x86::r10, asmjit::x86::qword_ptr(asmjit::x86::r8, slot_data_off));
     a.add(asmjit::x86::r10, asmjit::x86::rax);  // rax still holds the page offset from above

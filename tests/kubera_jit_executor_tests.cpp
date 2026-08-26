@@ -202,6 +202,102 @@ TEST(KuberaJitExecutor, InvalidatesCacheOnSelfModifyingWrite) {
   EXPECT_EQ(static_cast<std::uint32_t>(state.gpr[0]), 10u);
 }
 
+TEST(KuberaJitExecutor, SelfModifyingWriteViaCompiledCodeInvalidatesCache) {
+  // Same invalidation contract as InvalidatesCacheOnSelfModifyingWrite above, but the modifying
+  // write is itself executed as JIT-compiled guest code (through BlockCompiler's emit_mem_call),
+  // not injected via the test harness's own memory.write(). emit_mem_call has a fast path that
+  // stores straight into the cached jit_tlb host_data pointer once a page's slot is warm, entirely
+  // bypassing Memory::write() -- which is the only place code_epoch_ gets bumped for a write
+  // through an executable page. The first JIT write to a page always misses jit_tlb and takes the
+  // slow path (through Memory::write()), so a second JIT write to the SAME page is needed to reach
+  // the fast path and actually exercise this.
+  //
+  // Each interesting instruction lives alone at the start of its own page. With nothing else
+  // mapped nearby, the lifter fills the rest of its natural block with that page's zero bytes
+  // (decoded as "add [rax],al"), which reliably faults on whatever unmapped address happens to be
+  // in rax right after. A large max_instructions is passed so JitExecutor actually dispatches to
+  // the real compiled block (entry.block.run()) instead of falling back to the interpreter for
+  // being "too big for this call's budget" -- interpreter fallback would decode straight from
+  // memory itself and could never show a stale cached block being replayed. That immediate fault
+  // then cleanly caps every call at exactly one retired instruction, the same shape as
+  // MemoryFaultMidBlockMatchesInterpreterAddressRetiredCountAndRip above.
+  constexpr std::size_t kAmpleLimit = 64;
+  constexpr std::uint64_t kWarmupPage = kBase + 0x10000;
+  constexpr std::uint64_t kPatchPage = kBase + 0x20000;
+
+  seven::Memory memory{};
+  memory.map(kBase, 0x1000);
+  memory.map(kWarmupPage, 0x1000);
+  memory.map(kPatchPage, 0x1000);
+  const std::vector<std::uint8_t> add_ecx = {0x01, 0xC8};      // add eax, ecx (target, at kBase)
+  const std::vector<std::uint8_t> add_rbx_eax = {0x01, 0x03};  // add [rbx], eax (memory dest -- MOV
+                                                                // to memory isn't a JIT-compilable
+                                                                // opcode at all in this compiler)
+  ASSERT_TRUE(memory.write(kBase, add_ecx.data(), add_ecx.size()));
+  ASSERT_TRUE(memory.write(kWarmupPage, add_rbx_eax.data(), add_rbx_eax.size()));
+  ASSERT_TRUE(memory.write(kPatchPage, add_rbx_eax.data(), add_rbx_eax.size()));
+
+  seven_jit::JitExecutor jit_executor;
+
+  // Compile and run the target once: add eax, ecx. Faults on the trailing filler (rax=10 is
+  // unmapped), so only this one instruction retires -- its effect still commits.
+  seven::CpuState state = seed_state();
+  state.rip = kBase;
+  state.gpr[0] = 10;  // eax
+  state.gpr[1] = 1;   // ecx
+  auto result = jit_executor.run(state, memory, kAmpleLimit);
+  ASSERT_EQ(result.reason, seven::StopReason::page_fault);
+  EXPECT_EQ(result.retired, 1u);
+  EXPECT_EQ(static_cast<std::uint32_t>(state.gpr[0]), 11u);
+
+  // Warm-up write: a harmless JIT-compiled write elsewhere on kBase's own page. This is the first
+  // JIT write to this page, so it necessarily takes the slow path (jit_tlb has no entry for this
+  // page yet) and correctly bumps code_epoch, warming the jit_tlb slot for next time. rax=0 makes
+  // the trailing filler fault on the unmapped null page.
+  state.rip = kWarmupPage;
+  state.gpr[3] = kBase + 0x300;  // rbx: harmless scratch address, well away from any code
+  state.gpr[0] = 0;              // eax
+  result = jit_executor.run(state, memory, kAmpleLimit);
+  ASSERT_EQ(result.reason, seven::StopReason::page_fault);
+  EXPECT_EQ(result.retired, 1u);
+
+  // Re-run the target to consume that invalidation (page-granular, per
+  // SelfModifyingWriteOnUnrelatedPageDoesNotEvictCachedBlock below) before the actual patch, so the
+  // recompiled block's stored epoch is fully caught up going into the next step.
+  state.rip = kBase;
+  state.gpr[0] = 10;
+  state.gpr[1] = 1;
+  result = jit_executor.run(state, memory, kAmpleLimit);
+  ASSERT_EQ(result.reason, seven::StopReason::page_fault);
+  EXPECT_EQ(static_cast<std::uint32_t>(state.gpr[0]), 11u);
+  const auto compiles_before_patch = jit_executor.compile_count();
+
+  // The actual patch: a SECOND JIT-compiled write to kBase's page, from a different instruction on
+  // its own page (so it isn't lumped into the same compiled block as the warm-up write) -- this one
+  // hits the jit_tlb fast path. Adds 0x28 onto the target's first dword (little-endian 01 C8 00 00
+  // -> 29 C8 00 00), turning "add eax, ecx" (0x01,0xC8) into "sub eax, ecx" (0x29,0xC8). eax isn't
+  // the destination here, so it's still 0x28 for the trailing filler -- still unmapped.
+  state.rip = kPatchPage;
+  state.gpr[3] = kBase;  // rbx: the target instruction's own address
+  state.gpr[0] = 0x28;   // eax: 0x0000C801 + 0x28 == 0x0000C829
+  result = jit_executor.run(state, memory, kAmpleLimit);
+  ASSERT_EQ(result.reason, seven::StopReason::page_fault);
+  EXPECT_EQ(result.retired, 1u);
+
+  // The cached "add" block must not be replayed now that the underlying bytes say "sub".
+  state.rip = kBase;
+  state.gpr[0] = 10;
+  state.gpr[1] = 1;
+  result = jit_executor.run(state, memory, kAmpleLimit);
+  ASSERT_EQ(result.reason, seven::StopReason::page_fault);
+  EXPECT_EQ(static_cast<std::uint32_t>(state.gpr[0]), 9u)
+      << "JIT-compiled write to an executable page must invalidate cached code the same way a "
+         "host-side write does -- replaying stale \"add\" semantics after the bytes now say \"sub\" "
+         "means the fast-path store bypassed code_epoch invalidation";
+  EXPECT_GT(jit_executor.compile_count(), compiles_before_patch)
+      << "the patched block must have actually recompiled, not merely coincided with the old result";
+}
+
 TEST(KuberaJitExecutor, SelfModifyingWriteOnUnrelatedPageDoesNotEvictCachedBlock) {
   // SMC invalidation is page-granular (Memory::page_code_epoch()), not whole-cache-global -- a
   // write to some other executable page must not force this block to recompile. compile_count()
