@@ -210,6 +210,7 @@ add_executable(seven_tests
   tests/kubera_scalar_tests.cpp
   tests/kubera_simd_tests.cpp
   tests/kubera_liveness_tests.cpp
+  tests/kubera_memory_tests.cpp
   tests/kubera_jit_tests.cpp
   tests/kubera_jit_executor_tests.cpp
   tests/kubera_jit_fuzz_tests.cpp

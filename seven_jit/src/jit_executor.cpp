@@ -50,6 +50,15 @@ JitExecutor::CacheEntry JitExecutor::compile_at(std::uint64_t rip, seven::Memory
     }
   }
   if (usable == 0) {
+    // The shrink above stops at 8, so a block starting in the last few bytes of a page never got
+    // compiled at all when the next page was unmapped -- the interpreter fetches exactly this far
+    // for the same reason, and the guest gets a compiled block either way or neither.
+    const auto in_page = static_cast<std::size_t>(seven::Memory::kPageSize - (rip % seven::Memory::kPageSize));
+    if (in_page < 8 && memory.read(rip, buffer.data(), in_page, seven::MemoryAccessKind::instruction_fetch)) {
+      usable = in_page;
+    }
+  }
+  if (usable == 0) {
     stamp_pages();
     return entry;  // fetch failed -- instructions_covered stays 0, step() will surface the fault
   }
