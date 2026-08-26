@@ -41,6 +41,19 @@ JitExecutor::CacheEntry JitExecutor::compile_at(std::uint64_t rip, seven::Memory
     }
   };
 
+  // BlockCompiler's codegen is long-mode only from end to end: 64-bit register widths, _64 branch
+  // and push/pop Code values, no address-size prefix handling. It was never given a check for that,
+  // and decoding here at seven::decoder_bitness(mode) means the guest chooses the bitness itself --
+  // one far jmp/call/retf or sysexit/sysret sets state.mode. Most 32-bit forms decline on their own
+  // (a 32-bit memory base isn't a gpr64_index, PUSH/POP only claim the _64 forms), but the 16/32-bit
+  // LOOP/JECXZ/JRCXZ family passed every callout gate and got inlined, so a taken branch kept
+  // executing the instructions after it. Decline the whole span instead and let the interpreter,
+  // which handles every bitness, have it.
+  if (mode != seven::ExecutionMode::long64) {
+    stamp_pages();
+    return entry;
+  }
+
   std::array<std::uint8_t, 256> buffer{};
   std::size_t usable = 0;
   for (const std::size_t size : {std::size_t{256}, std::size_t{128}, std::size_t{64}, std::size_t{32}, std::size_t{16}, std::size_t{8}}) {

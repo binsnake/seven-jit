@@ -710,7 +710,8 @@ bool classify_branch(const iced_x86::Instruction& instr, DescribedBranch& out) {
       return true;
     }
     // Only the _64_ECX/_64_RCX (LOOP family) and _REL8_64 (JECXZ/JRCXZ) forms are reachable at
-    // all -- this compiler's decoder is always constructed at bitness 64 (see compile_at), and the
+    // all -- compile_at declines any mode but long64, so this compiler's decoder really is always
+    // constructed at bitness 64, which it was not when this comment was first written -- and the
     // 16/32-bit-suffixed Code values correspond to a 16- or 32-bit-mode DECODER, not an address-size
     // prefix within 64-bit mode, the exact same reason classify_branch already only matches Jcc's
     // _REL8_64/_REL32_64 variants above. ECX vs RCX (JECXZ vs JRCXZ, or the two LOOP suffixes) IS
@@ -900,12 +901,28 @@ bool terminates_outside_memory_fault(iced_x86::Code code) {
 // rip, which seven_jit_callout stores while still reporting success -- so the block would carry on
 // executing the instructions that followed, with rip already redirected to a target the guest
 // controls (IRET pops it straight off the guest stack). A block has to end at any of these.
+// The 16- and 32-bit LOOP/JECXZ/JRCXZ forms are here for the same reason. classify_branch claims
+// only the 64-bit ones, on the assumption that nothing else decodes in this compiler -- but the
+// guest picks the bitness itself with a far jmp/call/retf or sysexit/sysret, and compile_at is
+// long64-only now precisely so that assumption holds. Listing them anyway means the bridge can
+// never inline one even if some other path ever reaches this compiler at another bitness.
 [[nodiscard]] bool redirects_control_flow(iced_x86::Code code) noexcept {
   switch (code) {
     case iced_x86::Code::IRETW: case iced_x86::Code::IRETD: case iced_x86::Code::IRETQ:
     case iced_x86::Code::SYSENTER:
     case iced_x86::Code::SYSEXITD: case iced_x86::Code::SYSEXITQ:
     case iced_x86::Code::SYSRETD: case iced_x86::Code::SYSRETQ:
+    case iced_x86::Code::LOOP_REL8_16_CX: case iced_x86::Code::LOOP_REL8_32_CX:
+    case iced_x86::Code::LOOP_REL8_16_ECX: case iced_x86::Code::LOOP_REL8_32_ECX:
+    case iced_x86::Code::LOOP_REL8_16_RCX:
+    case iced_x86::Code::LOOPE_REL8_16_CX: case iced_x86::Code::LOOPE_REL8_32_CX:
+    case iced_x86::Code::LOOPE_REL8_16_ECX: case iced_x86::Code::LOOPE_REL8_32_ECX:
+    case iced_x86::Code::LOOPE_REL8_16_RCX:
+    case iced_x86::Code::LOOPNE_REL8_16_CX: case iced_x86::Code::LOOPNE_REL8_32_CX:
+    case iced_x86::Code::LOOPNE_REL8_16_ECX: case iced_x86::Code::LOOPNE_REL8_32_ECX:
+    case iced_x86::Code::LOOPNE_REL8_16_RCX:
+    case iced_x86::Code::JECXZ_REL8_16: case iced_x86::Code::JECXZ_REL8_32:
+    case iced_x86::Code::JRCXZ_REL8_16:
       return true;
     default:
       return false;

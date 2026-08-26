@@ -1077,6 +1077,52 @@ TEST(KuberaJitExecutor, CacheEntryIsNotReusedAcrossAnExecutionModeChange) {
   }
 }
 
+TEST(KuberaJitExecutor, ATakenLoopInThirtyTwoBitModeEndsTheBlock) {
+  // classify_branch claims the _64_ECX/_64_RCX and _REL8_64 forms of LOOP/JECXZ/JRCXZ, on the
+  // stated assumption that nothing else is reachable. But compile_at decodes at whatever bitness
+  // state.mode says, and a guest sets state.mode itself with a far jmp/call/retf or sysexit/sysret,
+  // so the 16- and 32-bit forms are reachable too. Those pass every callout gate -- the flow_control
+  // stub calls them NEXT, they have no memory operand so can_fault is false, and they aren't trap
+  // kind -- so the bridge inlined them. The handler set rip to the branch target and reported
+  // success, and the block carried on executing the instructions after the branch anyway.
+  const std::vector<std::uint8_t> bytes = {
+      0x01, 0xC8,  // add eax, ecx
+      0xE2, 0x02,  // loop +2  -> kBase + 6, taken while ecx stays nonzero
+      0x01, 0xC8,  // add eax, ecx   -- unreachable once the loop is taken
+      0xF4,        // hlt
+  };
+
+  const auto seed = [] {
+    seven::CpuState state{};
+    state.mode = seven::ExecutionMode::compat32;
+    state.rip = kBase;
+    state.rflags = 0x202;
+    state.gpr[0] = 0;  // eax
+    state.gpr[1] = 2;  // ecx: one decrement leaves it nonzero, so the branch is taken
+    return state;
+  };
+
+  seven::Memory jit_memory{};
+  jit_memory.map(kBase, 0x1000);
+  ASSERT_TRUE(jit_memory.write(kBase, bytes.data(), bytes.size()));
+  seven::CpuState jit_state = seed();
+  seven_jit::JitExecutor jit;
+  const auto jit_result = jit.run(jit_state, jit_memory, 4);
+
+  seven::Memory interp_memory{};
+  interp_memory.map(kBase, 0x1000);
+  ASSERT_TRUE(interp_memory.write(kBase, bytes.data(), bytes.size()));
+  seven::CpuState interp_state = seed();
+  seven::Executor interpreter{};
+  const auto interp_result = interpreter.run(interp_state, interp_memory, 4);
+
+  EXPECT_EQ(interp_state.gpr[0], 2u) << "sanity: the skipped add must not have run";
+  EXPECT_EQ(jit_result.reason, interp_result.reason);
+  EXPECT_EQ(jit_state.rip, interp_state.rip);
+  EXPECT_EQ(jit_state.gpr[0], interp_state.gpr[0]) << "eax: an instruction past a taken loop ran";
+  EXPECT_EQ(jit_state.gpr[1], interp_state.gpr[1]) << "ecx";
+}
+
 TEST(KuberaJitExecutor, SelfModifyingCodeRecyclesInsteadOfGrowingForever) {
   // A guest that rewrites the block it is about to run recompiles the same address every pass, and
   // individual compiled functions are never released (see block_compiler.cpp's RuntimeKeepalive
