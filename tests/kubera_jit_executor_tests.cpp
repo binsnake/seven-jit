@@ -1113,6 +1113,38 @@ TEST(KuberaJitExecutor, SelfModifyingCodeRecyclesInsteadOfGrowingForever) {
   EXPECT_LE(jit.cache_size(), 2u) << "a recycle drops every entry, so the cache never accumulates";
 }
 
+TEST(KuberaJitExecutor, TheRecycleBoundCountsEveryBlockTheCompilerActuallyEmitted) {
+  // compile_at runs the compiler twice for a span it can cover completely: once to find out how
+  // much compiles with no flags elided, then again with the liveness masks applied. Both emit real
+  // executable memory that lives until the next recycle, so counting compile requests rather than
+  // emitted blocks let a guest hold twice the executable memory the threshold names.
+  seven_jit::JitExecutor jit;
+  seven::CpuState state{};
+  seven::Memory memory{};
+  state.mode = seven::ExecutionMode::long64;
+  state.rip = kBase;
+  state.rflags = 0x202;
+  memory.map(kBase, 0x1000, seven::kMemoryPermissionAll);
+
+  jit.set_recycle_threshold(2);
+
+  // 128 x `add rax, 1`, which the lifter takes 32 at a time -- four fully covered spans at four
+  // distinct addresses, so every one of them is a fresh compile.
+  std::vector<std::uint8_t> code;
+  for (int i = 0; i < 128; ++i) {
+    for (const std::uint8_t byte : {0x48, 0x83, 0xC0, 0x01}) code.push_back(byte);
+  }
+  ASSERT_TRUE(memory.write(kBase, code.data(), code.size()));
+
+  const auto result = jit.run(state, memory, 128);
+  ASSERT_EQ(result.reason, seven::StopReason::execution_limit);
+  EXPECT_EQ(state.gpr[0], 128u);
+
+  // Two blocks per compile against a threshold of two means every compile after the first has to be
+  // preceded by a recycle. Counting requests instead gave one recycle across the same four.
+  EXPECT_EQ(jit.auto_recycle_count(), 3u);
+}
+
 TEST(JitExecutor, ReusingOneJitAcrossTwoMemoriesDoesNotReuseTheirBlocks) {
   // A cached block is judged fresh by comparing its recorded page epochs against the Memory it is
   // handed, and those counters are per-Memory and all start near zero. Handed a second Memory, an

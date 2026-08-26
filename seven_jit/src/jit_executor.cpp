@@ -215,7 +215,7 @@ seven::ExecutionResult JitExecutor::run(seven::CpuState& state, seven::Memory& m
     // here rather than between run() calls is what makes the bound hold against a guest that never
     // leaves a single run() -- a self-modifying loop recompiles forever without the cache ever
     // growing, so cache_.size() never notices while executable memory keeps climbing.
-    if (recycle_threshold_ != 0 && compiles_since_recycle_ >= recycle_threshold_) {
+    if (recycle_threshold_ != 0 && compiler_.blocks_emitted() >= recycle_threshold_) {
       hint_source = nullptr;  // points into cache_, which recycle() is about to clear
       recycle();
       ++auto_recycles_;
@@ -241,7 +241,6 @@ seven::ExecutionResult JitExecutor::run(seven::CpuState& state, seven::Memory& m
       auto it = cache_.find(rip);
       if (it == cache_.end() || cache_entry_stale(it->second, memory, state.mode)) {
         ++compile_count_;
-        ++compiles_since_recycle_;
         it = cache_.insert_or_assign(rip, compile_at(rip, memory, state.mode)).first;
       }
       entry_ptr = &it->second;

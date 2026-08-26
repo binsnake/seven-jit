@@ -1183,12 +1183,15 @@ struct RuntimeKeepalive {
 
 struct BlockCompiler::Impl {
   std::shared_ptr<UnwindAwareJitRuntime> rt = std::make_shared<UnwindAwareJitRuntime>();
+  std::size_t blocks_emitted = 0;
 };
 
 BlockCompiler::BlockCompiler() : impl_(std::make_unique<Impl>()) {}
 BlockCompiler::~BlockCompiler() = default;
 
 void BlockCompiler::reset() { impl_ = std::make_unique<Impl>(); }
+
+std::size_t BlockCompiler::blocks_emitted() const noexcept { return impl_->blocks_emitted; }
 
 std::optional<CompiledBlock> BlockCompiler::compile(std::span<const iced_x86::Instruction* const> instrs,
                                                       std::span<const std::uint64_t> dead_flags_masks) {
@@ -2131,6 +2134,7 @@ std::optional<CompiledBlock> BlockCompiler::compile(std::span<const iced_x86::In
   const asmjit::Error err = impl_->rt->add(&fn, &code);
   if (err != asmjit::kErrorOk || fn == nullptr) return std::nullopt;
 
+  ++impl_->blocks_emitted;
   auto keepalive = std::make_shared<RuntimeKeepalive>();
   keepalive->rt = impl_->rt;
   keepalive->callout_instrs = std::move(callout_instrs);

@@ -89,15 +89,17 @@ class JitExecutor {
   void recycle() {
     cache_.clear();
     compiler_.reset();
-    compiles_since_recycle_ = 0;
   }
 
-  // How many compiles run() may accumulate before recycling on its own. A guest that rewrites its
-  // own code in a loop recompiles the same address forever, and every one of those compiles keeps
-  // its executable memory for the JitRuntime's whole lifetime (releasing them individually is
+  // How many emitted blocks run() may accumulate before recycling on its own. A guest that rewrites
+  // its own code in a loop recompiles the same address forever, and every one of those compiles
+  // keeps its executable memory for the JitRuntime's whole lifetime (releasing them individually is
   // disabled -- see block_compiler.cpp's RuntimeKeepalive comment), so without a policy here that
   // growth is unbounded and entirely guest-driven. Recycling costs recompilation, never
   // correctness. 0 disables it, which only makes sense if the caller bounds the leak another way.
+  // Counted against BlockCompiler::blocks_emitted rather than against compile_at() calls: compiling
+  // a fully covered span runs the compiler twice (a probe with no flags elided, then the real one),
+  // so counting requests let through twice the executable memory the threshold names.
   void set_recycle_threshold(std::size_t compiles) noexcept { recycle_threshold_ = compiles; }
   [[nodiscard]] std::size_t recycle_threshold() const noexcept { return recycle_threshold_; }
   // Number of automatic recycles run() has performed -- diagnostics/tests only.
@@ -187,7 +189,6 @@ class JitExecutor {
   // quickly and bounds its own executable-memory growth.
   static constexpr std::size_t kDefaultRecycleThreshold = 65536;
   std::size_t recycle_threshold_ = kDefaultRecycleThreshold;
-  std::size_t compiles_since_recycle_ = 0;
   std::size_t auto_recycles_ = 0;
   // Which Memory the block cache was compiled from -- see run(). 0 is never a real instance id.
   std::uint64_t cache_memory_instance_ = 0;

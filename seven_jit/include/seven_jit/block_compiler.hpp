@@ -158,6 +158,12 @@ class BlockCompiler {
   [[nodiscard]] std::optional<CompiledBlock> compile(std::span<const iced_x86::Instruction* const> instrs,
                                                        std::span<const std::uint64_t> dead_flags_masks);
 
+  // Blocks this compiler has emitted since the last reset(), which is the same thing as how many
+  // separate allocations the current JitRuntime is holding. A caller bounding executable-memory
+  // growth wants this rather than its own count of compile requests: one request can (and on the
+  // full-span path does) end up calling compile() more than once.
+  [[nodiscard]] std::size_t blocks_emitted() const noexcept;
+
  private:
   struct Impl;
   std::unique_ptr<Impl> impl_;
