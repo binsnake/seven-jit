@@ -99,6 +99,12 @@ class JitExecutor {
     std::array<std::pair<std::uint64_t, std::uint64_t>, kMaxPages> page_epochs{};
     std::size_t page_epoch_count = 0;
 
+    // The bitness the span was decoded at. The cache is keyed on rip alone, and the same bytes
+    // decode to different instructions at different bitness, so an entry compiled in one mode
+    // must not be reused in another -- nothing about the guest's memory changed, so the page
+    // epochs above cannot notice on their own.
+    seven::ExecutionMode mode = seven::ExecutionMode::long64;
+
     std::size_t byte_length = 0;
     // 0 means "known uncompilable at this generation" -- skip straight to the interpreter without
     // re-attempting compilation until the generation changes (e.g. self-modifying code rewrites
@@ -153,7 +159,8 @@ class JitExecutor {
   };
 
   [[nodiscard]] CacheEntry compile_at(std::uint64_t rip, seven::Memory& memory, seven::ExecutionMode mode);
-  [[nodiscard]] static bool cache_entry_stale(const CacheEntry& entry, const seven::Memory& memory) noexcept;
+  [[nodiscard]] static bool cache_entry_stale(const CacheEntry& entry, const seven::Memory& memory,
+                                              seven::ExecutionMode mode) noexcept;
 
   seven::Executor interpreter_;
   BlockCompiler compiler_;

@@ -21,6 +21,7 @@ JitExecutor::JitExecutor() = default;
 JitExecutor::CacheEntry JitExecutor::compile_at(std::uint64_t rip, seven::Memory& memory,
                                                  seven::ExecutionMode mode) {
   CacheEntry entry;
+  entry.mode = mode;
 
   // Stamps entry.page_epochs from whatever entry.byte_length ended up being (0 if we never got
   // past fetch/decode/probe -- still stamp rip's own page then, so a later write there triggers a
@@ -28,7 +29,12 @@ JitExecutor::CacheEntry JitExecutor::compile_at(std::uint64_t rip, seven::Memory
   const auto stamp_pages = [&] {
     const auto span = entry.byte_length != 0 ? entry.byte_length : std::size_t{1};
     const auto first_page = rip / seven::Memory::kPageSize;
-    const auto last_page = (rip + span - 1) / seven::Memory::kPageSize;
+    // rip + span - 1 wraps for a block sitting in the last few bytes of the address space, which
+    // used to leave last_page below first_page so the loop stamped nothing at all -- and an entry
+    // with no page epochs is never judged stale by anything, ever.
+    const auto last_byte = rip + (span - 1);
+    const auto last_page = last_byte < rip ? ~std::uint64_t{0} / seven::Memory::kPageSize
+                                            : last_byte / seven::Memory::kPageSize;
     entry.page_epoch_count = 0;
     for (auto page = first_page; page <= last_page && entry.page_epoch_count < CacheEntry::kMaxPages; ++page) {
       entry.page_epochs[entry.page_epoch_count++] = {page, memory.page_code_epoch(page)};
@@ -137,7 +143,11 @@ JitExecutor::CacheEntry JitExecutor::compile_at(std::uint64_t rip, seven::Memory
   return entry;
 }
 
-bool JitExecutor::cache_entry_stale(const CacheEntry& entry, const seven::Memory& memory) noexcept {
+bool JitExecutor::cache_entry_stale(const CacheEntry& entry, const seven::Memory& memory,
+                                     seven::ExecutionMode mode) noexcept {
+  if (entry.mode != mode) {
+    return true;
+  }
   for (std::size_t i = 0; i < entry.page_epoch_count; ++i) {
     const auto [page_index, epoch_at_compile] = entry.page_epochs[i];
     if (memory.page_code_epoch(page_index) != epoch_at_compile) {
@@ -189,7 +199,7 @@ seven::ExecutionResult JitExecutor::run(seven::CpuState& state, seven::Memory& m
     if (hint_source != nullptr) {
       for (auto& hint : hint_source->successor_hints) {
         if (!hint.valid || hint.rip != rip) continue;
-        if (cache_entry_stale(*hint.entry, memory)) {
+        if (cache_entry_stale(*hint.entry, memory, state.mode)) {
           hint.valid = false;  // frees this slot for record_successor to reuse below
           continue;
         }
@@ -201,7 +211,7 @@ seven::ExecutionResult JitExecutor::run(seven::CpuState& state, seven::Memory& m
 
     if (entry_ptr == nullptr) {
       auto it = cache_.find(rip);
-      if (it == cache_.end() || cache_entry_stale(it->second, memory)) {
+      if (it == cache_.end() || cache_entry_stale(it->second, memory, state.mode)) {
         ++compile_count_;
         it = cache_.insert_or_assign(rip, compile_at(rip, memory, state.mode)).first;
       }

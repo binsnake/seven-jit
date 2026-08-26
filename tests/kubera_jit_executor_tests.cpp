@@ -1042,3 +1042,37 @@ TEST(KuberaJitExecutor, DivideErrorInsideABlockMatchesTheInterpreter) {
   EXPECT_EQ(jit_result.reason, interp_result.reason);
   EXPECT_EQ(jit_state.rip, interp_state.rip) << "rip must be left at the faulting instruction either way";
 }
+
+TEST(KuberaJitExecutor, CacheEntryIsNotReusedAcrossAnExecutionModeChange) {
+  // The cache is keyed on rip alone and staleness is page-epoch based, so nothing about switching
+  // bitness at the same address changed anything the entry looked at. These bytes decode to
+  // different instructions in 64-bit and 32-bit mode, so reusing the entry ran the wrong ones.
+  const std::vector<std::uint8_t> bytes = {
+      0x48, 0x01, 0xC8,  // 64-bit: add rax, rcx     32-bit: dec eax / add eax, ecx
+  };
+
+  seven::Memory memory{};
+  memory.map(kBase, 0x1000);
+  ASSERT_TRUE(memory.write(kBase, bytes.data(), bytes.size()));
+
+  seven_jit::JitExecutor jit;
+  seven::CpuState long_state = seed_state();
+  (void)jit.run(long_state, memory, 1);
+
+  seven::CpuState compat_state = seed_state();
+  compat_state.mode = seven::ExecutionMode::compat32;
+  (void)jit.run(compat_state, memory, 1);
+
+  seven::Memory interp_memory{};
+  interp_memory.map(kBase, 0x1000);
+  ASSERT_TRUE(interp_memory.write(kBase, bytes.data(), bytes.size()));
+  seven::CpuState interp_state = seed_state();
+  interp_state.mode = seven::ExecutionMode::compat32;
+  seven::Executor interpreter{};
+  (void)interpreter.run(interp_state, interp_memory, 1);
+
+  EXPECT_EQ(compat_state.rip, interp_state.rip) << "the 32-bit run must not reuse the 64-bit block";
+  for (std::size_t i = 0; i < 8; ++i) {
+    EXPECT_EQ(compat_state.gpr[i], interp_state.gpr[i]) << "gpr[" << i << "]";
+  }
+}
