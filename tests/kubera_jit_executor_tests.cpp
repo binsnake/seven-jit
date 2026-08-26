@@ -1337,3 +1337,39 @@ TEST(KuberaJitExecutor, AnMmioCallbackReenteringRunCannotRecycleTheBlockItIsInsi
   EXPECT_EQ(recycles_seen_during_block, 0u)
       << "a recycle ran while a compiled block was still on the stack";
 }
+
+TEST(KuberaJitExecutor, ContextSyncCallbacksKeepTheJitOutOfTheFastPath) {
+  // set_context_read_callback/set_context_write_callback are per-instruction machinery: step_impl
+  // pulls state in before the handler and pushes it back out after. examples/live_context_windows.hpp
+  // uses them to mirror a real suspended thread's registers, so the emulator operates on live state.
+  //
+  // jit_bypass_eligible is supposed to answer "is it safe to run a span without going through
+  // step() at all", but it only asked about hooks, the trap flag and DR7. A compiled block therefore
+  // ran against a CpuState nobody had refreshed and threw away every register write it made, and the
+  // whole live-context bridge quietly did nothing for as long as the block lasted.
+  seven::Memory memory{};
+  memory.map(kBase, 0x1000);
+  // add rax, rcx ; add rax, rcx ; hlt -- two instructions the compiler covers, then a block end.
+  const auto code = seven::parse_hex_bytes("48 01 C8 48 01 C8 F4");
+  ASSERT_TRUE(memory.write(kBase, code.data(), code.size()));
+
+  seven_jit::JitExecutor jit;
+  int read_calls = 0;
+  jit.interpreter().set_context_read_callback([&](seven::CpuState& s) {
+    ++read_calls;
+    s.gpr[0] = 100;  // the "real" rax, re-read before every instruction
+    return true;
+  });
+
+  seven::CpuState state{};
+  state.mode = seven::ExecutionMode::long64;
+  state.rip = kBase;
+  state.rflags = 0x202;
+  state.gpr[0] = 0;
+  state.gpr[1] = 5;  // rcx
+
+  (void)jit.run(state, memory, 2);
+
+  EXPECT_EQ(read_calls, 2) << "the sync callback has to run once per instruction";
+  EXPECT_EQ(state.gpr[0], 105u) << "each instruction must start from the freshly synced rax";
+}
