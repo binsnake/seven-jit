@@ -1,5 +1,6 @@
 #include <cstdint>
 #include <cstring>
+#include <type_traits>
 #include <vector>
 
 #include <intrin.h>
@@ -1372,4 +1373,65 @@ TEST(KuberaJitExecutor, ContextSyncCallbacksKeepTheJitOutOfTheFastPath) {
 
   EXPECT_EQ(read_calls, 2) << "the sync callback has to run once per instruction";
   EXPECT_EQ(state.gpr[0], 105u) << "each instruction must start from the freshly synced rax";
+}
+
+// CacheEntry::successor_hints holds raw CacheEntry* into cache_. Copying or moving a JitExecutor
+// would carry those pointers into a second map while they still name the first one's entries, so
+// the block-chaining fast path would run the wrong executor's compiled code and dangle as soon as
+// the original went away. Nothing declares that today -- it falls out of BlockCompiler deleting its
+// copy constructor, which also suppresses its implicit move. That is load-bearing rather than
+// incidental, so if someone gives BlockCompiler a move constructor this should fail and say why.
+static_assert(!std::is_copy_constructible_v<seven_jit::JitExecutor>,
+              "JitExecutor must stay non-copyable: successor_hints would point into the source's cache");
+static_assert(!std::is_move_constructible_v<seven_jit::JitExecutor>,
+              "JitExecutor must stay non-movable: successor_hints would point into the source's cache");
+static_assert(!std::is_copy_assignable_v<seven_jit::JitExecutor>, "same reason");
+static_assert(!std::is_move_assignable_v<seven_jit::JitExecutor>, "same reason");
+
+TEST(KuberaJitExecutor, AnExplicitRecycleFromInsideABlockIsDeferredNotHonouredImmediately) {
+  // recycle() is public, and its precondition is that no compiled block is on the call stack. A
+  // host device model calling it from an MMIO callback breaks that the same way run()'s automatic
+  // recycle did through re-entrancy: it frees the executable memory the block making the call is
+  // about to return into. It is deferred to the top of the dispatch loop instead, which is the one
+  // point where nothing from the runtime is executing.
+  constexpr std::uint64_t kMmio = 0x9000;
+
+  seven::Memory memory{};
+  memory.map(kBase, 0x1000);
+  memory.map(kStackTop - 0x1000, 0x2000);
+  const auto code = seven::parse_hex_bytes("48 03 03 F4");  // add rax, [rbx] ; hlt
+  ASSERT_TRUE(memory.write(kBase, code.data(), code.size()));
+
+  seven_jit::JitExecutor jit;
+  bool recycled_from_callback = false;
+
+  const auto id = memory.map_mmio(
+      kMmio, 0x1000,
+      [&](std::uint64_t, void* dst, std::size_t size) {
+        std::memset(dst, 0, size);
+        if (!recycled_from_callback) {
+          recycled_from_callback = true;
+          jit.recycle();
+          // The block that is mid-execution has to still be intact when this returns.
+          EXPECT_NE(jit.cache_size(), 0u) << "the recycle must not have taken effect yet";
+        }
+        return true;
+      },
+      [](std::uint64_t, const void*, std::size_t) { return true; });
+  ASSERT_NE(id, 0u);
+
+  seven::CpuState state{};
+  state.mode = seven::ExecutionMode::long64;
+  state.rip = kBase;
+  state.rflags = 0x202;
+  state.gpr[0] = 7;
+  state.gpr[3] = kMmio;
+  state.gpr[4] = kStackTop - 0x800;
+
+  const auto result = jit.run(state, memory, 2);
+
+  ASSERT_TRUE(recycled_from_callback);
+  EXPECT_EQ(result.reason, seven::StopReason::halted);
+  EXPECT_EQ(state.gpr[0], 7u) << "the MMIO read returned zero, so rax is unchanged";
+  EXPECT_GE(jit.auto_recycle_count(), 1u) << "the deferred recycle still has to happen, just later";
 }

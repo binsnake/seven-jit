@@ -87,8 +87,16 @@ class JitExecutor {
   // top of run()'s own dispatch loop, where the previous iteration's block has already returned and
   // the next has not been entered. run()'s automatic recycle relies on exactly that.
   void recycle() {
-    cache_.clear();
-    compiler_.reset();
+    // Deferred rather than refused when a run() frame is live: the precondition below is real, and
+    // a host device model that calls this from an MMIO callback would otherwise free the executable
+    // memory the compiled block making that call is going to return into. run()'s own automatic
+    // recycle used to have exactly that bug via re-entrancy. The outermost dispatch loop picks the
+    // pending flag up at the one point where nothing is executing.
+    if (run_depth_ != 0) {
+      recycle_pending_ = true;
+      return;
+    }
+    recycle_now();
   }
 
   // How many emitted blocks run() may accumulate before recycling on its own. A guest that rewrites
@@ -193,6 +201,15 @@ class JitExecutor {
   // How many run() frames are on the stack. Only ever above one when a host callback invoked from
   // inside a compiled block calls back in -- see run().
   std::size_t run_depth_ = 0;
+  bool recycle_pending_ = false;
+  // The actual reclamation. run()'s dispatch loop calls this directly because the top of that loop
+  // IS the safe point -- the public recycle() above cannot tell a caller sitting there apart from a
+  // device callback several frames inside a compiled block, so it defers whenever run() is live.
+  void recycle_now() {
+    cache_.clear();
+    compiler_.reset();
+    recycle_pending_ = false;
+  }
   // Which Memory the block cache was compiled from -- see run(). 0 is never a real instance id.
   std::uint64_t cache_memory_instance_ = 0;
 };
