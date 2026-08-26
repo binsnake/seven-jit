@@ -2425,3 +2425,43 @@ TEST(KuberaJit, ClFormMaskedCountZeroStillCompilesAndMatchesInterpreter) {
   }
   EXPECT_EQ(jit_state.rflags & kAluStatusFlagsMask, interp_state.rflags & kAluStatusFlagsMask);
 }
+
+TEST(KuberaJit, ControlFlowRedirectingInstructionsAreNotInlinedAsCallouts) {
+  // classify_callout gates control flow on InstructionExtensions::flow_control(), a hand-rolled
+  // stub that only knows Jcc/JMP/CALL/RET/INT3. LOOP and JCXZ/JECXZ/JRCXZ also report NEXT through
+  // it, but classify_branch claims those first, so they end a block correctly. IRET and the
+  // fast-syscall returns have no branch codegen at all, so they fell through to the callout bridge:
+  // not trap-kind (only SYSCALL is), no OpKind::MEMORY operand so can_fault said false, and not in
+  // terminates_outside_memory_fault either. Their handlers set ctx.control_flow_taken and rewrite
+  // rip, and seven_jit_callout honours that and still reports success -- so the compiled block went
+  // on executing the instructions after them with rip already pointing somewhere else, at a target
+  // the guest controls (IRET pops it off the stack).
+  struct Case { const char* name; std::vector<std::uint8_t> tail; };
+  const Case cases[] = {
+      {"iretq", {0x48, 0xCF}},
+      {"iretd", {0xCF}},
+      {"sysenter", {0x0F, 0x34}},
+      {"sysexitd", {0x0F, 0x35}},
+      {"sysretd", {0x0F, 0x07}},
+  };
+
+  for (const auto& c : cases) {
+    std::vector<std::uint8_t> bytes = {0x01, 0xC8};  // add eax, ecx -- compiles natively
+    bytes.insert(bytes.end(), c.tail.begin(), c.tail.end());
+    bytes.push_back(0x01);  // add eax, ecx again, so "kept going" is observable
+    bytes.push_back(0xC8);
+
+    const auto instrs = decode_all(bytes);
+    ASSERT_EQ(instrs.size(), 3u) << c.name;
+
+    std::vector<const iced_x86::Instruction*> instr_ptrs;
+    std::vector<std::uint64_t> dead_masks;
+    liveness_for(instrs, instr_ptrs, dead_masks);
+
+    seven_jit::BlockCompiler compiler;
+    const auto compiled = compiler.compile(instr_ptrs, dead_masks);
+    ASSERT_TRUE(compiled.has_value()) << c.name;
+    EXPECT_EQ(compiled->instructions_compiled(), 1u)
+        << c.name << " must stop the block, not be inlined with the instruction after it";
+  }
+}

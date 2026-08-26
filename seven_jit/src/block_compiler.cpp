@@ -882,8 +882,30 @@ bool terminates_outside_memory_fault(iced_x86::Code code) {
 // anything that might fault before its "cover" runs -- an instruction this bridge routes through
 // dispatch_handler() is no different from one BlockCompiler compiles directly, so it needs the
 // exact same treatment, not a separately-maintained guess.
+// flow_control() above is a hand-rolled stub (see instruction_info.cpp) that only recognizes
+// Jcc/JMP/CALL/RET/INT3. LOOP and JCXZ/JECXZ/JRCXZ report NEXT through it too, but classify_branch
+// runs first and claims those, so they end a block correctly. IRET and the fast-syscall returns
+// have no branch codegen here at all, so they reached the callout bridge instead: none is
+// trap-kind (only SYSCALL is), none carries an OpKind::MEMORY operand so can_fault() is false, and
+// none is in terminates_outside_memory_fault. Their handlers set ctx.control_flow_taken and rewrite
+// rip, which seven_jit_callout stores while still reporting success -- so the block would carry on
+// executing the instructions that followed, with rip already redirected to a target the guest
+// controls (IRET pops it straight off the guest stack). A block has to end at any of these.
+[[nodiscard]] bool redirects_control_flow(iced_x86::Code code) noexcept {
+  switch (code) {
+    case iced_x86::Code::IRETW: case iced_x86::Code::IRETD: case iced_x86::Code::IRETQ:
+    case iced_x86::Code::SYSENTER:
+    case iced_x86::Code::SYSEXITD: case iced_x86::Code::SYSEXITQ:
+    case iced_x86::Code::SYSRETD: case iced_x86::Code::SYSRETQ:
+      return true;
+    default:
+      return false;
+  }
+}
+
 bool classify_callout(const iced_x86::Instruction& instr) {
   if (iced_x86::InstructionExtensions::flow_control(instr) != iced_x86::FlowControl::NEXT) return false;
+  if (redirects_control_flow(instr.code())) return false;
   if (seven::Executor::is_trap_instruction(instr.code())) return false;
   if (touches_mmx_register(instr)) return false;
   if (!seven::Executor::simd_profile_allows(instr)) return false;
