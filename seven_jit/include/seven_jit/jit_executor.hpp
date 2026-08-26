@@ -190,6 +190,9 @@ class JitExecutor {
   static constexpr std::size_t kDefaultRecycleThreshold = 65536;
   std::size_t recycle_threshold_ = kDefaultRecycleThreshold;
   std::size_t auto_recycles_ = 0;
+  // How many run() frames are on the stack. Only ever above one when a host callback invoked from
+  // inside a compiled block calls back in -- see run().
+  std::size_t run_depth_ = 0;
   // Which Memory the block cache was compiled from -- see run(). 0 is never a real instance id.
   std::uint64_t cache_memory_instance_ = 0;
 };

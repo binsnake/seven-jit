@@ -1,4 +1,5 @@
 #include <cstdint>
+#include <cstring>
 #include <vector>
 
 #include <intrin.h>
@@ -1270,4 +1271,69 @@ TEST(JitExecutor, ReusingOneJitAcrossTwoMemoriesDoesNotReuseTheirBlocks) {
   state.gpr[0] = 100;
   ASSERT_EQ(jit.run(state, second, 8).reason, seven::StopReason::halted);
   EXPECT_EQ(state.gpr[0], 95u) << "the second memory ran the first memory's compiled block";
+}
+
+TEST(KuberaJitExecutor, AnMmioCallbackReenteringRunCannotRecycleTheBlockItIsInside) {
+  // recycle() frees the JitRuntime every compiled block's executable memory lives in, and its
+  // documented precondition is that no block from this executor is anywhere on the call stack.
+  // run()'s automatic recycle satisfies that by only firing at the top of its own dispatch loop --
+  // which holds for one level and breaks the moment run() is re-entered.
+  //
+  // It is re-entrant here because jit_bypass_eligible gates on Memory::has_access_hooks(), and that
+  // flag counts access hooks only. MMIO regions and passthroughs are not access hooks, so the JIT
+  // runs compiled blocks in exactly the configurations where a host callback fires mid-block. A
+  // compiled memory operand aimed at an MMIO address reaches on_read from inside the block, and if
+  // that callback calls back into run(), the nested dispatch loop frees the executable memory the
+  // outer frame is going to return into.
+  constexpr std::uint64_t kMmio = 0x9000;
+
+  seven::Memory memory{};
+  memory.map(kBase, 0x1000);
+  memory.map(kStackTop - 0x1000, 0x2000);
+
+  // add rax, [rbx] ; hlt -- the hlt bounds the block, the add is what reaches MMIO.
+  const auto code = seven::parse_hex_bytes("48 03 03 F4");
+  ASSERT_TRUE(memory.write(kBase, code.data(), code.size()));
+
+  seven_jit::JitExecutor jit;
+  jit.set_recycle_threshold(1);  // so the nested dispatch loop trips it on its very first iteration
+
+  seven::CpuState nested_state{};
+  nested_state.mode = seven::ExecutionMode::long64;
+  nested_state.rip = kBase;
+  nested_state.rflags = 0x202;
+  nested_state.gpr[4] = kStackTop - 0x100;
+
+  bool reentered = false;
+  std::size_t recycles_seen_during_block = 0;
+
+  const auto id = memory.map_mmio(
+      kMmio, 0x1000,
+      [&](std::uint64_t, void* dst, std::size_t size) {
+        std::memset(dst, 0, size);
+        if (!reentered) {
+          reentered = true;
+          // A host device model calling back into the guest -- the whole point of an MMIO hook.
+          nested_state.rip = kBase;
+          (void)jit.run(nested_state, memory, 1);
+          recycles_seen_during_block = jit.auto_recycle_count();
+        }
+        return true;
+      },
+      [](std::uint64_t, const void*, std::size_t) { return true; });
+  ASSERT_NE(id, 0u);
+
+  seven::CpuState state{};
+  state.mode = seven::ExecutionMode::long64;
+  state.rip = kBase;
+  state.rflags = 0x202;
+  state.gpr[0] = 7;      // rax
+  state.gpr[3] = kMmio;  // rbx
+  state.gpr[4] = kStackTop - 0x800;
+
+  (void)jit.run(state, memory, 2);
+
+  ASSERT_TRUE(reentered) << "the MMIO read has to have come from inside a compiled block";
+  EXPECT_EQ(recycles_seen_during_block, 0u)
+      << "a recycle ran while a compiled block was still on the stack";
 }

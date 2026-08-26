@@ -181,7 +181,28 @@ bool JitExecutor::cache_entry_stale(const CacheEntry& entry, const seven::Memory
 
 seven::ExecutionResult JitExecutor::run(seven::CpuState& state, seven::Memory& memory, std::size_t max_instructions) {
   std::size_t retired = 0;
-  if (cache_memory_instance_ != memory.instance_id()) {
+  ++run_depth_;
+  const struct DepthGuard {
+    std::size_t& depth;
+    ~DepthGuard() { --depth; }
+  } depth_guard{run_depth_};
+  // A compiled block can call out to a host callback -- an MMIO device model, a passthrough -- and
+  // that callback is free to run guest code of its own by calling back in here. Neither of those is
+  // an access hook, so jit_bypass_eligible (which only asks Memory::has_access_hooks) lets compiled
+  // blocks run in exactly the configurations where it can happen.
+  //
+  // Everything this loop does to cache_ assumes it is the only frame doing so. recycle() is the
+  // sharp one: it frees the JitRuntime that every compiled block's executable memory lives in, and
+  // is only safe because it fires at the top of this loop where no block is executing. Re-entered,
+  // that stops being true, and the nested call happily freed the memory the outer frame was about
+  // to return into -- an access violation, reproduced in kubera_jit_executor_tests.cpp. The
+  // memory-instance clear below and the raw CacheEntry pointers this loop holds have the same
+  // problem in milder form.
+  //
+  // A nested call therefore stays out of the cache entirely and interprets. It is only reachable
+  // through a host callback re-entering the guest, so there is nothing hot about it.
+  const bool nested = run_depth_ > 1;
+  if (!nested && cache_memory_instance_ != memory.instance_id()) {
     // Every block in the cache is judged fresh by comparing its recorded page epochs against this
     // Memory's, and those counters are per-Memory and all start near zero. Handed a different
     // Memory -- a second guest, or one rebuilt in a loop -- an entry compiled from the first one's
@@ -206,7 +227,7 @@ seven::ExecutionResult JitExecutor::run(seven::CpuState& state, seven::Memory& m
     // on. Falling through to interpreter_.step() here reuses its existing stop_requested_ handling
     // (correct StopReason, stop-hook notification, retired=0 for this call) instead of duplicating
     // it.
-    if (interpreter_.stop_requested() || !interpreter_.jit_bypass_eligible(state, memory)) {
+    if (nested || interpreter_.stop_requested() || !interpreter_.jit_bypass_eligible(state, memory)) {
       hint_source = nullptr;
       const auto result = interpreter_.step(state, memory);
       if (result.reason != seven::StopReason::none) {
