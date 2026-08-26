@@ -82,12 +82,26 @@ class JitExecutor {
   // executing, never risks a fault occurring while a frame from that allocator is on the call
   // stack, so it doesn't depend on JIT-generated code having proper unwind info at all. Only safe
   // to call between run() calls -- never while this JitExecutor might have a compiled block from it
-  // still executing (run() is synchronous, so simply not calling this from inside a run() call is
-  // enough).
+  // still executing. The precise precondition is "no compiled block from this executor is anywhere
+  // on the call stack"; being outside a run() call is the easy way to satisfy that, but so is the
+  // top of run()'s own dispatch loop, where the previous iteration's block has already returned and
+  // the next has not been entered. run()'s automatic recycle relies on exactly that.
   void recycle() {
     cache_.clear();
     compiler_.reset();
+    compiles_since_recycle_ = 0;
   }
+
+  // How many compiles run() may accumulate before recycling on its own. A guest that rewrites its
+  // own code in a loop recompiles the same address forever, and every one of those compiles keeps
+  // its executable memory for the JitRuntime's whole lifetime (releasing them individually is
+  // disabled -- see block_compiler.cpp's RuntimeKeepalive comment), so without a policy here that
+  // growth is unbounded and entirely guest-driven. Recycling costs recompilation, never
+  // correctness. 0 disables it, which only makes sense if the caller bounds the leak another way.
+  void set_recycle_threshold(std::size_t compiles) noexcept { recycle_threshold_ = compiles; }
+  [[nodiscard]] std::size_t recycle_threshold() const noexcept { return recycle_threshold_; }
+  // Number of automatic recycles run() has performed -- diagnostics/tests only.
+  [[nodiscard]] std::size_t auto_recycle_count() const noexcept { return auto_recycles_; }
 
  private:
   struct CacheEntry {
@@ -167,6 +181,14 @@ class JitExecutor {
   std::unordered_map<std::uint64_t, CacheEntry> cache_;
   std::size_t compile_count_ = 0;
   std::size_t hint_hits_ = 0;
+  // Sized so an ordinary working set never trips it -- a program compiles each block once, and a
+  // legitimate 64k-block working set is far past anything this runs -- while a self-modifying loop,
+  // which recompiles the same handful of addresses without ever growing the cache, reaches it
+  // quickly and bounds its own executable-memory growth.
+  static constexpr std::size_t kDefaultRecycleThreshold = 65536;
+  std::size_t recycle_threshold_ = kDefaultRecycleThreshold;
+  std::size_t compiles_since_recycle_ = 0;
+  std::size_t auto_recycles_ = 0;
 };
 
 }  // namespace seven_jit

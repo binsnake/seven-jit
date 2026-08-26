@@ -1076,3 +1076,39 @@ TEST(KuberaJitExecutor, CacheEntryIsNotReusedAcrossAnExecutionModeChange) {
     EXPECT_EQ(compat_state.gpr[i], interp_state.gpr[i]) << "gpr[" << i << "]";
   }
 }
+
+TEST(KuberaJitExecutor, SelfModifyingCodeRecyclesInsteadOfGrowingForever) {
+  // A guest that rewrites the block it is about to run recompiles the same address every pass, and
+  // individual compiled functions are never released (see block_compiler.cpp's RuntimeKeepalive
+  // comment), so executable memory climbs for as long as the loop runs. cache_.size() never
+  // notices -- insert_or_assign replaces the same key -- so the bound has to come from the compile
+  // count, and it has to be enforced inside run(), since a guest need never leave one run() call.
+  seven_jit::JitExecutor jit;
+  seven::CpuState state{};
+  seven::Memory memory{};
+  state.mode = seven::ExecutionMode::long64;
+  state.rip = kBase;
+  state.rflags = 0x202;
+  memory.map(kBase, 0x1000, seven::kMemoryPermissionAll);
+
+  // A tiny threshold keeps the test fast; the mechanism is identical at the shipped default.
+  jit.set_recycle_threshold(8);
+
+  // mov eax, imm32 ; jmp $-5 -- the store below rewrites the immediate each pass, so the block at
+  // kBase is a different block every time and has to be recompiled.
+  const auto code = seven::parse_hex_bytes("B8 00 00 00 00 EB F9");
+  ASSERT_TRUE(memory.write(kBase, code.data(), code.size()));
+
+  for (int pass = 0; pass < 40; ++pass) {
+    const std::uint32_t imm = 0x1000u + static_cast<std::uint32_t>(pass);
+    ASSERT_TRUE(memory.write(kBase + 1, &imm, sizeof(imm)));
+    state.rip = kBase;
+    const auto result = jit.run(state, memory, 2);
+    // execution_limit is the expected stop here -- the block is exactly the two instructions the
+    // budget allows, and the loop never terminates on its own.
+    ASSERT_EQ(result.reason, seven::StopReason::execution_limit) << "pass " << pass;
+  }
+
+  EXPECT_GT(jit.auto_recycle_count(), 0u) << "the compile count has to trip the bound on its own";
+  EXPECT_LE(jit.cache_size(), 2u) << "a recycle drops every entry, so the cache never accumulates";
+}
