@@ -1933,19 +1933,26 @@ std::optional<CompiledBlock> BlockCompiler::compile(std::span<const iced_x86::In
           // WRITES, applied here to a branch DECISION instead: restore guest rflags into native
           // EFLAGS and let the real hardware Jcc evaluate the SAME condition the interpreter's
           // handle_code_Jxx_* functions test directly against ctx.state.rflags. Popping guest
-          // rflags bit-for-bit into native EFLAGS is safe here specifically because TF is
-          // guaranteed clear whenever compiled code runs at all -- JitExecutor checks
-          // jit_bypass_eligible() before every block dispatch, and nothing this compiler supports
-          // can set TF mid-block -- and every other bit POPFQ would otherwise touch (IF, reserved
-          // bits) is either forced or silently ignored by the CPU at ring 3 regardless of what's
-          // popped -- EXCEPT DF, which is fully guest-controlled and which the x64 ABI requires
-          // stay clear across a call boundary. Left alone, a guest with rflags.DF=1 leaves the
-          // REAL CPU's direction flag set for good after this popfq, silently reversing every
-          // rep movs/stos-based copy the host runs afterward (including CRT/STL internals) until
-          // something else clears it -- a genuine guest-triggered host memory corruption, not just
-          // a fidelity gap. cld right after consuming the popfq (Jcc itself never reads DF) closes
-          // it without disturbing the branch decision.
+          // rflags into native EFLAGS means every bit of it is guest-controlled for the duration,
+          // so only the bits the condition actually reads get popped: CF/PF/AF/ZF/SF/OF, plus the
+          // reserved bit 1 that is architecturally always set. Everything else is masked off.
+          //
+          // This used to push guest rflags bit-for-bit, on the argument that TF cannot be set while
+          // compiled code runs because JitExecutor checks jit_bypass_eligible() first. That check is
+          // made once at block ENTRY and never re-evaluated, and POPFQ turned out to be eligible for
+          // the callout bridge -- so `popfq` inlined mid-block could set guest TF, and this popfq
+          // then loaded it into the REAL host EFLAGS, raising #DB inside generated code that has no
+          // unwind information registered. Three guest instructions killed the host process. POPFQ
+          // is no longer callout-eligible (it is in can_fault now), but an invariant this codegen
+          // cannot check for itself is the wrong thing to depend on, so the mask stands on its own.
+          // DF is masked out for the reason the cld below was added: left set it reverses every
+          // rep movs/stos the host runs afterward, CRT internals included. The cld stays as belt and
+          // braces now that the mask already clears it.
+          constexpr std::uint32_t kBranchReadableFlags =
+              0x001u /*CF*/ | 0x002u /*reserved, always 1*/ | 0x004u /*PF*/ | 0x010u /*AF*/ |
+              0x040u /*ZF*/ | 0x080u /*SF*/ | 0x800u /*OF*/;
           a.mov(scratch_rflags, asmjit::x86::qword_ptr(state, rflags_off));
+          a.and_(scratch_rflags, asmjit::imm(kBranchReadableFlags));
           a.push(scratch_rflags);
           a.popfq();
           a.cld();

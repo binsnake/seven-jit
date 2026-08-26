@@ -2465,3 +2465,49 @@ TEST(KuberaJit, ControlFlowRedirectingInstructionsAreNotInlinedAsCallouts) {
         << c.name << " must stop the block, not be inlined with the instruction after it";
   }
 }
+
+// POPFQ writes guest rflags wholesale, and TF is not among the bits its handler forces. It also has
+// no explicit memory operand and op_count() == 0, so it slipped past can_fault and was therefore
+// eligible for the callout bridge -- inlined into a compiled block. The Jcc codegen right after it
+// pops guest rflags into the REAL host EFLAGS to evaluate the branch, so three guest instructions
+// (push imm; popfq; jcc) set the host's own trap flag and raised #DB inside generated code that has
+// no unwind information registered. Keeping POPFQ out of a compiled block is the root fix; the mask
+// on the Jcc's popfq is the independent one.
+TEST(KuberaJit, PopfqIsNeverInlinedIntoACompiledBlock) {
+  const std::vector<std::uint8_t> bytes = {
+      0x48, 0xFF, 0xC0,  // inc rax        -- compiles natively
+      0x9D,              // popfq          -- must stop the block here
+      0x74, 0x02,        // je  +2
+  };
+  const auto instrs = decode_all(bytes);
+  ASSERT_EQ(instrs.size(), 3u);
+
+  std::vector<const iced_x86::Instruction*> instr_ptrs;
+  std::vector<std::uint64_t> dead_masks;
+  liveness_for(instrs, instr_ptrs, dead_masks);
+
+  seven_jit::BlockCompiler compiler;
+  const auto compiled = compiler.compile(instr_ptrs, dead_masks);
+  ASSERT_TRUE(compiled.has_value());
+  EXPECT_EQ(compiled->instructions_compiled(), 1u)
+      << "the block has to end at popfq, leaving it and the following Jcc to the interpreter";
+}
+
+TEST(KuberaJit, PushfqIsAlsoNeverInlined) {
+  const std::vector<std::uint8_t> bytes = {
+      0x48, 0xFF, 0xC0,  // inc rax
+      0x9C,              // pushfq -- writes 8 bytes at rsp and can fault
+      0x48, 0xFF, 0xC0,  // inc rax
+  };
+  const auto instrs = decode_all(bytes);
+  ASSERT_EQ(instrs.size(), 3u);
+
+  std::vector<const iced_x86::Instruction*> instr_ptrs;
+  std::vector<std::uint64_t> dead_masks;
+  liveness_for(instrs, instr_ptrs, dead_masks);
+
+  seven_jit::BlockCompiler compiler;
+  const auto compiled = compiler.compile(instr_ptrs, dead_masks);
+  ASSERT_TRUE(compiled.has_value());
+  EXPECT_EQ(compiled->instructions_compiled(), 1u);
+}
