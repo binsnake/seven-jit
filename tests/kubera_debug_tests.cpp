@@ -240,6 +240,54 @@ TEST(KuberaDebug, RepMovsbExecuteBreakpointRestarts) {
   EXPECT_EQ(out2, 0x43);
 }
 
+TEST(KuberaDebug, RepMovsbYieldsAfterIterationCapAndResumesCorrectly) {
+  // A guest-controlled RCX far above the per-call iteration cap must not run the whole
+  // rep movsb inside one uninterruptible step() call -- see kMaxRepIterationsPerCall's
+  // rationale comment in movs.cpp. This proves the yield-and-resume mechanism itself,
+  // with no debug registers involved at all.
+  constexpr std::uint64_t kSrc = 0x20000;
+  constexpr std::uint64_t kDst = 0x30000;
+  constexpr std::uint64_t kIterationCap = 4096;
+  constexpr std::uint64_t kCount = kIterationCap * 2 + 100;  // needs exactly 3 step() calls
+  seven::CpuState state{};
+  seven::Memory memory{};
+  seven::Executor executor{};
+  state.mode = seven::ExecutionMode::long64;
+  state.rip = kBase;
+  state.gpr[4] = kStackTop;
+  memory.map(kSrc, 0x10000);
+  memory.map(kDst, 0x10000);
+  write_bytes(memory, kBase, {0xF3, 0xA4});  // rep movsb
+
+  std::vector<std::uint8_t> src_bytes(kCount);
+  for (std::uint64_t i = 0; i < kCount; ++i) {
+    src_bytes[i] = static_cast<std::uint8_t>(i);
+  }
+  (void)memory.write(kSrc, src_bytes.data(), src_bytes.size());
+
+  state.gpr[6] = kSrc;
+  state.gpr[7] = kDst;
+  state.gpr[1] = kCount;
+
+  int step_count = 0;
+  while (state.rip == kBase) {
+    const auto result = executor.step(state, memory);
+    ASSERT_EQ(result.reason, seven::StopReason::none);
+    ++step_count;
+    ASSERT_LT(step_count, 10) << "should not need more than a handful of step() calls";
+  }
+
+  EXPECT_EQ(step_count, 3) << "a count of cap*2 + remainder must take exactly 3 step() calls";
+  EXPECT_EQ(state.rip, kBase + 2);
+  EXPECT_EQ(state.gpr[1], 0u);
+  EXPECT_EQ(state.gpr[6], kSrc + kCount);
+  EXPECT_EQ(state.gpr[7], kDst + kCount);
+
+  std::vector<std::uint8_t> dst_bytes(kCount);
+  ASSERT_TRUE(memory.read(kDst, dst_bytes.data(), dst_bytes.size()));
+  EXPECT_EQ(dst_bytes, src_bytes);
+}
+
 TEST(KuberaDebug, PopSsSuppressesExecuteBreakpointAndDelaysTf) {
   seven::CpuState state{};
   seven::Memory memory{};
@@ -578,4 +626,31 @@ TEST(KuberaDebug, DelayedDebugAfterMovSsEntersSoftwareInterruptHandlerFirst) {
   const auto r4 = executor.step(state, memory);
   ASSERT_EQ(r4.reason, seven::StopReason::none);
   EXPECT_EQ(state.rip, kBase + 3);
+}
+
+// Regression test for an integer-overflow bug in debug_data_breakpoint_hits' range-overlap check
+// (handler_helpers.cpp): it computed the access's one-past-the-end address as address + size with
+// no wraparound guard. address is fully guest-controlled (any register value), and size can be up
+// to 64 bytes for a real instruction (a ZMM memory operand) -- picking an address near the top of
+// the 64-bit address space wraps that sum back down past zero, which the old non-wrapping interval
+// test then read as "no overlap" even when the access's real (wrapping) span does touch a watched
+// byte range. That silently let a guest evade a hardware data breakpoint just by choosing where it
+// writes, no different in spirit from choosing where NOT to write to dodge a watchpoint -- except
+// this let it write exactly where a debugger/anti-tamper tool was watching and still not be seen.
+TEST(KuberaDebug, DataBreakpointStillFiresOnWraparoundAccess) {
+  seven::CpuState state{};
+  // DR0 watches [0x8, 0x10): L0 enabled (bit 0), R/W0 = read-or-write (0b11 at bits 16-17), LEN0 =
+  // 8 bytes (0b10 at bits 18-19).
+  state.dr[0] = 0x8;
+  state.dr[7] = 0x1 | (0x3ull << 16) | (0x2ull << 18);
+
+  // A 64-byte access starting 16 bytes before the top of the address space wraps to cover
+  // [0xFFFFFFFFFFFFFFF0, 0xFFFFFFFFFFFFFFFF] then [0x0, 0x2F] -- genuinely touching DR0's [0x8,0x10)
+  // watched range through the wrap, which the buggy non-wrapping check would have missed entirely.
+  constexpr std::uint64_t kWraparoundAddress = 0xFFFF'FFFF'FFFF'FFF0ull;
+  constexpr std::size_t kAccessSize = 64;
+
+  const auto hit_bits = seven::detail::debug_data_breakpoint_hits(state, kWraparoundAddress, kAccessSize,
+                                                                    /*is_read=*/false, /*is_write=*/true);
+  EXPECT_NE(hit_bits & 0x1ull, 0u) << "DR0's watchpoint must fire for a wrapping access that genuinely touches it";
 }

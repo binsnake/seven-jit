@@ -262,6 +262,334 @@ TEST(KuberaScalar, FxrstorReadsWritablePages) {
 }
 
 
+TEST(KuberaScalar, BtsWithHugeBitIndexFaultsGeneralProtectionNotPageFault) {
+  // bts [rdi], r8 -- the register-sourced bit index extends the effective address by
+  // (index >> 6) * 8 per the SDM, so a huge index (as seven-fuzzer's random register generation
+  // produces routinely) pushes the real access into non-canonical territory. Real hardware raises
+  // #GP(0) for that, checked before any page walk -- confirmed via a standalone probe. Before this
+  // fix, seven_core had no canonical-address check anywhere, so this came back as a generic
+  // page_fault instead, a real divergence from hardware seven-fuzzer's BT-family findings caught.
+  seven::Executor executor{};
+  seven::CpuState state{};
+  seven::Memory memory{};
+  state.mode = seven::ExecutionMode::long64;
+  state.rip = kBase;
+  memory.map(kBase, 0x1000);
+  memory.map(0x4000, 0x1000);
+  write_bytes(memory, kBase, seven::parse_hex_bytes("4C 0F AB 07"));
+  state.gpr[7] = 0x4000;                       // rdi: canonical, mapped base
+  state.gpr[8] = 0xA94F08C0EA937D27ull;         // r8: bit index, huge/negative-looking
+
+  const auto result = executor.step(state, memory);
+  EXPECT_EQ(result.reason, seven::StopReason::general_protection);
+}
+
+TEST(KuberaScalar, BtsWithSmallBitIndexStillWorksAfterCanonicalCheck) {
+  seven::Executor executor{};
+  seven::CpuState state{};
+  seven::Memory memory{};
+  state.mode = seven::ExecutionMode::long64;
+  state.rip = kBase;
+  memory.map(kBase, 0x1000);
+  memory.map(0x4000, 0x1000);
+  write_bytes(memory, kBase, seven::parse_hex_bytes("4C 0F AB 07"));
+  state.gpr[7] = 0x4000;
+  state.gpr[8] = 5;  // r8: small in-range bit index
+
+  const auto result = executor.step(state, memory);
+  ASSERT_EQ(result.reason, seven::StopReason::none);
+  std::uint8_t byte0 = 0;
+  ASSERT_TRUE(memory.read(0x4000, &byte0, 1));
+  EXPECT_EQ(byte0, 0x20);
+}
+
+TEST(KuberaScalar, FnstenvToUnmappedMemoryFaultsInsteadOfReportingSuccess) {
+  // store_x87_env() returned void and threw away all seven of its ctx.memory.write() results, and
+  // both FNSTENV handlers ignored it and returned {} unconditionally -- so an FNSTENV aimed at
+  // unmapped memory silently "succeeded" with nothing written. The ~400-site memory_fault() sweep
+  // missed this family because the helpers return void, so there was no `if (!...read/write)` shape
+  // to match on.
+  seven::Executor executor{};
+  seven::CpuState state{};
+  seven::Memory memory{};
+  state.mode = seven::ExecutionMode::long64;
+  state.rip = kBase;
+  memory.map(kBase, 0x1000);
+  write_bytes(memory, kBase, seven::parse_hex_bytes("D9 33"));  // fnstenv [rbx]
+  state.gpr[3] = 0x50000;                                        // rbx: canonical but never mapped
+
+  const auto result = executor.step(state, memory);
+  EXPECT_EQ(result.reason, seven::StopReason::page_fault);
+}
+
+TEST(KuberaScalar, FnsaveToUnmappedMemoryFaultsAndLeavesFpuStateIntact) {
+  // Same void-helper gap as above, plus a second-order bug: fsave() ran x87_reset() unconditionally
+  // after the (silently failed) stores, so a save that never landed still wiped the guest's FPU
+  // stack. Validating the whole 160-byte footprint up front -- the way fxsave already did -- makes
+  // the fault happen before any state is touched, which is also what real hardware does.
+  // Doubles as the regression test for the orphaned-handler half of this fix: DD /6 decodes to
+  // FNSAVE_M108BYTE, which was never registered, so this instruction previously stopped as
+  // unsupported_instruction and fsave() was unreachable dead code.
+  seven::Executor executor{};
+  seven::CpuState state{};
+  seven::Memory memory{};
+  state.mode = seven::ExecutionMode::long64;
+  state.rip = kBase;
+  memory.map(kBase, 0x1000);
+  write_bytes(memory, kBase, seven::parse_hex_bytes("DD 33"));  // fnsave [rbx]
+  state.gpr[3] = 0x50000;                                        // rbx: canonical but never mapped
+  ASSERT_TRUE(state.x87_push(seven::X87Scalar(1)));
+  const auto top_before = state.get_x87_top();
+
+  const auto result = executor.step(state, memory);
+  EXPECT_EQ(result.reason, seven::StopReason::page_fault);
+  EXPECT_EQ(state.get_x87_top(), top_before);
+  EXPECT_FALSE(state.x87_is_empty(0));
+}
+
+TEST(KuberaScalar, FnstenvToNonCanonicalAddressFaultsGeneralProtection) {
+  // Once the writes are actually checked, the canonical-address check every other handler gets via
+  // detail::memory_fault() applies here too -- a non-canonical destination is #GP, not #PF.
+  seven::Executor executor{};
+  seven::CpuState state{};
+  seven::Memory memory{};
+  state.mode = seven::ExecutionMode::long64;
+  state.rip = kBase;
+  memory.map(kBase, 0x1000);
+  write_bytes(memory, kBase, seven::parse_hex_bytes("D9 33"));  // fnstenv [rbx]
+  state.gpr[3] = 0x8000'1234'5678'9AB0ull;                       // rbx: non-canonical
+
+  const auto result = executor.step(state, memory);
+  EXPECT_EQ(result.reason, seven::StopReason::general_protection);
+}
+
+TEST(KuberaScalar, NonCanonicalAddressFaultsGeneralProtectionNotPageFault) {
+  // mov rax, [rbx] with rbx pointing at a non-canonical address. Every handler's memory-fault
+  // path now funnels through detail::memory_fault(), which checks canonicality before treating
+  // the access as an ordinary page_fault -- previously only the ~169 sites that already called
+  // memory_fault() got this for free, while ~400 other sites (including this MOV handler)
+  // constructed the page_fault ExecutionResult inline and skipped the check entirely.
+  seven::Executor executor{};
+  seven::CpuState state{};
+  seven::Memory memory{};
+  state.mode = seven::ExecutionMode::long64;
+  state.rip = kBase;
+  memory.map(kBase, 0x1000);
+  write_bytes(memory, kBase, seven::parse_hex_bytes("48 8B 03"));
+  state.gpr[3] = 0x8000'1234'5678'9ABCull;  // rbx: non-canonical
+
+  const auto result = executor.step(state, memory);
+  EXPECT_EQ(result.reason, seven::StopReason::general_protection);
+}
+
+TEST(KuberaScalar, MovCrRejectsReservedControlRegisterIndex) {
+  // Real hardware only defines CR0, CR2, CR3, CR4, and (64-bit mode) CR8 as valid MOV CR
+  // operands -- CR1, CR5-CR7, CR9-CR15 #UD. state.cr is sized to cover all 16 possible encodings
+  // so an unfiltered access would never go out of bounds, but it would let a guest treat a
+  // register that doesn't exist in silicon at all as ordinary read/write storage.
+  seven::Executor executor{};
+  seven::CpuState state{};
+  seven::Memory memory{};
+  state.mode = seven::ExecutionMode::long64;
+  state.rip = kBase;
+  memory.map(kBase, 0x1000);
+  write_bytes(memory, kBase, seven::parse_hex_bytes("0F 20 C8"));  // mov eax, cr1
+
+  const auto result = executor.step(state, memory);
+  EXPECT_EQ(result.reason, seven::StopReason::invalid_opcode);
+}
+
+TEST(KuberaScalar, MovCrRequiresCplZero) {
+  seven::Executor executor{};
+  seven::CpuState state{};
+  seven::Memory memory{};
+  state.mode = seven::ExecutionMode::long64;
+  state.rip = kBase;
+  state.sreg[1] = 0x2B;  // CS selector with RPL 3 -- CPL 3
+  memory.map(kBase, 0x1000);
+  write_bytes(memory, kBase, seven::parse_hex_bytes("0F 20 C0"));  // mov eax, cr0 -- valid register, wrong CPL
+
+  const auto result = executor.step(state, memory);
+  EXPECT_EQ(result.reason, seven::StopReason::general_protection);
+}
+
+TEST(KuberaScalar, MovCrRoundTripsArchitecturallyValidRegister) {
+  seven::Executor executor{};
+  seven::CpuState state{};
+  seven::Memory memory{};
+  state.mode = seven::ExecutionMode::long64;
+  state.rip = kBase;
+  memory.map(kBase, 0x1000);
+  write_bytes(memory, kBase, seven::parse_hex_bytes("44 0F 22 C0 44 0F 20 C3"));  // mov cr8,eax ; mov ebx,cr8
+  state.gpr[0] = 0xFull;  // eax
+
+  const auto r1 = executor.step(state, memory);
+  ASSERT_EQ(r1.reason, seven::StopReason::none);
+  EXPECT_EQ(state.cr[8], 0xFull);
+
+  const auto r2 = executor.step(state, memory);
+  ASSERT_EQ(r2.reason, seven::StopReason::none);
+  EXPECT_EQ(state.gpr[3], 0xFull);  // ebx, zero-extended
+}
+
+TEST(KuberaScalar, CltsRequiresCplZero) {
+  seven::Executor executor{};
+  seven::CpuState state{};
+  seven::Memory memory{};
+  state.mode = seven::ExecutionMode::long64;
+  state.rip = kBase;
+  state.sreg[1] = 0x2B;  // CS selector with RPL 3 -- CPL 3
+  memory.map(kBase, 0x1000);
+  write_bytes(memory, kBase, seven::parse_hex_bytes("0F 06"));  // clts
+
+  const auto result = executor.step(state, memory);
+  EXPECT_EQ(result.reason, seven::StopReason::general_protection);
+}
+
+TEST(KuberaScalar, SwapgsRequiresCplZero) {
+  seven::Executor executor{};
+  seven::CpuState state{};
+  seven::Memory memory{};
+  state.mode = seven::ExecutionMode::long64;
+  state.rip = kBase;
+  state.sreg[1] = 0x2B;  // CPL 3
+  memory.map(kBase, 0x1000);
+  write_bytes(memory, kBase, seven::parse_hex_bytes("0F 01 F8"));  // swapgs
+
+  const auto result = executor.step(state, memory);
+  EXPECT_EQ(result.reason, seven::StopReason::general_protection);
+}
+
+TEST(KuberaScalar, WrmsrRequiresCplZero) {
+  // Ordinary user-mode code being able to rewrite an arbitrary MSR (STAR/LSTAR/FMASK/
+  // KERNEL_GS_BASE and friends) is a real privilege violation, not just a fidelity gap.
+  seven::Executor executor{};
+  seven::CpuState state{};
+  seven::Memory memory{};
+  state.mode = seven::ExecutionMode::long64;
+  state.rip = kBase;
+  state.sreg[1] = 0x2B;  // CPL 3
+  memory.map(kBase, 0x1000);
+  write_bytes(memory, kBase, seven::parse_hex_bytes("0F 30"));  // wrmsr
+  state.gpr[1] = 0xC0000082;  // ecx: LSTAR
+  state.gpr[0] = 0xDEAD;      // eax
+  state.gpr[2] = 0;           // edx
+
+  const auto result = executor.step(state, memory);
+  EXPECT_EQ(result.reason, seven::StopReason::general_protection);
+}
+
+TEST(KuberaScalar, RdmsrRequiresCplZero) {
+  seven::Executor executor{};
+  seven::CpuState state{};
+  seven::Memory memory{};
+  state.mode = seven::ExecutionMode::long64;
+  state.rip = kBase;
+  state.sreg[1] = 0x2B;  // CPL 3
+  memory.map(kBase, 0x1000);
+  write_bytes(memory, kBase, seven::parse_hex_bytes("0F 32"));  // rdmsr
+  state.gpr[1] = 0xC0000082;  // ecx: LSTAR
+
+  const auto result = executor.step(state, memory);
+  EXPECT_EQ(result.reason, seven::StopReason::general_protection);
+}
+
+TEST(KuberaScalar, XsetbvRequiresCplZero) {
+  seven::Executor executor{};
+  seven::CpuState state{};
+  seven::Memory memory{};
+  state.mode = seven::ExecutionMode::long64;
+  state.rip = kBase;
+  state.sreg[1] = 0x2B;  // CPL 3
+  memory.map(kBase, 0x1000);
+  write_bytes(memory, kBase, seven::parse_hex_bytes("0F 01 D1"));  // xsetbv
+  state.gpr[1] = 0;  // ecx: XCR0
+
+  const auto result = executor.step(state, memory);
+  EXPECT_EQ(result.reason, seven::StopReason::general_protection);
+}
+
+TEST(KuberaScalar, CliRequiresCplLessThanOrEqualIopl) {
+  // CLI/STI are only unconditionally allowed at CPL0 -- at CPL>IOPL real hardware #GPs. IOPL 0
+  // (the default, unset rflags bits 12-13) means any CPL>0 must fault.
+  seven::Executor executor{};
+  seven::CpuState state{};
+  seven::Memory memory{};
+  state.mode = seven::ExecutionMode::long64;
+  state.rip = kBase;
+  state.sreg[1] = 0x2B;  // CPL 3, IOPL 0 -- CPL > IOPL
+  memory.map(kBase, 0x1000);
+  write_bytes(memory, kBase, seven::parse_hex_bytes("FA"));  // cli
+
+  const auto result = executor.step(state, memory);
+  EXPECT_EQ(result.reason, seven::StopReason::general_protection);
+}
+
+TEST(KuberaScalar, StiRequiresCplLessThanOrEqualIopl) {
+  seven::Executor executor{};
+  seven::CpuState state{};
+  seven::Memory memory{};
+  state.mode = seven::ExecutionMode::long64;
+  state.rip = kBase;
+  state.sreg[1] = 0x2B;  // CPL 3, IOPL 0 -- CPL > IOPL
+  memory.map(kBase, 0x1000);
+  write_bytes(memory, kBase, seven::parse_hex_bytes("FB"));  // sti
+
+  const auto result = executor.step(state, memory);
+  EXPECT_EQ(result.reason, seven::StopReason::general_protection);
+}
+
+TEST(KuberaScalar, CliAllowedWhenCplWithinIopl) {
+  // CPL 3 with IOPL raised to 3 in rflags -- CPL <= IOPL, so CLI must still succeed. Proves the
+  // fix is the real CPL<=IOPL comparison, not a blunt CPL0-only gate.
+  seven::Executor executor{};
+  seven::CpuState state{};
+  seven::Memory memory{};
+  state.mode = seven::ExecutionMode::long64;
+  state.rip = kBase;
+  state.sreg[1] = 0x2B;               // CPL 3
+  state.rflags = 0x202 | (3ull << 12);  // IOPL 3
+  memory.map(kBase, 0x1000);
+  write_bytes(memory, kBase, seven::parse_hex_bytes("FA"));  // cli
+
+  const auto result = executor.step(state, memory);
+  ASSERT_EQ(result.reason, seven::StopReason::none);
+  EXPECT_EQ(state.rflags & seven::kFlagIF, 0u);
+}
+
+TEST(KuberaScalar, WrfsbaseRejectsNonCanonicalAddress) {
+  // WRFSBASE/WRGSBASE never route through the ordinary memory-operand fault path (they write
+  // FS.base/GS.base directly, not memory), so they need their own canonical-address check --
+  // real hardware #GP(0)s on a non-canonical operand here just like it does for any other
+  // 4-level-paging address.
+  seven::Executor executor{};
+  seven::CpuState state{};
+  seven::Memory memory{};
+  state.mode = seven::ExecutionMode::long64;
+  state.rip = kBase;
+  memory.map(kBase, 0x1000);
+  write_bytes(memory, kBase, seven::parse_hex_bytes("F3 48 0F AE D0"));  // wrfsbase rax (REX.W -- the R64 form is the only one registered)
+  state.gpr[0] = 0x8000'1234'5678'9ABCull;  // non-canonical
+
+  const auto result = executor.step(state, memory);
+  EXPECT_EQ(result.reason, seven::StopReason::general_protection);
+}
+
+TEST(KuberaScalar, WrfsbaseAllowsCanonicalAddress) {
+  seven::Executor executor{};
+  seven::CpuState state{};
+  seven::Memory memory{};
+  state.mode = seven::ExecutionMode::long64;
+  state.rip = kBase;
+  memory.map(kBase, 0x1000);
+  write_bytes(memory, kBase, seven::parse_hex_bytes("F3 48 0F AE D0"));  // wrfsbase rax (REX.W -- the R64 form is the only one registered)
+  state.gpr[0] = 0x0000'7FF6'1234'0000ull;  // canonical
+
+  const auto result = executor.step(state, memory);
+  ASSERT_EQ(result.reason, seven::StopReason::none);
+  EXPECT_EQ(state.fs_base, state.gpr[0]);
+}
+
 TEST(KuberaScalar, RdsspReportsNoShadowStack) {
   run_single(seven::parse_hex_bytes("F3 48 0F 1E CA"),
              [](seven::CpuState& state, seven::Memory&) {

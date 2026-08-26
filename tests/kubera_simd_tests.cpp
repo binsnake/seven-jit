@@ -1,5 +1,6 @@
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <cmath>
 
 #include <iced_x86/code.hpp>
@@ -152,6 +153,262 @@ TEST(KuberaSimd, Sse3HaddpsProducesHorizontalSums) {
                EXPECT_FLOAT_EQ(std::bit_cast<float>(xmm_u32(state, 0, 1)), 30.0f);
                EXPECT_FLOAT_EQ(std::bit_cast<float>(xmm_u32(state, 0, 2)), 7.0f);
                EXPECT_FLOAT_EQ(std::bit_cast<float>(xmm_u32(state, 0, 3)), 70.0f);
+             });
+}
+
+TEST(KuberaSimd, LegacyPandFaultsOnMisalignedMemoryOperand) {
+  std::vector<std::uint8_t> bytes;
+  const auto mem = iced_x86::MemoryOperand::with_base_displ(iced_x86::Register::RAX, 0);
+  const auto instr = iced_x86::InstructionFactory::with2(iced_x86::Code::PAND_XMM_XMMM128, iced_x86::Register::XMM0, mem);
+  ASSERT_TRUE(encode_to_bytes(instr, bytes, "pand xmm0, [rax]"));
+
+  seven::Executor executor{};
+  seven::CpuState state{};
+  seven::Memory memory{};
+  state.mode = seven::ExecutionMode::long64;
+  state.rip = kBase;
+  state.rflags = 0x202;
+  memory.map(kBase, 0x1000);
+  write_bytes(memory, kBase, bytes);
+  memory.map(0x8000, 0x1000);
+  std::vector<std::uint8_t> src(16, 0xFF);
+  ASSERT_TRUE(memory.write(0x8000, src.data(), src.size()));
+  set_reg(state, iced_x86::Register::RAX, 0x8004);  // 16-byte alignment requires the low nibble to be zero
+  set_xmm_u64(state, 0, 0x1111'1111'1111'1111ull, 0x2222'2222'2222'2222ull);
+
+  const auto result = executor.step(state, memory);
+  EXPECT_EQ(result.reason, seven::StopReason::general_protection);
+}
+
+TEST(KuberaSimd, LegacyPandAllowsAlignedMemoryOperand) {
+  std::vector<std::uint8_t> bytes;
+  const auto mem = iced_x86::MemoryOperand::with_base_displ(iced_x86::Register::RAX, 0);
+  const auto instr = iced_x86::InstructionFactory::with2(iced_x86::Code::PAND_XMM_XMMM128, iced_x86::Register::XMM0, mem);
+  ASSERT_TRUE(encode_to_bytes(instr, bytes, "pand xmm0, [rax]"));
+
+  seven::Executor executor{};
+  seven::CpuState state{};
+  seven::Memory memory{};
+  state.mode = seven::ExecutionMode::long64;
+  state.rip = kBase;
+  state.rflags = 0x202;
+  memory.map(kBase, 0x1000);
+  write_bytes(memory, kBase, bytes);
+  memory.map(0x8000, 0x1000);
+  std::vector<std::uint8_t> src(16);
+  std::fill(src.begin(), src.begin() + 8, std::uint8_t{0x0F});
+  std::fill(src.begin() + 8, src.end(), std::uint8_t{0xF0});
+  ASSERT_TRUE(memory.write(0x8000, src.data(), src.size()));
+  set_reg(state, iced_x86::Register::RAX, 0x8000);  // already 16-byte aligned
+  set_xmm_u64(state, 0, 0xFFFF'FFFF'FFFF'FFFFull, 0xFFFF'FFFF'FFFF'FFFFull);
+
+  const auto result = executor.step(state, memory);
+  ASSERT_EQ(result.reason, seven::StopReason::none);
+  EXPECT_EQ(xmm_u64(state, 0, 0), 0x0F0F'0F0F'0F0F'0F0Full);
+  EXPECT_EQ(xmm_u64(state, 0, 1), 0xF0F0'F0F0'F0F0'F0F0ull);
+}
+
+TEST(KuberaSimd, VexVpandAllowsMisalignedMemoryOperand) {
+  std::vector<std::uint8_t> bytes;
+  const auto mem = iced_x86::MemoryOperand::with_base_displ(iced_x86::Register::RAX, 0);
+  const auto instr = iced_x86::InstructionFactory::with3(
+      iced_x86::Code::VEX_VPAND_XMM_XMM_XMMM128, iced_x86::Register::XMM0, iced_x86::Register::XMM1, mem);
+  ASSERT_TRUE(encode_to_bytes(instr, bytes, "vpand xmm0, xmm1, [rax]"));
+
+  seven::Executor executor{};
+  seven::CpuState state{};
+  seven::Memory memory{};
+  state.mode = seven::ExecutionMode::long64;
+  state.rip = kBase;
+  state.rflags = 0x202;
+  memory.map(kBase, 0x1000);
+  write_bytes(memory, kBase, bytes);
+  memory.map(0x8000, 0x1000);
+  std::vector<std::uint8_t> src(16, 0xFF);
+  ASSERT_TRUE(memory.write(0x8000, src.data(), src.size()));
+  set_reg(state, iced_x86::Register::RAX, 0x8004);  // VEX form never requires alignment
+  set_xmm_u64(state, 1, 0x1111'1111'1111'1111ull, 0x2222'2222'2222'2222ull);
+
+  const auto result = executor.step(state, memory);
+  EXPECT_EQ(result.reason, seven::StopReason::none);
+}
+
+TEST(KuberaSimd, MovsldupFaultsOnMisalignedMemoryOperand) {
+  std::vector<std::uint8_t> bytes;
+  const auto mem = iced_x86::MemoryOperand::with_base_displ(iced_x86::Register::RAX, 0);
+  const auto instr = iced_x86::InstructionFactory::with2(iced_x86::Code::MOVSLDUP_XMM_XMMM128, iced_x86::Register::XMM0, mem);
+  ASSERT_TRUE(encode_to_bytes(instr, bytes, "movsldup xmm0, [rax]"));
+
+  seven::Executor executor{};
+  seven::CpuState state{};
+  seven::Memory memory{};
+  state.mode = seven::ExecutionMode::long64;
+  state.rip = kBase;
+  state.rflags = 0x202;
+  memory.map(kBase, 0x1000);
+  write_bytes(memory, kBase, bytes);
+  memory.map(0x8000, 0x1000);
+  std::vector<std::uint8_t> src(16, 0xAB);
+  ASSERT_TRUE(memory.write(0x8000, src.data(), src.size()));
+  // MOVSLDUP's memory operand is m128 per the SDM, and DOES require 16-byte alignment despite
+  // the "duplicate" naming similarity to MOVDDUP (which is genuinely unaligned-safe, m64 operand)
+  // -- confirmed on real hardware via a standalone probe, not assumed.
+  set_reg(state, iced_x86::Register::RAX, 0x8004);
+
+  const auto result = executor.step(state, memory);
+  EXPECT_EQ(result.reason, seven::StopReason::general_protection);
+}
+
+TEST(KuberaSimd, LegacyMovapsFaultsOnMisalignedMemoryOperand) {
+  std::vector<std::uint8_t> bytes;
+  const auto mem = iced_x86::MemoryOperand::with_base_displ(iced_x86::Register::RAX, 0);
+  const auto instr = iced_x86::InstructionFactory::with2(iced_x86::Code::MOVAPS_XMM_XMMM128, iced_x86::Register::XMM0, mem);
+  ASSERT_TRUE(encode_to_bytes(instr, bytes, "movaps xmm0, [rax]"));
+
+  seven::Executor executor{};
+  seven::CpuState state{};
+  seven::Memory memory{};
+  state.mode = seven::ExecutionMode::long64;
+  state.rip = kBase;
+  state.rflags = 0x202;
+  memory.map(kBase, 0x1000);
+  write_bytes(memory, kBase, bytes);
+  memory.map(0x8000, 0x1000);
+  std::vector<std::uint8_t> src(16, 0xFF);
+  ASSERT_TRUE(memory.write(0x8000, src.data(), src.size()));
+  set_reg(state, iced_x86::Register::RAX, 0x8004);  // MOVAPS ("Aligned") requires 16-byte alignment
+
+  const auto result = executor.step(state, memory);
+  EXPECT_EQ(result.reason, seven::StopReason::general_protection);
+}
+
+TEST(KuberaSimd, LegacyMovupsAllowsMisalignedMemoryOperand) {
+  std::vector<std::uint8_t> bytes;
+  const auto mem = iced_x86::MemoryOperand::with_base_displ(iced_x86::Register::RAX, 0);
+  const auto instr = iced_x86::InstructionFactory::with2(iced_x86::Code::MOVUPS_XMM_XMMM128, iced_x86::Register::XMM0, mem);
+  ASSERT_TRUE(encode_to_bytes(instr, bytes, "movups xmm0, [rax]"));
+
+  seven::Executor executor{};
+  seven::CpuState state{};
+  seven::Memory memory{};
+  state.mode = seven::ExecutionMode::long64;
+  state.rip = kBase;
+  state.rflags = 0x202;
+  memory.map(kBase, 0x1000);
+  write_bytes(memory, kBase, bytes);
+  memory.map(0x8000, 0x1000);
+  std::vector<std::uint8_t> src(16, 0xFF);
+  ASSERT_TRUE(memory.write(0x8000, src.data(), src.size()));
+  set_reg(state, iced_x86::Register::RAX, 0x8004);  // MOVUPS ("Unaligned") never requires alignment
+
+  const auto result = executor.step(state, memory);
+  EXPECT_EQ(result.reason, seven::StopReason::none);
+}
+
+TEST(KuberaSimd, VexVmovapsAllowsMisalignedMemoryOperand) {
+  std::vector<std::uint8_t> bytes;
+  const auto mem = iced_x86::MemoryOperand::with_base_displ(iced_x86::Register::RAX, 0);
+  const auto instr = iced_x86::InstructionFactory::with2(iced_x86::Code::VEX_VMOVAPS_XMM_XMMM128, iced_x86::Register::XMM0, mem);
+  ASSERT_TRUE(encode_to_bytes(instr, bytes, "vmovaps xmm0, [rax]"));
+
+  seven::Executor executor{};
+  seven::CpuState state{};
+  seven::Memory memory{};
+  state.mode = seven::ExecutionMode::long64;
+  state.rip = kBase;
+  state.rflags = 0x202;
+  memory.map(kBase, 0x1000);
+  write_bytes(memory, kBase, bytes);
+  memory.map(0x8000, 0x1000);
+  std::vector<std::uint8_t> src(16, 0xFF);
+  ASSERT_TRUE(memory.write(0x8000, src.data(), src.size()));
+  set_reg(state, iced_x86::Register::RAX, 0x8004);  // VEX form never requires alignment, "Aligned" name notwithstanding
+
+  const auto result = executor.step(state, memory);
+  EXPECT_EQ(result.reason, seven::StopReason::none);
+}
+
+TEST(KuberaSimd, LegacyMovntpsFaultsOnMisalignedMemoryOperand) {
+  std::vector<std::uint8_t> bytes;
+  const auto mem = iced_x86::MemoryOperand::with_base_displ(iced_x86::Register::RAX, 0);
+  const auto instr = iced_x86::InstructionFactory::with2(iced_x86::Code::MOVNTPS_M128_XMM, mem, iced_x86::Register::XMM0);
+  ASSERT_TRUE(encode_to_bytes(instr, bytes, "movntps [rax], xmm0"));
+
+  seven::Executor executor{};
+  seven::CpuState state{};
+  seven::Memory memory{};
+  state.mode = seven::ExecutionMode::long64;
+  state.rip = kBase;
+  state.rflags = 0x202;
+  memory.map(kBase, 0x1000);
+  write_bytes(memory, kBase, bytes);
+  memory.map(0x8000, 0x1000);
+  set_reg(state, iced_x86::Register::RAX, 0x8004);  // non-temporal stores require 16-byte alignment
+  set_xmm_u64(state, 0, 0x1111'1111'1111'1111ull, 0x2222'2222'2222'2222ull);
+
+  const auto result = executor.step(state, memory);
+  EXPECT_EQ(result.reason, seven::StopReason::general_protection);
+}
+
+TEST(KuberaSimd, VexVshufpsSelectsCorrectLanesFromBothSources) {
+  // Regression for a real orphaned-handler gap: this handler existed and was correct, but was
+  // registered under the wrong name (missing the trailing _IMM8 the real Code enum value has),
+  // so real VSHUFPS/VEX_VSHUFPS_..._IMM8 hit unsupported_instruction until it was renamed and
+  // wired into handled_codes.def.
+  //
+  // Hand-encoded (InstructionFactory can't produce an IMMEDIATE8 operand here -- iced_x86's
+  // get_immediate_op_kind() is a stub that always returns UNKNOWN_OP_KIND, so every with3/with4
+  // int32_t-immediate overload falls back to IMMEDIATE32, which the real encoder then rejects
+  // for an instruction whose Code value expects IMMEDIATE8; see iced_x86_rflags_stub notes).
+  // vshufps xmm0, xmm1, xmm2, 0xE4 -- VEX.128.0F.WIG C6 /r ib.
+  const auto bytes = seven::parse_hex_bytes("C5 F0 C6 C2 E4");
+
+  run_single(bytes,
+             [](seven::CpuState& state, seven::Memory&) {
+               set_xmm_u32x4(state, 1, 0x1111'1111u, 0x2222'2222u, 0x3333'3333u, 0x4444'4444u);
+               set_xmm_u32x4(state, 2, 0x5555'5555u, 0x6666'6666u, 0x7777'7777u, 0x8888'8888u);
+             },
+             [](const seven::ExecutionResult&, const seven::CpuState& state, const seven::Memory&) {
+               EXPECT_EQ(xmm_u32(state, 0, 0), 0x1111'1111u);  // lhs[0]
+               EXPECT_EQ(xmm_u32(state, 0, 1), 0x2222'2222u);  // lhs[1]
+               EXPECT_EQ(xmm_u32(state, 0, 2), 0x7777'7777u);  // rhs[2]
+               EXPECT_EQ(xmm_u32(state, 0, 3), 0x8888'8888u);  // rhs[3]
+             });
+}
+
+TEST(KuberaSimd, VexVpslldYmmShiftsBothLanesByXmmSourcedCount) {
+  // Regression for the same class of gap, plus the operand-width mismatch that made it: the real
+  // Code enum's count operand is XMM-width (VEX_VPSLLD_YMM_YMM_XMMM128), not YMM-width as the
+  // handler's original (wrong) name implied -- the SDM specifies the variable shift count for
+  // PSLL/PSRL/PSRA always comes from the low 64 bits of a 128-bit source even for the 256-bit
+  // destination form. Also verifies both 128-bit lanes of the YMM destination get shifted
+  // independently by the same count, per AVX's per-lane semantics for this instruction.
+  std::vector<std::uint8_t> bytes;
+  const auto instr = iced_x86::InstructionFactory::with3(
+      iced_x86::Code::VEX_VPSLLD_YMM_YMM_XMMM128,
+      iced_x86::Register::YMM0,
+      iced_x86::Register::YMM1,
+      iced_x86::Register::XMM2);
+  ASSERT_TRUE(encode_to_bytes(instr, bytes, "vpslld ymm0, ymm1, xmm2"));
+
+  run_single(bytes,
+             [](seven::CpuState& state, seven::Memory&) {
+               const seven::SimdUint lane0 = seven::SimdUint(0x00000001u) | (seven::SimdUint(0x00000002u) << 32) |
+                                             (seven::SimdUint(0x00000003u) << 64) | (seven::SimdUint(0x00000004u) << 96);
+               const seven::SimdUint lane1 = seven::SimdUint(0x00000005u) | (seven::SimdUint(0x00000006u) << 32) |
+                                             (seven::SimdUint(0x00000007u) << 64) | (seven::SimdUint(0x00000008u) << 96);
+               state.vectors[1].value = lane0 | (lane1 << 128);
+               set_xmm_u64(state, 2, 4, 0);  // shift count = 4, only the low 64 bits matter
+             },
+             [](const seven::ExecutionResult&, const seven::CpuState& state, const seven::Memory&) {
+               EXPECT_EQ(xmm_u32(state, 0, 0), 0x00000010u);
+               EXPECT_EQ(xmm_u32(state, 0, 1), 0x00000020u);
+               EXPECT_EQ(xmm_u32(state, 0, 2), 0x00000030u);
+               EXPECT_EQ(xmm_u32(state, 0, 3), 0x00000040u);
+               EXPECT_EQ(static_cast<std::uint32_t>((state.vectors[0].value >> 128) & seven::SimdUint(0xFFFFFFFFu)), 0x00000050u);
+               EXPECT_EQ(static_cast<std::uint32_t>((state.vectors[0].value >> 160) & seven::SimdUint(0xFFFFFFFFu)), 0x00000060u);
+               EXPECT_EQ(static_cast<std::uint32_t>((state.vectors[0].value >> 192) & seven::SimdUint(0xFFFFFFFFu)), 0x00000070u);
+               EXPECT_EQ(static_cast<std::uint32_t>((state.vectors[0].value >> 224) & seven::SimdUint(0xFFFFFFFFu)), 0x00000080u);
              });
 }
 
