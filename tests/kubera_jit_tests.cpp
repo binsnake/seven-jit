@@ -3731,3 +3731,81 @@ TEST(KuberaJit, RebuildingMemoryFromInsideADeviceCallbackLeavesNothingStale) {
         << "a slot was cached even though a device model is installed";
   }
 }
+
+// A hook installed by an embedder from inside a device callback, while the compiled block that made
+// that access is still running.
+//
+// run() decides once, before entering a block, that nothing is installed that would need
+// per-instruction attention -- that is jit_bypass_eligible. A device callback is the one thing that
+// runs host code in the middle of a block afterwards, and it is free to install a hook. The
+// remaining instructions of that block then execute without ever firing it, while the plain
+// interpreter fires it on the very next instruction. An embedder using an instruction hook as a
+// control gets it silently skipped for the rest of the block.
+//
+// Memory access hooks were already handled, because every mutator that installs one refreshes
+// jit_fast_path_blocked and the emitted fast path rechecks it per access. Instruction, code and
+// execution hooks have no such path, so the trampolines report the dispatch instead and the block
+// stops at the end of that instruction, letting run() re-decide.
+TEST(KuberaJit, AHookInstalledFromInsideADeviceCallbackIsNotSkipped) {
+  constexpr std::uint64_t kMmio = 0x50000;
+  // add eax,[rbx] ; add ecx,edx ; add esi,edi ; hlt -- rbx addresses the device, so the first
+  // instruction's operand read runs the callback, and the two adds after it are what the hook has
+  // to be seen by. They are plain register ALU ops, so nothing but the block gate decides it.
+  const std::vector<std::uint8_t> code = {0x03, 0x03, 0x01, 0xD1, 0x01, 0xFE, 0xF4};
+
+  const auto go = [&](bool use_jit, int& hits, int& device_calls, std::size_t& compiles,
+                      seven::ExecutionResult& out, seven::CpuState& st) {
+    seven::Memory memory{};
+    memory.map(kBase, 0x1000);
+    ASSERT_TRUE(memory.write(kBase, code.data(), code.size()));
+    seven_jit::JitExecutor jit;
+    seven::Executor plain;
+    seven::Executor& exec = use_jit ? jit.interpreter() : plain;
+    const auto id = memory.map_mmio(
+        kMmio, 0x1000,
+        [&](std::uint64_t, void* dst, std::size_t size) {
+          std::memset(dst, 0, size);
+          if (device_calls++ == 0) {
+            EXPECT_NE(exec.add_instruction_hook([&](seven::InstructionHookContext&) {
+              ++hits;
+              return seven::InstructionHookResult{};
+            }), 0u);
+          }
+          return true;
+        },
+        [](std::uint64_t, const void*, std::size_t) { return true; });
+    ASSERT_NE(id, 0u);
+    st = seven::CpuState{};
+    st.mode = seven::ExecutionMode::long64;
+    st.rip = kBase;
+    st.rflags = 0x202;
+    st.gpr[3] = kMmio;
+    st.gpr[4] = 0x30000;
+    out = use_jit ? jit.run(st, memory, 64) : plain.run(st, memory, 64);
+    compiles = use_jit ? jit.compile_count() : 0;
+  };
+
+  int jit_hits = 0;
+  int interp_hits = 0;
+  int jit_device_calls = 0;
+  int interp_device_calls = 0;
+  std::size_t jit_compiles = 0;
+  std::size_t unused_compiles = 0;
+  seven::ExecutionResult jit_result{};
+  seven::ExecutionResult interp_result{};
+  seven::CpuState jit_state{};
+  seven::CpuState interp_state{};
+  go(true, jit_hits, jit_device_calls, jit_compiles, jit_result, jit_state);
+  go(false, interp_hits, interp_device_calls, unused_compiles, interp_result, interp_state);
+
+  ASSERT_GT(jit_device_calls, 0) << "the device was never read, so the hook was never installed";
+  ASSERT_GT(interp_device_calls, 0) << "the device was never read on the interpreter side either";
+  ASSERT_GT(jit_compiles, 0u)
+      << "the JIT compiled nothing here, so a matching hook count proves nothing";
+  ASSERT_GT(interp_hits, 0) << "the hook never fired at all, so there is nothing to compare";
+  EXPECT_EQ(jit_hits, interp_hits)
+      << "a hook installed from a device callback fired a different number of times under the JIT";
+  EXPECT_EQ(static_cast<int>(jit_result.reason), static_cast<int>(interp_result.reason));
+  EXPECT_EQ(jit_state.gpr, interp_state.gpr);
+  EXPECT_EQ(jit_state.rip, interp_state.rip);
+}
