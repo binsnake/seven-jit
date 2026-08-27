@@ -1,5 +1,6 @@
 #include <array>
 #include <cstdint>
+#include <cstring>
 #include <random>
 #include <span>
 #include <sstream>
@@ -830,4 +831,79 @@ TEST(KuberaJitFuzz, RandomIndirectBranchesMatchInterpreter) {
     EXPECT_GT(form_counts[i], 0) << "branch form " << i << " was never generated";
   }
   EXPECT_GT(wild_targets, 0) << "no unmapped target was ever tried";
+}
+
+// Self-modifying code, driven by the guest rather than by the harness. The existing SMC lane
+// rewrites the code page from the outside, between two runs, which is not the shape this project
+// exists for: a self-decrypting loop rewrites its own bytes with its own stores, from inside a block
+// that is already executing and already compiled.
+//
+// Pointing the generator's memory base at the code page is enough to produce that. The stores land
+// wherever the random displacements say, so the instruction stream rewrites itself mid-flight, and
+// the two engines have to stay in step through every re-decode. A stale compiled block surviving a
+// store that changed the bytes under it is the whole failure mode, and it shows up here as the JIT
+// retiring different instructions from the interpreter.
+TEST(KuberaJitFuzz, GuestDrivenSelfModifyingChainsMatchInterpreter) {
+  Rng rng(kDefaultSeed ^ 0x5E1F'0DEDull);
+  std::uniform_int_distribution<int> length_dist(kMinChainLength, kMaxChainLength);
+  constexpr std::size_t kBudget = 24;
+  // The generator bases every memory operand on rbp with a displacement of 0..127, so pointing rbp
+  // here keeps the stores inside the code page and mostly on top of the chain itself.
+  constexpr std::uint64_t kCodeWriteBase = kBase;
+
+  int diverged_from_plain_run = 0;
+  for (int trial = 0; trial < kTrials; ++trial) {
+    const int length = length_dist(rng);
+    const auto bytes = generate_chain_bytes(rng, length);
+
+    const auto prepare = [&](seven::Memory& memory, seven::CpuState& state) {
+      // Executable AND writable on purpose: this is the configuration where a guest store can
+      // invalidate compiled code, and the one the fast path has to refuse to handle inline.
+      memory.map(kBase, 0x1000, seven::kMemoryPermissionAll);
+      if (!memory.write(kBase, bytes.data(), bytes.size())) return false;
+      memory.map(kStackMid - 0x1000, 0x2000, seven::kMemoryPermissionReadWrite);
+      state = fuzz_seed_state();
+      state.gpr[5] = kCodeWriteBase;  // rbp
+      return true;
+    };
+
+    seven::Memory jit_memory{};
+    seven::CpuState jit_state{};
+    ASSERT_TRUE(prepare(jit_memory, jit_state));
+    seven_jit::JitExecutor jit_executor;
+    const auto jit_result = jit_executor.run(jit_state, jit_memory, kBudget);
+
+    seven::Memory interp_memory{};
+    seven::CpuState interp_state{};
+    ASSERT_TRUE(prepare(interp_memory, interp_state));
+    seven::Executor interpreter{};
+    const auto interp_result = interpreter.run(interp_state, interp_memory, kBudget);
+
+    ASSERT_EQ(static_cast<int>(jit_result.reason), static_cast<int>(interp_result.reason))
+        << "trial " << trial << " stop reasons differ: " << hex_dump(bytes);
+    ASSERT_EQ(jit_result.retired, interp_result.retired)
+        << "trial " << trial << " retired counts differ: " << hex_dump(bytes);
+    EXPECT_EQ(jit_state.rip, interp_state.rip)
+        << "trial " << trial << " rip differs: " << hex_dump(bytes);
+
+    for (std::size_t i = 0; i < 16; ++i) {
+      EXPECT_EQ(jit_state.gpr[i], interp_state.gpr[i])
+          << "trial " << trial << " gpr[" << i << "]: " << hex_dump(bytes);
+    }
+    EXPECT_EQ(jit_state.rflags, interp_state.rflags)
+        << "trial " << trial << " rflags: " << hex_dump(bytes);
+
+    // The code page itself, which is now also the data the chain was writing to.
+    std::array<std::uint8_t, 0x1000> jit_code{};
+    std::array<std::uint8_t, 0x1000> interp_code{};
+    ASSERT_TRUE(jit_memory.read(kBase, jit_code.data(), jit_code.size()));
+    ASSERT_TRUE(interp_memory.read(kBase, interp_code.data(), interp_code.size()));
+    EXPECT_EQ(jit_code, interp_code) << "trial " << trial << " code page: " << hex_dump(bytes);
+
+    // Counts the trials that actually rewrote something before finishing, so a lane that only ever
+    // generated harmless chains cannot pass by testing nothing.
+    if (std::memcmp(jit_code.data(), bytes.data(), bytes.size()) != 0) ++diverged_from_plain_run;
+  }
+
+  EXPECT_GT(diverged_from_plain_run, 0) << "no trial ever modified its own code, so nothing was tested";
 }

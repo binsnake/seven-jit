@@ -18,6 +18,24 @@ constexpr std::size_t kMaxLiftLength = 32;
 
 JitExecutor::JitExecutor() = default;
 
+namespace {
+
+// What the interpreter would have called this fault. seven_core decides between the two purely on
+// whether the address is canonical (handler_helpers.cpp's memory_fault), so the compiled path can
+// reach the same verdict from the address it already reports -- it used to call every memory fault
+// a page fault, which is the wrong exception for a guest handler to be handed and disagreed with
+// the interpreter on the same instruction.
+//
+// Canonical means bits 63:47 all equal bit 47, under the 48-bit virtual address space seven models.
+[[nodiscard]] seven::StopReason memory_fault_reason(std::uint64_t address) noexcept {
+  constexpr int kShift = 16;  // 64 - 48
+  const bool canonical =
+      (static_cast<std::int64_t>(address << kShift) >> kShift) == static_cast<std::int64_t>(address);
+  return canonical ? seven::StopReason::page_fault : seven::StopReason::general_protection;
+}
+
+}  // namespace
+
 JitExecutor::CacheEntry JitExecutor::compile_at(std::uint64_t rip, seven::Memory& memory,
                                                  seven::ExecutionMode mode) {
   CacheEntry entry;
@@ -333,8 +351,9 @@ seven::ExecutionResult JitExecutor::run(seven::CpuState& state, seven::Memory& m
       // whatever its handler returned -- a #DE out of a register-form DIV, or an opcode that isn't
       // implemented at all. Reporting all of those as a page fault would diverge from the
       // interpreter on the same instruction.
-      const auto reason = run_result.stop_reason != seven::StopReason::none ? run_result.stop_reason
-                                                                            : seven::StopReason::page_fault;
+      const auto reason = run_result.stop_reason != seven::StopReason::none
+                              ? run_result.stop_reason
+                              : memory_fault_reason(run_result.fault_address.value_or(0));
       const seven::ExceptionInfo exception{reason, run_result.fault_address.value_or(0), 0};
       return seven::ExecutionResult{reason, static_cast<std::uint64_t>(retired), exception,
                                      entry.instr_codes[fault_index]};

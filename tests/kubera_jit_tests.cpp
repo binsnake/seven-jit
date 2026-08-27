@@ -11,6 +11,7 @@
 #include "seven/flag_liveness.hpp"
 #include "seven/handler_helpers.hpp"
 #include "seven_jit/block_compiler.hpp"
+#include "seven_jit/jit_executor.hpp"
 
 // After the project headers, and with the macro guards: windows.h defines min/max as macros, which
 // collides with std::numeric_limits<seven::Float80>::min() in float80.hpp.
@@ -3014,4 +3015,63 @@ TEST(KuberaJit, AFaultingStoreStillLeavesItsFlagsBehind) {
 
   EXPECT_EQ(jit_state.rflags & kAluStatusFlagsMask, interp_state.rflags & kAluStatusFlagsMask)
       << "compiled code and the interpreter disagree about the flags a faulting store leaves";
+}
+
+// An invalid opcode is not an ordinary unsupported instruction. The interpreter routes it through
+// the trap hooks first, with TrapKind::invalid_opcode, and a hook is allowed to answer "handled" --
+// which is how an embedder emulates an instruction the core does not implement, and how it polices
+// the ones it does not want run.
+//
+// Trap hooks deliberately do NOT disable the JIT. block_liveness_eligible says so outright, and
+// justifies it by saying trap-kind instructions are always block-terminal. That holds for the
+// instructions in trap_kind_for_code, which classify_callout declines through is_trap_instruction.
+// It does not hold for Code::INVALID, whose trap is dispatched from its own branch in step_impl and
+// which is not in that table -- so the callout bridge inlined it, called the handler directly, and
+// the embedder's hook never ran.
+TEST(KuberaJit, AnInvalidOpcodeStillReachesTheTrapHook) {
+  // add eax, ecx ; (48 8F EF = pop with an invalid /5 extension) ; add eax, ecx
+  const std::vector<std::uint8_t> bytes = {0x01, 0xC8, 0x48, 0x8F, 0xEF, 0x01, 0xC8};
+
+  seven::Memory memory{};
+  memory.map(kBase, 0x1000);
+  ASSERT_TRUE(memory.write(kBase, bytes.data(), bytes.size()));
+
+  seven::CpuState state = seed_state();
+  seven_jit::JitExecutor jit_executor;
+
+  int hook_calls = 0;
+  const auto id = jit_executor.interpreter().add_trap_hook(
+      seven::TrapKind::invalid_opcode, [&](seven::TrapHookContext&) {
+        ++hook_calls;
+        // "handled" means the embedder emulated it: skip the instruction and keep going.
+        return seven::TrapHookResult{seven::TrapHookAction::handled, std::nullopt};
+      });
+  ASSERT_NE(id, 0u);
+
+  const auto result = jit_executor.run(state, memory, 3);
+
+  // The plain interpreter is the oracle for what "handled" then does. Where execution resumes
+  // depends on the length iced reports for an invalid encoding, which is its business, not this
+  // test's -- the only claim being made here is that the JIT does whatever the interpreter does.
+  seven::Memory interp_memory{};
+  interp_memory.map(kBase, 0x1000);
+  ASSERT_TRUE(interp_memory.write(kBase, bytes.data(), bytes.size()));
+  seven::CpuState interp_state = seed_state();
+  seven::Executor interpreter{};
+  int interp_hook_calls = 0;
+  const auto interp_id = interpreter.add_trap_hook(
+      seven::TrapKind::invalid_opcode, [&](seven::TrapHookContext&) {
+        ++interp_hook_calls;
+        return seven::TrapHookResult{seven::TrapHookAction::handled, std::nullopt};
+      });
+  ASSERT_NE(interp_id, 0u);
+  const auto interp_result = interpreter.run(interp_state, interp_memory, 3);
+
+  EXPECT_EQ(hook_calls, interp_hook_calls)
+      << "the embedder's invalid-opcode hook did not run the same number of times under the JIT";
+  EXPECT_GT(interp_hook_calls, 0) << "the interpreter did not reach the hook either, so nothing is proved";
+  EXPECT_EQ(static_cast<int>(result.reason), static_cast<int>(interp_result.reason));
+  EXPECT_EQ(result.retired, interp_result.retired);
+  EXPECT_EQ(state.rip, interp_state.rip);
+  EXPECT_EQ(state.gpr, interp_state.gpr);
 }

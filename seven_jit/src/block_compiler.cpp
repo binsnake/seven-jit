@@ -949,6 +949,15 @@ bool classify_callout(const iced_x86::Instruction& instr) {
   if (iced_x86::InstructionExtensions::flow_control(instr) != iced_x86::FlowControl::NEXT) return false;
   if (redirects_control_flow(instr.code())) return false;
   if (seven::Executor::is_trap_instruction(instr.code())) return false;
+  // Not covered by is_trap_instruction, and it has to be. An invalid opcode carries
+  // TrapKind::invalid_opcode, but step_impl dispatches that one from its own branch rather than
+  // through trap_kind_for_code, so the check above says no and the bridge used to inline it --
+  // calling the handler directly, which never runs the trap hooks. An embedder's hook is allowed to
+  // answer "handled" there and have execution carry on, so skipping it does not merely mislabel the
+  // stop, it discards the embedder's answer. Trap hooks deliberately do not disable the JIT
+  // (block_liveness_eligible), on the grounds that trap-kind instructions are always block-terminal,
+  // which is exactly the invariant this restores.
+  if (instr.code() == iced_x86::Code::INVALID) return false;
   if (touches_mmx_register(instr)) return false;
   if (!seven::Executor::simd_profile_allows(instr)) return false;
   if (seven::can_fault(instr)) return false;
