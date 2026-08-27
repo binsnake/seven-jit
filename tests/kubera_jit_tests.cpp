@@ -3665,3 +3665,69 @@ TEST(KuberaJit, EveryEmbedderHookSeesTheSameRunWithTheJitOn) {
     EXPECT_EQ(jit_state.gpr, interp_state.gpr) << names[kind];
   }
 }
+
+// An embedder rebuilding guest memory from inside a device callback, while a compiled block that
+// made that very access is still on the stack.
+//
+// restore_pages frees every PageEntry and builds new ones, so any cached host pointer into the old
+// ones dies with them. The compiled block is mid-instruction at that moment: it called the
+// trampoline, the trampoline called Memory::read, and the device callback is running underneath
+// both. What has to hold afterwards is that the block finishes on the rebuilt memory rather than
+// through a pointer to the freed original, and that the second instruction reads the restored
+// value rather than a stale one.
+TEST(KuberaJit, RebuildingMemoryFromInsideADeviceCallbackLeavesNothingStale) {
+  constexpr std::uint64_t kMmio = 0x50000;
+  constexpr std::uint64_t kData = 0x2000;
+  constexpr std::uint64_t kMarker = 0xAABBCCDD11223344ull;
+  // add rax, [rbp+0] then add rax, [rbx+0]. The first operand is the device, the second an
+  // ordinary page, so the block spans the callback and keeps going after it.
+  const std::vector<std::uint8_t> code = {0x48, 0x03, 0x45, 0x00, 0x48, 0x03, 0x03};
+
+  seven::Memory memory{};
+  memory.map(kBase, 0x1000);
+  ASSERT_TRUE(memory.write(kBase, code.data(), code.size()));
+  memory.map(kData, 0x1000, seven::kMemoryPermissionReadWrite);
+  ASSERT_TRUE(memory.write(kData, kMarker));
+
+  const auto snapshot = memory.snapshot_pages();
+  int callback_calls = 0;
+  const auto id = memory.map_mmio(
+      kMmio, 0x1000,
+      [&](std::uint64_t, void* dst, std::size_t size) {
+        ++callback_calls;
+        std::memset(dst, 0, size);
+        memory.restore_pages(snapshot);
+        return true;
+      },
+      [](std::uint64_t, const void*, std::size_t) { return true; });
+  ASSERT_NE(id, 0u);
+
+  seven::CpuState state = seed_state();
+  state.gpr[5] = kMmio;   // rbp, the device
+  state.gpr[3] = kData;   // rbx, an ordinary page
+  state.gpr[0] = 0;
+  seven_jit::JitExecutor jit;
+  const auto result = jit.run(state, memory, 2);
+
+  EXPECT_EQ(callback_calls, 1) << "the callback never ran, so nothing was rebuilt mid-block";
+  EXPECT_EQ(static_cast<int>(result.reason), static_cast<int>(seven::StopReason::execution_limit));
+  EXPECT_EQ(result.retired, 2u) << "the block did not finish after memory was rebuilt under it";
+  EXPECT_EQ(state.gpr[0], kMarker) << "the read after the rebuild did not see the restored page";
+
+  // Why this is safe is worth stating, because it is not "the cache was invalidated in time".
+  // Registering any mmio region takes the whole jit_tlb out of service: refresh_jit_tlb_slot
+  // declines to populate anything while jit_fast_path_blocked is set, and the emitted fast path
+  // re-checks that flag on every access. So in this configuration there is no cached host pointer
+  // for the restore to invalidate in the first place.
+  //
+  // That is asserted rather than described, because checking slot coherence here would pass no
+  // matter what -- there are never any slots to be stale, so removing restore_pages own
+  // invalidation does not fail this test. The coherence of populated slots across restore_pages is
+  // covered by EveryMappingMutatorLeavesTheJitTlbCoherent, where the cache is actually warm.
+  EXPECT_TRUE(memory.jit_fast_path_blocked)
+      << "an mmio region must keep the fast path out of service for the whole run";
+  for (const auto& slot : memory.jit_tlb) {
+    EXPECT_EQ(slot.guest_page, ~0ull)
+        << "a slot was cached even though a device model is installed";
+  }
+}
