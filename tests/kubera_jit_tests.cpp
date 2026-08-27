@@ -3,6 +3,7 @@
 #include <span>
 #include <vector>
 
+#include <cstdio>
 #include <cstring>
 #include <gtest/gtest.h>
 #include <iced_x86/decoder.hpp>
@@ -2965,4 +2966,52 @@ TEST(KuberaJit, TheEmittedStoreIsUsedOnDataPagesAndNeverOnExecutableOnes) {
       << "the emitted store never engaged on a plain data page";
   EXPECT_EQ(hits_from_two_pushes(seven::kMemoryPermissionAll), 0u)
       << "a store to an executable page took the fast path, so it could not have moved the code epoch";
+}
+
+// seven_core's handlers commit flags before attempting a write-back, so an instruction that faults
+// on its store still leaves its flags behind. The instruction that would have overwritten them
+// never runs, which makes that write observable and therefore live -- but flag liveness used to
+// decide it was dead, because the fault-capable case only protected writes made EARLIER in the
+// block, not the faulting instruction's own.
+//
+// Found by the fault-agreement fuzz lane. xor writes the flags, sar would overwrite them, and the
+// xor's store into a read-only page means it never gets there.
+TEST(KuberaJit, AFaultingStoreStillLeavesItsFlagsBehind) {
+  const std::vector<std::uint8_t> bytes = {0x31, 0x55, 0x26, 0x48, 0xD1, 0xFF};  // xor [rbp+0x26],edx; sar rdi,1
+  constexpr std::uint64_t kReadOnlyBase = 0x2000;
+  constexpr auto kReadOnly = static_cast<seven::MemoryPermissionMask>(seven::MemoryPermission::read);
+
+  const auto instrs = decode_all(bytes);
+  ASSERT_EQ(instrs.size(), 2u);
+  std::vector<const iced_x86::Instruction*> ptrs;
+  std::vector<std::uint64_t> masks;
+  liveness_for(instrs, ptrs, masks);
+  EXPECT_EQ(masks[0], 0u) << "a store that can fault must keep its own flag write";
+
+  seven_jit::BlockCompiler compiler;
+  const auto compiled = compiler.compile(ptrs, masks);
+  ASSERT_TRUE(compiled.has_value());
+
+  seven::Memory jit_memory{};
+  jit_memory.map(kReadOnlyBase, 0x1000, kReadOnly);
+  seven::CpuState jit_state = seed_state();
+  jit_state.gpr[5] = kReadOnlyBase;  // rbp
+  jit_state.rflags = 0x202;
+  const auto jit_result = compiled->run(jit_state, jit_memory);
+  ASSERT_TRUE(jit_result.fault_address.has_value());
+  ASSERT_EQ(jit_result.instructions_completed, 0u);
+
+  seven::Memory interp_memory{};
+  interp_memory.map(kBase, 0x1000);
+  ASSERT_TRUE(interp_memory.write(kBase, bytes.data(), bytes.size()));
+  interp_memory.map(kReadOnlyBase, 0x1000, kReadOnly);
+  seven::CpuState interp_state = seed_state();
+  interp_state.gpr[5] = kReadOnlyBase;
+  interp_state.rflags = 0x202;
+  seven::Executor executor{};
+  const auto interp_result = executor.run(interp_state, interp_memory, instrs.size());
+  ASSERT_NE(interp_result.reason, seven::StopReason::execution_limit);
+
+  EXPECT_EQ(jit_state.rflags & kAluStatusFlagsMask, interp_state.rflags & kAluStatusFlagsMask)
+      << "compiled code and the interpreter disagree about the flags a faulting store leaves";
 }

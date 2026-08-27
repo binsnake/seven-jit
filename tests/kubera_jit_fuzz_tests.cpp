@@ -448,3 +448,84 @@ TEST(KuberaJitFuzz, RandomSelfModifyingChainsMatchInterpreter) {
         << "trial " << trial << " rflags after SMC";
   }
 }
+
+// Both lanes above require that nothing faults, so neither says anything about the case an
+// embedder's isolation actually rests on: when an access is refused, is it refused the same way in
+// both engines? A compiled block that faults one instruction later than the interpreter has run an
+// access the guest was not entitled to.
+//
+// Same chains, but rbp's page is read-only, so a large share of the generated stores are refused.
+// The interesting comparison is no longer the final state alone but where each engine stopped.
+TEST(KuberaJitFuzz, RandomChainsFaultAtTheSamePlaceAsTheInterpreter) {
+  Rng rng(kDefaultSeed ^ 0x0DD0'FACEull);
+  std::uniform_int_distribution<int> length_dist(kMinChainLength, kMaxChainLength);
+
+  const auto map_regions = [](seven::Memory& memory) {
+    memory.map(kBase, 0x1000);
+    memory.map(kDataBase, 0x1000, static_cast<seven::MemoryPermissionMask>(seven::MemoryPermission::read));
+    memory.map(kStackMid - 0x1000, 0x2000, seven::kMemoryPermissionReadWrite);
+  };
+
+  int refused = 0;
+  for (int trial = 0; trial < kTrials; ++trial) {
+    const int length = length_dist(rng);
+    const auto bytes = generate_chain_bytes(rng, length);
+    const auto instrs = decode_all(bytes);
+    ASSERT_EQ(instrs.size(), static_cast<std::size_t>(length));
+
+    std::vector<const iced_x86::Instruction*> instr_ptrs;
+    std::vector<std::uint64_t> dead_masks;
+    liveness_for(instrs, instr_ptrs, dead_masks);
+
+    seven_jit::BlockCompiler compiler;
+    const auto compiled = compiler.compile(instr_ptrs, dead_masks);
+    ASSERT_TRUE(compiled.has_value()) << "trial " << trial << " declined: " << hex_dump(bytes);
+    ASSERT_EQ(compiled->instructions_compiled(), instrs.size());
+
+    seven::CpuState jit_state = fuzz_seed_state();
+    seven::Memory jit_memory{};
+    map_regions(jit_memory);
+    const auto jit_result = compiled->run(jit_state, jit_memory);
+
+    seven::CpuState interp_state = fuzz_seed_state();
+    seven::Memory interp_memory{};
+    map_regions(interp_memory);
+    ASSERT_TRUE(interp_memory.write(kBase, bytes.data(), bytes.size()));
+    seven::Executor executor{};
+    const auto interp_result = executor.run(interp_state, interp_memory, instrs.size());
+
+    const bool interp_faulted = interp_result.reason != seven::StopReason::execution_limit;
+    if (interp_faulted) ++refused;
+
+    ASSERT_EQ(jit_result.fault_address.has_value(), interp_faulted)
+        << "trial " << trial << " one engine faulted and the other did not: " << hex_dump(bytes);
+    ASSERT_EQ(jit_result.instructions_completed, interp_result.retired)
+        << "trial " << trial << " engines stopped at different instructions: " << hex_dump(bytes);
+
+    for (std::size_t i = 0; i < 16; ++i) {
+      EXPECT_EQ(jit_state.gpr[i], interp_state.gpr[i])
+          << "trial " << trial << " gpr[" << i << "], bytes: " << hex_dump(bytes);
+    }
+    // rip is deliberately not compared. A CompiledBlock leaves it alone and JitExecutor advances it
+    // afterwards from instructions_completed, which is the value checked above, so at this level the
+    // two engines are not describing the same thing.
+    EXPECT_EQ(jit_state.rflags & kAluStatusFlagsMask, interp_state.rflags & kAluStatusFlagsMask)
+        << "trial " << trial << " rflags, bytes: " << hex_dump(bytes);
+
+    std::array<std::uint8_t, 0x1000> jit_data{};
+    std::array<std::uint8_t, 0x1000> interp_data{};
+    ASSERT_TRUE(jit_memory.read(kDataBase, jit_data.data(), jit_data.size()));
+    ASSERT_TRUE(interp_memory.read(kDataBase, interp_data.data(), interp_data.size()));
+    EXPECT_EQ(jit_data, interp_data)
+        << "trial " << trial << " read-only page differs, bytes: " << hex_dump(bytes);
+
+    std::array<std::uint8_t, 0x2000> jit_stack{};
+    std::array<std::uint8_t, 0x2000> interp_stack{};
+    ASSERT_TRUE(jit_memory.read(kStackMid - 0x1000, jit_stack.data(), jit_stack.size()));
+    ASSERT_TRUE(interp_memory.read(kStackMid - 0x1000, interp_stack.data(), interp_stack.size()));
+    EXPECT_EQ(jit_stack, interp_stack) << "trial " << trial << " stack, bytes: " << hex_dump(bytes);
+  }
+
+  // A lane where nothing was ever refused would compare two engines doing the same easy thing.
+  EXPECT_GT(refused, 0) << "no generated chain was ever refused, so this lane tested nothing new";
+}
