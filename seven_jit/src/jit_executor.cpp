@@ -90,8 +90,9 @@ JitExecutor::CacheEntry JitExecutor::compile_at(std::uint64_t rip, seven::Memory
   // changes when it is read cannot tell the difference between a real fetch and a speculative one,
   // so pointing rip at a device was enough to make the JIT perturb it in ways the guest's own
   // instructions never would. Declining hands the span to the interpreter, whose device traffic is
-  // exactly what the executed instructions imply.
-  if (memory.is_mmio_address(rip)) {
+  // exactly what the executed instructions imply. The test is the whole fetch window rather than rip
+  // alone, since a region starting a few bytes in still shadows bytes this block would compile.
+  if (memory.mmio_overlaps(rip, 256)) {
     stamp_pages();
     return entry;
   }

@@ -3947,3 +3947,45 @@ TEST(KuberaJit, AFaultHookGetsAChanceToRecoverInsideACompiledBlock) {
   EXPECT_EQ(std::get<3>(interp_run), 1);
   EXPECT_EQ(jit_run, interp_run) << "the compiled block faulted without ever consulting the fault hook";
 }
+
+TEST(KuberaJit, ADeviceInsideTheFetchWindowIsNotCompiledFromPageBytes) {
+  constexpr std::uint64_t kProg = 0x1000;
+  // Past rip, but well inside the 256 bytes compile_at fetches in one go.
+  constexpr std::uint64_t kDevice = kProg + 0x30;
+
+  const auto go = [&](bool use_jit) {
+    seven::Memory memory{};
+    memory.map(kProg, 0x1000);
+    std::vector<std::uint8_t> code;
+    for (int i = 0; i < 24; ++i) {
+      code.insert(code.end(), {0x83, 0xC0, 0x01});  // add eax,1
+    }
+    code.push_back(0xF4);
+    EXPECT_TRUE(memory.write(kProg, code.data(), code.size()));
+
+    // Answers every fetch with hlt, so the page bytes under it are simply not what runs.
+    const auto id = memory.map_mmio(
+        kDevice, 0x20,
+        [](std::uint64_t, void* dst, std::size_t size) {
+          std::memset(dst, 0xF4, size);
+          return true;
+        },
+        [](std::uint64_t, const void*, std::size_t) { return true; });
+    EXPECT_NE(id, 0u);
+
+    seven::CpuState state{};
+    state.mode = seven::ExecutionMode::long64;
+    state.rip = kProg;
+    state.rflags = 0x202;
+    state.gpr[4] = kProg + 0x800;
+    seven_jit::JitExecutor jit{};
+    const auto result = use_jit ? jit.run(state, memory, 64) : jit.interpreter().run(state, memory, 64);
+    return std::pair{result.reason, state.gpr[0]};
+  };
+
+  const auto interp_run = go(false);
+  const auto jit_run = go(true);
+  EXPECT_EQ(interp_run.first, seven::StopReason::halted);
+  EXPECT_EQ(interp_run.second, 16u) << "the device should have ended the run at kProg+0x30";
+  EXPECT_EQ(jit_run, interp_run) << "the block was compiled from the page bytes under the device";
+}
