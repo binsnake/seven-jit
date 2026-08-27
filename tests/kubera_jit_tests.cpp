@@ -2804,3 +2804,128 @@ TEST(KuberaJit, AWarmFastPathStillHonoursALaterReprotect) {
   EXPECT_TRUE(result.fault_address.has_value())
       << "the store should have faulted rather than completed";
 }
+
+// The emitted fast path decides a load is permitted with `test permissions, 7`, i.e. any one of
+// read/write/execute will do. That looks too permissive next to a plain reading of the permission
+// bits, but it is exactly what Memory::has_permission grants a data_read, where write and execute
+// each imply read. The two are equivalent today and have to stay that way: tightening the JIT
+// alone would make it fault where the interpreter does not, and loosening the interpreter alone
+// would hand the JIT a page it should have refused.
+//
+// Write-only is the case that separates the two rules, and PUSH is how a slot for such a page gets
+// warmed in the first place, being a write with no accompanying read.
+TEST(KuberaJit, AWarmWriteOnlyPageReadsTheSameWayItDoesInTheInterpreter) {
+  constexpr std::uint64_t kDataBase = 0x2000;
+  constexpr auto kWriteOnly = static_cast<seven::MemoryPermissionMask>(seven::MemoryPermission::write);
+  constexpr std::uint64_t kSeeded = 0x0123'4567'89AB'CDEFull;
+  const std::vector<std::uint8_t> read_bytes = {0x48, 0x03, 0x43, 0x08};  // add rax, [rbx+8]
+
+  seven::CpuState interp_state = seed_state();
+  {
+    seven::Memory memory{};
+    memory.map(kBase, 0x1000);
+    ASSERT_TRUE(memory.write(kBase, read_bytes.data(), read_bytes.size()));
+    memory.map(kDataBase, 0x1000, kWriteOnly);
+    std::memcpy(memory.page_data(kDataBase / seven::Memory::kPageSize) + 8, &kSeeded, sizeof(kSeeded));
+    interp_state.gpr[3] = kDataBase;
+    interp_state.gpr[0] = 0;
+    seven::Executor executor{};
+    (void)executor.run(interp_state, memory, 1);
+  }
+
+  seven::Memory memory{};
+  memory.map(kDataBase, 0x1000, kWriteOnly);
+  std::memcpy(memory.page_data(kDataBase / seven::Memory::kPageSize) + 8, &kSeeded, sizeof(kSeeded));
+
+  // push rax, to warm the slot for a page no read has ever touched.
+  {
+    const std::vector<std::uint8_t> push_bytes = {0x50};
+    const auto instrs = decode_all(push_bytes);
+    std::vector<const iced_x86::Instruction*> ptrs;
+    std::vector<std::uint64_t> masks;
+    liveness_for(instrs, ptrs, masks);
+    seven_jit::BlockCompiler compiler;
+    const auto compiled = compiler.compile(ptrs, masks);
+    ASSERT_TRUE(compiled.has_value());
+    seven::CpuState state = seed_state();
+    state.gpr[4] = kDataBase + 0x100;  // rsp, so the push lands inside the write-only page
+    ASSERT_FALSE(compiled->run(state, memory).fault_address.has_value())
+        << "a push to a write-only page is allowed";
+  }
+  const auto& slot = memory.jit_tlb[(kDataBase / seven::Memory::kPageSize) & (seven::Memory::kJitTlbSize - 1)];
+  ASSERT_EQ(slot.guest_page, kDataBase / seven::Memory::kPageSize) << "the push did not warm the slot";
+  ASSERT_EQ(slot.permissions, kWriteOnly);
+
+  const auto instrs = decode_all(read_bytes);
+  std::vector<const iced_x86::Instruction*> ptrs;
+  std::vector<std::uint64_t> masks;
+  liveness_for(instrs, ptrs, masks);
+  seven_jit::BlockCompiler compiler;
+  const auto compiled = compiler.compile(ptrs, masks);
+  ASSERT_TRUE(compiled.has_value());
+  seven::CpuState jit_state = seed_state();
+  jit_state.gpr[3] = kDataBase;
+  jit_state.gpr[0] = 0;
+  const auto result = compiled->run(jit_state, memory);
+
+  EXPECT_EQ(jit_state.gpr[0], interp_state.gpr[0])
+      << "the warm fast path and the interpreter disagree about a write-only page";
+  EXPECT_EQ(result.fault_address.has_value(), interp_state.gpr[0] == 0)
+      << "one of them faulted and the other did not";
+}
+
+// The mirror image, and the one that actually bites. A read-only page gets its slot warmed by a
+// load, which caches permissions that do not include write. Every later store to that page has to
+// keep failing the fast path's write gate and fall through to the slow path that refuses it.
+//
+// Unlike the read gate, this one cannot be checked by tightening it: a fast path that declines an
+// access simply defers to the slow path, which reaches the same answer. It is the loosening
+// direction that matters, and a loosened write gate here is a direct write through a cached host
+// pointer to a page the guest was told it may not write.
+TEST(KuberaJit, AWarmReadOnlyPageStillRefusesAStore) {
+  constexpr std::uint64_t kDataBase = 0x2000;
+  constexpr auto kReadOnly = static_cast<seven::MemoryPermissionMask>(seven::MemoryPermission::read);
+  constexpr std::uint64_t kOriginal = 0x1122'3344'5566'7788ull;
+
+  // add [rbx+0x10], rax -- reads the target and then stores to it, so one block both warms the
+  // slot and attempts the store the warm slot must not permit.
+  const std::vector<std::uint8_t> bytes = {0x48, 0x01, 0x43, 0x10};
+  const auto instrs = decode_all(bytes);
+  std::vector<const iced_x86::Instruction*> ptrs;
+  std::vector<std::uint64_t> masks;
+  liveness_for(instrs, ptrs, masks);
+  seven_jit::BlockCompiler compiler;
+  const auto compiled = compiler.compile(ptrs, masks);
+  ASSERT_TRUE(compiled.has_value());
+  ASSERT_EQ(compiled->instructions_compiled(), 1u);
+
+  seven::Memory memory{};
+  memory.map(kDataBase, 0x1000, kReadOnly);
+  auto* page = memory.page_data(kDataBase / seven::Memory::kPageSize);
+  std::memcpy(page + 0x10, &kOriginal, sizeof(kOriginal));
+
+  const auto stored = [&]() {
+    std::uint64_t value = 0;
+    std::memcpy(&value, page + 0x10, sizeof(value));
+    return value;
+  };
+  const auto attempt_store = [&]() {
+    seven::CpuState state = seed_state();
+    state.gpr[3] = kDataBase;
+    state.gpr[0] = 0x1111'1111'1111'1111ull;
+    return compiled->run(state, memory);
+  };
+
+  // First pass: the load misses, warms the slot, and the store is refused.
+  EXPECT_TRUE(attempt_store().fault_address.has_value());
+  const auto& slot = memory.jit_tlb[(kDataBase / seven::Memory::kPageSize) & (seven::Memory::kJitTlbSize - 1)];
+  ASSERT_EQ(slot.guest_page, kDataBase / seven::Memory::kPageSize) << "the load did not warm the slot";
+  ASSERT_EQ(slot.permissions, kReadOnly);
+  EXPECT_EQ(stored(), kOriginal);
+
+  // Second pass, now with the load taking the fast path: the store must still be refused.
+  const auto hits_before = memory.jit_fast_path_hits;
+  EXPECT_TRUE(attempt_store().fault_address.has_value());
+  EXPECT_GT(memory.jit_fast_path_hits, hits_before) << "the fast path never engaged, nothing proven";
+  EXPECT_EQ(stored(), kOriginal) << "compiled code stored into a read-only page";
+}
