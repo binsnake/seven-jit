@@ -195,13 +195,15 @@ endif()
 
 add_library(seven_jit STATIC
   seven_jit/src/block_compiler.cpp
+  seven_jit/src/jit_classify.cpp
   seven_jit/src/jit_executor.cpp
+  seven_jit/src/jit_trampolines.cpp
 )
 target_include_directories(seven_jit PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/seven_jit/include")
 target_link_libraries(seven_jit PUBLIC seven_core asmjit::asmjit)
 if(WIN32)
   # RtlAddGrowableFunctionTable/RtlGrowFunctionTable/RtlDeleteGrowableFunctionTable
-  # (block_compiler.cpp's UnwindAwareJitRuntime) resolve against ntdll, not a
+  # (jit_unwind.hpp's UnwindAwareJitRuntime) resolve against ntdll, not a
   # normal SDK import lib.
   target_link_libraries(seven_jit PUBLIC ntdll)
 endif()
