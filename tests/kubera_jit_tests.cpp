@@ -3,6 +3,7 @@
 #include <span>
 #include <vector>
 
+#include <algorithm>
 #include <cstdio>
 #include <cstring>
 #include <gtest/gtest.h>
@@ -3211,4 +3212,129 @@ TEST(KuberaJit, StringInstructionsAreNeverCompiled) {
     EXPECT_FALSE(compiled.has_value() && compiled->instructions_compiled() == 1)
         << c.name << " is being compiled, which the rep-prefixed forms cannot survive";
   }
+}
+
+// The sweep above compiles one instruction at a time, and a one-instruction block has every flag
+// live on the way out -- so every dead-flags mask it ever handed the compiler was zero, and the
+// elision path it exists to enable went completely unexercised.
+//
+// Elision needs a second instruction to do the covering. This pairs every distinct Code the
+// compiler accepts with a few that overwrite all the ALU flags without reading one, which is the
+// shape that lets liveness call the first instruction's flag write dead, and runs each pair against
+// both a writable and a read-only data page. The read-only half is the interesting one: a covered
+// write whose instruction faults is a write the guest still sees, because the covering instruction
+// never runs. Reverting the fix for that in seven_core makes this fail across hundreds of forms.
+TEST(KuberaJit, AcceptedInstructionPairsMatchTheInterpreterWithFlagsElided) {
+  constexpr std::uint64_t kCode = 0x1000;
+  constexpr std::uint64_t kData = 0x40000;
+  const std::vector<std::vector<std::uint8_t>> prefixes = {
+      {}, {0x0F}, {0x66}, {0x66, 0x0F}, {0xF2}, {0xF2, 0x0F}, {0xF3}, {0xF3, 0x0F},
+      {0x48}, {0x48, 0x0F}, {0x4C}, {0x66, 0x48, 0x0F},
+      {0x0F, 0x38}, {0x66, 0x0F, 0x38}, {0x0F, 0x3A}, {0x66, 0x0F, 0x3A},
+      {0xC5, 0xF9}, {0xC5, 0xFD}, {0xC4, 0xE2, 0x7D}, {0x62, 0xF1, 0x7C, 0x08},
+  };
+  const std::uint8_t modrms[] = {0x00, 0x05, 0x45, 0x08, 0xC0, 0xC1, 0xD1, 0xEF};
+
+  // One representative encoding per distinct Code the compiler accepts.
+  std::vector<std::vector<std::uint8_t>> reps;
+  std::vector<int> seen_codes;
+  for (const auto& prefix : prefixes) {
+    for (unsigned opcode = 0; opcode < 256; ++opcode) {
+      for (const auto modrm : modrms) {
+        std::vector<std::uint8_t> bytes = prefix;
+        bytes.push_back(static_cast<std::uint8_t>(opcode));
+        bytes.push_back(modrm);
+        for (int i = 0; i < 8; ++i) bytes.push_back(0x11);
+        iced_x86::Decoder probe(64, std::span<const std::uint8_t>(bytes.data(), bytes.size()), kCode);
+        const auto decoded = probe.decode();
+        if (!decoded.has_value() || decoded.value().code() == iced_x86::Code::INVALID) continue;
+        bytes.resize(decoded.value().length());
+        const int code = static_cast<int>(decoded.value().code());
+        if (std::find(seen_codes.begin(), seen_codes.end(), code) != seen_codes.end()) continue;
+        const auto one = decode_all(bytes);
+        if (one.size() != 1) continue;
+        std::vector<const iced_x86::Instruction*> single_ptrs;
+        std::vector<std::uint64_t> single_masks;
+        liveness_for(one, single_ptrs, single_masks);
+        seven_jit::BlockCompiler single_compiler;
+        const auto single = single_compiler.compile(single_ptrs, single_masks);
+        if (!single.has_value() || single->instructions_compiled() != 1) continue;
+        seen_codes.push_back(code);
+        reps.push_back(bytes);
+      }
+    }
+  }
+
+  const std::vector<std::vector<std::uint8_t>> covers = {
+      {0x48, 0x01, 0xC8},  // add rax, rcx
+      {0x48, 0x39, 0xC8},  // cmp rax, rcx
+      {0x48, 0xD1, 0xFF},  // sar rdi, 1
+      {0x48, 0x85, 0xC0},  // test rax, rax
+  };
+
+  int pairs = 0;
+  int elided = 0;
+  for (const auto& rep : reps) {
+    for (const auto& cover : covers) {
+      for (int read_only = 0; read_only < 2; ++read_only) {
+        std::vector<std::uint8_t> bytes = rep;
+        bytes.insert(bytes.end(), cover.begin(), cover.end());
+        const auto instrs = decode_all(bytes);
+        if (instrs.size() != 2) continue;
+        std::vector<const iced_x86::Instruction*> ptrs;
+        std::vector<std::uint64_t> masks;
+        liveness_for(instrs, ptrs, masks);
+        seven_jit::BlockCompiler compiler;
+        const auto compiled = compiler.compile(ptrs, masks);
+        if (!compiled.has_value() || compiled->instructions_compiled() != 2) continue;
+        ++pairs;
+        if (masks[0] != 0) ++elided;
+
+        const auto prepare = [&](seven::Memory& memory, seven::CpuState& state) {
+          memory.map(kCode, 0x1000, seven::kMemoryPermissionAll);
+          memory.write(kCode, bytes.data(), bytes.size());
+          memory.map(kData, 0x4000,
+                     read_only ? static_cast<seven::MemoryPermissionMask>(seven::MemoryPermission::read)
+                               : seven::kMemoryPermissionReadWrite);
+          state = seed_state();
+          state.rip = kCode;
+          for (int i = 0; i < 16; ++i) state.gpr[i] = kData + 0x800;
+          state.gpr[1] = 3;
+          state.rflags = 0x202;
+          state.mxcsr = 0x1F80;
+        };
+        seven::Memory jit_memory{};
+        seven::CpuState jit_state{};
+        prepare(jit_memory, jit_state);
+        const auto jit_result = compiled->run(jit_state, jit_memory);
+
+        seven::Memory interp_memory{};
+        seven::CpuState interp_state{};
+        prepare(interp_memory, interp_state);
+        seven::Executor interpreter{};
+        const auto interp_result = interpreter.run(interp_state, interp_memory, 2);
+
+        std::string label = "read_only=" + std::to_string(read_only) + ", bytes";
+        for (const auto b : bytes) {
+          char buf[8];
+          std::snprintf(buf, sizeof(buf), " %02x", static_cast<unsigned>(b));
+          label += buf;
+        }
+
+        ASSERT_EQ(jit_result.instructions_completed, interp_result.retired)
+            << "engines stopped at different instructions: " << label;
+        ASSERT_EQ(jit_state.gpr, interp_state.gpr) << "registers differ: " << label;
+        ASSERT_EQ(jit_state.rflags & kAluStatusFlagsMask, interp_state.rflags & kAluStatusFlagsMask)
+            << "flags differ: " << label;
+        for (std::size_t v = 0; v < 32; ++v) {
+          ASSERT_TRUE(jit_state.vectors[v].value == interp_state.vectors[v].value)
+              << "vector " << v << " differs: " << label;
+        }
+      }
+    }
+  }
+
+  EXPECT_GT(pairs, 5000) << "almost no pairs compiled, so this covers nothing";
+  EXPECT_GT(elided, 500)
+      << "no pair ever had a flag write elided, so the path this test exists for went unexercised";
 }
