@@ -135,9 +135,17 @@ JitExecutor::CacheEntry JitExecutor::compile_at(std::uint64_t rip, seven::Memory
     return entry;
   }
 
-  // Full span compiled -- safe to elide. The whole thing runs as one atomic native call (no
-  // memory operands, no faults, nothing that can be interrupted mid-way in this instruction
-  // subset), so a masked write's covering instruction is always part of the same call.
+  // Full span compiled -- safe to elide, but not for the reason this comment used to give. It said
+  // the span runs as one atomic native call with no memory operands and no faults, which stopped
+  // being true once memory operands were compiled: a block can now fault partway and return with
+  // some of its instructions never run, which is exactly the case the partial-coverage branch above
+  // refuses to elide across.
+  //
+  // What makes it safe is compute_flag_liveness itself. It treats a fault-capable instruction as
+  // reading every flag, so no write before a possible fault is ever masked across it, and it keeps
+  // the faulting instruction's own write when the fault could land after the flags are set. The
+  // guarantee needed here is that a masked write's covering instruction really runs, and liveness
+  // only masks writes where that holds.
   std::vector<seven::FlagLivenessInstr> liveness_instrs;
   liveness_instrs.reserve(instrs.size());
   for (const auto& instr : instrs) liveness_instrs.push_back({&instr, 0});

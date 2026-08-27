@@ -285,6 +285,11 @@ struct DescribedInstr {
   std::int64_t src_imm = 0;
 };
 
+// The frame's scratch slot, where every memory operand's value is staged on its way to or from the
+// trampolines. Declared here as well as used in compile() below because describe() has to refuse
+// any width it could not hold.
+constexpr int kScratchSlotBytes = 8;
+
 // Attempts to describe one instruction as a supported ALU op: register, immediate, or memory
 // source; register or memory destination; 32- or 64-bit width. Returns false for anything else --
 // callers treat that as "stop compiling here," not an error. At most one of {dst, src} can be
@@ -297,6 +302,12 @@ bool describe(const iced_x86::Instruction& instr, DescribedInstr& out) {
 
   out.op = form.op;
   out.width = form.width;
+  // A memory operand's value travels through the frame's scratch slot, which is 8 bytes with the
+  // branch-target slot immediately after it, so a wider access would have the trampoline write
+  // straight through the frame. Every form in the table above is 4 or 8 and the fast path checks
+  // for those two by name; this makes the frame's side of that agreement a checked property rather
+  // than a remembered one, and declining costs nothing because nothing produces another width.
+  if (out.width > kScratchSlotBytes) return false;
 
   if (form.dst_is_op0) {
     if (instr.op0_kind() == iced_x86::OpKind::REGISTER) {

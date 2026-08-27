@@ -529,3 +529,69 @@ TEST(KuberaJitFuzz, RandomChainsFaultAtTheSamePlaceAsTheInterpreter) {
   // A lane where nothing was ever refused would compare two engines doing the same easy thing.
   EXPECT_GT(refused, 0) << "no generated chain was ever refused, so this lane tested nothing new";
 }
+
+// The lane above drives BlockCompiler directly, which leaves rip alone -- JitExecutor is what
+// advances it, by summing the lengths of however many instructions actually retired. On the fault
+// path that sum is the only thing deciding which guest bytes run next, and until now it was covered
+// only by a handful of hand-written cases. A rip that comes out one instruction off after a refused
+// store puts the guest somewhere it never asked to be.
+//
+// So: same chains, same read-only data page, but through the full JitExecutor (cache, block
+// chaining, fault path) against the interpreter, and this time rip is part of the comparison.
+TEST(KuberaJitFuzz, JitExecutorAndInterpreterAgreeAcrossRefusedStores) {
+  Rng rng(kDefaultSeed ^ 0x1CE0'BEEFull);
+  std::uniform_int_distribution<int> length_dist(kMinChainLength, kMaxChainLength);
+
+  const auto map_regions = [](seven::Memory& memory, const std::vector<std::uint8_t>& bytes) {
+    memory.map(kBase, 0x1000);
+    if (!memory.write(kBase, bytes.data(), bytes.size())) return false;
+    memory.map(kDataBase, 0x1000, static_cast<seven::MemoryPermissionMask>(seven::MemoryPermission::read));
+    memory.map(kStackMid - 0x1000, 0x2000, seven::kMemoryPermissionReadWrite);
+    return true;
+  };
+
+  int refused = 0;
+  for (int trial = 0; trial < kTrials; ++trial) {
+    const int length = length_dist(rng);
+    const auto bytes = generate_chain_bytes(rng, length);
+    const auto instrs = decode_all(bytes);
+    ASSERT_EQ(instrs.size(), static_cast<std::size_t>(length));
+
+    seven::Memory jit_memory{};
+    ASSERT_TRUE(map_regions(jit_memory, bytes));
+    seven::CpuState jit_state = fuzz_seed_state();
+    seven_jit::JitExecutor jit_executor;
+    const auto jit_result = jit_executor.run(jit_state, jit_memory, instrs.size());
+
+    seven::Memory interp_memory{};
+    ASSERT_TRUE(map_regions(interp_memory, bytes));
+    seven::CpuState interp_state = fuzz_seed_state();
+    seven::Executor interpreter{};
+    const auto interp_result = interpreter.run(interp_state, interp_memory, instrs.size());
+
+    if (interp_result.reason != seven::StopReason::execution_limit) ++refused;
+
+    ASSERT_EQ(static_cast<int>(jit_result.reason), static_cast<int>(interp_result.reason))
+        << "trial " << trial << " stop reasons differ: " << hex_dump(bytes);
+    ASSERT_EQ(jit_result.retired, interp_result.retired)
+        << "trial " << trial << " retired counts differ: " << hex_dump(bytes);
+    EXPECT_EQ(jit_state.rip, interp_state.rip)
+        << "trial " << trial << " rip differs, so the two would run different bytes next: "
+        << hex_dump(bytes);
+
+    for (std::size_t i = 0; i < 16; ++i) {
+      EXPECT_EQ(jit_state.gpr[i], interp_state.gpr[i])
+          << "trial " << trial << " gpr[" << i << "]: " << hex_dump(bytes);
+    }
+    EXPECT_EQ(jit_state.rflags & kAluStatusFlagsMask, interp_state.rflags & kAluStatusFlagsMask)
+        << "trial " << trial << " rflags: " << hex_dump(bytes);
+
+    std::array<std::uint8_t, 0x2000> jit_stack{};
+    std::array<std::uint8_t, 0x2000> interp_stack{};
+    ASSERT_TRUE(jit_memory.read(kStackMid - 0x1000, jit_stack.data(), jit_stack.size()));
+    ASSERT_TRUE(interp_memory.read(kStackMid - 0x1000, interp_stack.data(), interp_stack.size()));
+    EXPECT_EQ(jit_stack, interp_stack) << "trial " << trial << " stack: " << hex_dump(bytes);
+  }
+
+  EXPECT_GT(refused, 0) << "no chain was ever refused, so the fault path went untested";
+}
