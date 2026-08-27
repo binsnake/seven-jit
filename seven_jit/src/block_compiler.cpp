@@ -1857,7 +1857,10 @@ std::optional<CompiledBlock> BlockCompiler::compile(std::span<const iced_x86::In
         a.pop(scratch_flags);
         a.and_(scratch_flags, asmjit::imm(hw_trusted));
       }
-      if (hw_trusted != 0 || of_live) {
+      // Guarded on `live`, not on the two sources above, the way the ALU path is: a live flag this
+      // instruction writes but neither source produces -- AF, which seven always writes false -- is
+      // cleared by the mask below and by nothing else, so skipping the merge would leave it alone.
+      if (live != 0) {
         a.mov(scratch_rflags, asmjit::x86::qword_ptr(state, rflags_off));
         a.and_(scratch_rflags, asmjit::imm(~live));
         if (hw_trusted != 0) a.or_(scratch_rflags, scratch_flags);
@@ -2008,7 +2011,10 @@ std::optional<CompiledBlock> BlockCompiler::compile(std::span<const iced_x86::In
         a.pop(scratch_flags);
         a.and_(scratch_flags, asmjit::imm(hw_trusted));
       }
-      if (hw_trusted != 0 || of_live) {
+      // Guarded on `live`, not on the two sources above, the way the ALU path is: a live flag this
+      // instruction writes but neither source produces -- AF, which seven always writes false -- is
+      // cleared by the mask below and by nothing else, so skipping the merge would leave it alone.
+      if (live != 0) {
         a.mov(scratch_rflags, asmjit::x86::qword_ptr(state, rflags_off));
         a.and_(scratch_rflags, asmjit::imm(~live));
         if (hw_trusted != 0) a.or_(scratch_rflags, scratch_flags);

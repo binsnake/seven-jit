@@ -4018,3 +4018,49 @@ TEST(KuberaJit, RunningACompiledBlockLeavesAnOuterCalloutStopReasonAlone) {
       << "a nested block cleared the slot the outer frame was going to read";
   seven_jit::detail::callout_stop_reason() = seven::StopReason::none;
 }
+
+// compile() takes the dead-flag masks from its caller, so the only thing keeping this shape out of
+// reach is which flag sets seven_core's liveness table happens to produce. AF is the one flag a
+// shift writes that is never read back off native EFLAGS (seven always writes it false), so a mask
+// leaving AF as the only live flag has to clear it rather than skip the flag write entirely.
+TEST(KuberaJit, AShiftWhoseOnlyLiveFlagIsAuxiliaryStillWritesIt) {
+  const std::vector<std::uint8_t> code = {0xD1, 0xE0};  // shl eax,1
+  constexpr std::uint64_t kDeadMask =
+      seven::kFlagCF | seven::kFlagPF | seven::kFlagZF | seven::kFlagSF | seven::kFlagOF;
+
+  iced_x86::Decoder decoder(64, std::span<const std::uint8_t>(code.data(), code.size()), 0x1000,
+                            iced_x86::DecoderOptions::NO_INVALID_CHECK);
+  const auto decoded = decoder.decode();
+  ASSERT_TRUE(decoded.has_value());
+  const std::vector<const iced_x86::Instruction*> instrs = {&*decoded};
+
+  seven_jit::BlockCompiler compiler{};
+  const auto block = compiler.compile(instrs, std::vector<std::uint64_t>(1, kDeadMask));
+  ASSERT_TRUE(block.has_value());
+  ASSERT_EQ(block->instructions_compiled(), 1u);
+
+  seven::Memory memory{};
+  memory.map(0x1000, 0x1000);
+  ASSERT_TRUE(memory.write(0x1000, code.data(), code.size()));
+
+  const auto start = [] {
+    seven::CpuState state{};
+    state.mode = seven::ExecutionMode::long64;
+    state.rip = 0x1000;
+    state.rflags = 0x202 | seven::kFlagAF;
+    state.gpr[0] = 0x4000'0000;
+    state.gpr[4] = 0x1800;
+    return state;
+  };
+
+  auto jit_state = start();
+  const auto result = block->run(jit_state, memory);
+  ASSERT_EQ(result.instructions_completed, 1u);
+
+  auto interp_state = start();
+  seven::Executor interpreter{};
+  ASSERT_EQ(interpreter.step(interp_state, memory).reason, seven::StopReason::none);
+
+  EXPECT_EQ(jit_state.rflags & seven::kFlagAF, interp_state.rflags & seven::kFlagAF)
+      << "the flag merge was skipped, so AF kept its incoming value";
+}
