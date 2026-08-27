@@ -2929,3 +2929,40 @@ TEST(KuberaJit, AWarmReadOnlyPageStillRefusesAStore) {
   EXPECT_GT(memory.jit_fast_path_hits, hits_before) << "the fast path never engaged, nothing proven";
   EXPECT_EQ(stored(), kOriginal) << "compiled code stored into a read-only page";
 }
+
+// The emitted store is only eligible on a page that is not executable: a write to an executable
+// page has to go down the slow path, because that is where Memory::write moves the code epoch and
+// so where a self-modifying store gets a chance to invalidate a cached block.
+//
+// PUSH is the instruction that can tell this apart. It writes and reads nothing, so the change in
+// jit_fast_path_hits across one is attributable to the store alone -- an ordinary read-modify-write
+// would have its load counted too and prove nothing about which half engaged.
+TEST(KuberaJit, TheEmittedStoreIsUsedOnDataPagesAndNeverOnExecutableOnes) {
+  const std::vector<std::uint8_t> bytes = {0x50};  // push rax
+  const auto instrs = decode_all(bytes);
+  std::vector<const iced_x86::Instruction*> ptrs;
+  std::vector<std::uint64_t> masks;
+  liveness_for(instrs, ptrs, masks);
+  seven_jit::BlockCompiler compiler;
+  const auto compiled = compiler.compile(ptrs, masks);
+  ASSERT_TRUE(compiled.has_value());
+  ASSERT_EQ(compiled->instructions_compiled(), 1u);
+
+  constexpr std::uint64_t kStackBase = 0x2000;
+
+  const auto hits_from_two_pushes = [&](seven::MemoryPermissionMask permissions) {
+    seven::Memory memory{};
+    memory.map(kStackBase, 0x1000, permissions);
+    for (int i = 0; i < 2; ++i) {
+      seven::CpuState state = seed_state();
+      state.gpr[4] = kStackBase + 0x100;  // rsp
+      EXPECT_FALSE(compiled->run(state, memory).fault_address.has_value());
+    }
+    return memory.jit_fast_path_hits;
+  };
+
+  EXPECT_GT(hits_from_two_pushes(seven::kMemoryPermissionReadWrite), 0u)
+      << "the emitted store never engaged on a plain data page";
+  EXPECT_EQ(hits_from_two_pushes(seven::kMemoryPermissionAll), 0u)
+      << "a store to an executable page took the fast path, so it could not have moved the code epoch";
+}

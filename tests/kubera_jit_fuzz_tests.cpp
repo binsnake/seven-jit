@@ -297,9 +297,13 @@ std::string hex_dump(const std::vector<std::uint8_t>& bytes) {
 }
 
 void map_fuzz_regions(seven::Memory& memory) {
+  // Only the code page is executable. The data and stack pages are read/write, which is both the
+  // realistic layout and the one that actually exercises the compiler's inline store: a write to an
+  // executable page is always pushed down the slow path so it can move the code epoch, so mapping
+  // everything RWX (which is what this used to do) left the emitted store unreached by every trial.
   memory.map(kBase, 0x1000);
-  memory.map(kDataBase, 0x1000);
-  memory.map(kStackMid - 0x1000, 0x2000);
+  memory.map(kDataBase, 0x1000, seven::kMemoryPermissionReadWrite);
+  memory.map(kStackMid - 0x1000, 0x2000, seven::kMemoryPermissionReadWrite);
 }
 
 constexpr std::uint64_t kDefaultSeed = 0xC0FFEE'1234ull;
