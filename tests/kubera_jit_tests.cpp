@@ -4064,3 +4064,42 @@ TEST(KuberaJit, AShiftWhoseOnlyLiveFlagIsAuxiliaryStillWritesIt) {
   EXPECT_EQ(jit_state.rflags & seven::kFlagAF, interp_state.rflags & seven::kFlagAF)
       << "the flag merge was skipped, so AF kept its incoming value";
 }
+
+// DR7 bit 10 reads as 1 on every real x86-64, so 0x400 is what an OS writes to mean "no breakpoints
+// armed". Gating on the whole register rather than on the enable bits turned the JIT off for that.
+TEST(KuberaJit, DR7WithNoBreakpointsArmedDoesNotDisableTheJit) {
+  constexpr std::uint64_t kProg = 0x1000;
+  std::vector<std::uint8_t> code;
+  for (int i = 0; i < 8; ++i) {
+    code.insert(code.end(), {0x83, 0xC0, 0x01});  // add eax,1
+  }
+  code.push_back(0xF4);  // hlt
+
+  const auto go = [&](std::uint64_t dr7) {
+    seven::Memory memory{};
+    memory.map(kProg, 0x1000);
+    EXPECT_TRUE(memory.write(kProg, code.data(), code.size()));
+    seven_jit::JitExecutor jit{};
+    seven::CpuState state{};
+    state.mode = seven::ExecutionMode::long64;
+    state.rip = kProg;
+    state.rflags = 0x202;
+    state.dr[7] = dr7;
+    state.gpr[4] = kProg + 0x800;
+    const auto result = jit.run(state, memory, 64);
+    return std::tuple{result.reason, state.gpr[0], jit.compile_count()};
+  };
+
+  const auto plain = go(0);
+  const auto reserved_only = go(0x400);
+  EXPECT_EQ(std::get<0>(plain), seven::StopReason::halted);
+  EXPECT_EQ(std::get<1>(plain), 8u);
+  EXPECT_GT(std::get<2>(plain), 0u);
+  EXPECT_EQ(reserved_only, plain) << "a DR7 with no enable bits set still turned off compilation";
+
+  // An actually-armed breakpoint must still take everything back to the interpreter.
+  const auto armed = go(0x1);
+  EXPECT_EQ(std::get<0>(armed), seven::StopReason::halted);
+  EXPECT_EQ(std::get<1>(armed), 8u);
+  EXPECT_EQ(std::get<2>(armed), 0u) << "an armed breakpoint must not run compiled blocks";
+}
