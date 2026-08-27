@@ -3372,3 +3372,151 @@ TEST(KuberaJit, AcceptedInstructionPairsMatchTheInterpreterWithFlagsElided) {
   EXPECT_GT(elided, 500)
       << "no pair ever had a flag write elided, so the path this test exists for went unexercised";
 }
+
+// Memory operands placed hard against a page boundary.
+//
+// This is the one place in the compiler where guest-controlled arithmetic turns into a host
+// pointer. The emitted fast path takes the low twelve bits of the address and requires them to
+// leave room for the whole access before the page ends; anything else has to fall through to the
+// trampoline, which knows how to split an access across two pages. If that reservation is ever
+// wrong, the emitted store writes past the end of PageEntry::data and into whatever the allocator
+// put next to it.
+//
+// Every accepted memory-operand form is run with its operand starting 1, 2, 3 ... 64 bytes before
+// the end of a page, against a next page that is unmapped, writable, or read-only. Widening the
+// check to stop reserving room for the width makes POP [rbp+disp8] complete in compiled code while
+// the interpreter faults, which is that write past the end of the page happening and being reported
+// as success.
+TEST(KuberaJit, MemoryOperandsAtAPageBoundaryMatchTheInterpreter) {
+  constexpr std::uint64_t kCode = 0x1000;
+  constexpr std::uint64_t kData = 0x40000;
+  constexpr std::uint64_t kNext = kData + 0x1000;
+  const std::vector<std::vector<std::uint8_t>> prefixes = {
+      {}, {0x0F}, {0x66}, {0x66, 0x0F}, {0xF2}, {0xF2, 0x0F}, {0xF3}, {0xF3, 0x0F},
+      {0x48}, {0x48, 0x0F}, {0x66, 0x48, 0x0F}, {0x0F, 0x38}, {0x66, 0x0F, 0x38},
+      {0x0F, 0x3A}, {0x66, 0x0F, 0x3A}, {0xC5, 0xF9}, {0xC5, 0xFD},
+      {0xC4, 0xE2, 0x7D}, {0x62, 0xF1, 0x7C, 0x08}, {0x62, 0xF1, 0xFD, 0x48},
+  };
+  // mod=00 rm=000 addresses through rax with no displacement; 0x45 is [rbp+disp8], where the
+  // displacement is the 0x11 filler byte below. Both are made to land on the same address.
+  const std::uint8_t modrms[] = {0x00, 0x08, 0x10, 0x18, 0x20, 0x28, 0x30, 0x38, 0x45};
+
+  std::vector<std::vector<std::uint8_t>> reps;
+  std::vector<int> seen;
+  for (const auto& prefix : prefixes) {
+    for (unsigned opcode = 0; opcode < 256; ++opcode) {
+      for (const auto modrm : modrms) {
+        std::vector<std::uint8_t> bytes = prefix;
+        bytes.push_back(static_cast<std::uint8_t>(opcode));
+        bytes.push_back(modrm);
+        for (int i = 0; i < 8; ++i) bytes.push_back(0x11);
+        iced_x86::Decoder probe(64, std::span<const std::uint8_t>(bytes.data(), bytes.size()), kCode);
+        const auto decoded = probe.decode();
+        if (!decoded.has_value() || decoded.value().code() == iced_x86::Code::INVALID) continue;
+        bytes.resize(decoded.value().length());
+        bool has_memory = false;
+        for (std::uint32_t i = 0; i < decoded.value().op_count(); ++i) {
+          if (decoded.value().op_kind(i) == iced_x86::OpKind::MEMORY) has_memory = true;
+        }
+        if (!has_memory) continue;
+        const int code = static_cast<int>(decoded.value().code());
+        if (std::find(seen.begin(), seen.end(), code) != seen.end()) continue;
+        const auto one = decode_all(bytes);
+        if (one.size() != 1) continue;
+        std::vector<const iced_x86::Instruction*> single_ptrs;
+        std::vector<std::uint64_t> single_masks;
+        liveness_for(one, single_ptrs, single_masks);
+        seven_jit::BlockCompiler single_compiler;
+        const auto single = single_compiler.compile(single_ptrs, single_masks);
+        if (!single.has_value() || single->instructions_compiled() != 1) continue;
+        seen.push_back(code);
+        reps.push_back(bytes);
+      }
+    }
+  }
+
+  const int tail_offsets[] = {1, 2, 3, 4, 5, 6, 7, 8, 12, 16, 32, 64};
+  int runs = 0;
+  int faulted_at_edge = 0;
+  for (const auto& rep : reps) {
+    const auto instrs = decode_all(rep);
+    if (instrs.size() != 1) continue;
+    std::vector<const iced_x86::Instruction*> ptrs;
+    std::vector<std::uint64_t> masks;
+    liveness_for(instrs, ptrs, masks);
+    seven_jit::BlockCompiler compiler;
+    const auto compiled = compiler.compile(ptrs, masks);
+    if (!compiled.has_value() || compiled->instructions_compiled() != 1) continue;
+
+    for (const int tail : tail_offsets) {
+      for (int next_state = 0; next_state < 3; ++next_state) {
+        const std::uint64_t addr = kData + 0x1000 - static_cast<std::uint64_t>(tail);
+        const auto prepare = [&](seven::Memory& memory, seven::CpuState& state) {
+          memory.map(kCode, 0x1000, seven::kMemoryPermissionAll);
+          memory.write(kCode, rep.data(), rep.size());
+          memory.map(kData, 0x1000, seven::kMemoryPermissionReadWrite);
+          if (next_state == 1) memory.map(kNext, 0x1000, seven::kMemoryPermissionReadWrite);
+          if (next_state == 2) {
+            memory.map(kNext, 0x1000,
+                       static_cast<seven::MemoryPermissionMask>(seven::MemoryPermission::read));
+          }
+          state = seed_state();
+          state.rip = kCode;
+          for (int i = 0; i < 16; ++i) state.gpr[i] = addr;
+          state.gpr[5] = addr - 0x11;  // rbp, so rbp+0x11 lands on the same address
+          state.gpr[1] = 3;
+          state.rflags = 0x202;
+          state.mxcsr = 0x1F80;
+          for (int v = 0; v < 32; ++v) state.vectors[v].value = seven::SimdUint(0x1122334455667788ull);
+        };
+        ++runs;
+
+        seven::Memory jit_memory{};
+        seven::CpuState jit_state{};
+        prepare(jit_memory, jit_state);
+        const auto jit_result = compiled->run(jit_state, jit_memory);
+
+        seven::Memory interp_memory{};
+        seven::CpuState interp_state{};
+        prepare(interp_memory, interp_state);
+        seven::Executor interpreter{};
+        const auto interp_result = interpreter.step(interp_state, interp_memory);
+        if (jit_result.instructions_completed == 0 && next_state == 0) ++faulted_at_edge;
+
+        std::string label = "tail " + std::to_string(tail) + ", next_page " +
+                            std::to_string(next_state) + ", code " +
+                            std::to_string(static_cast<int>(instrs[0].code())) + ", bytes";
+        for (const auto b : rep) {
+          char buf[8];
+          std::snprintf(buf, sizeof(buf), " %02x", static_cast<unsigned>(b));
+          label += buf;
+        }
+
+        ASSERT_EQ(jit_result.instructions_completed == 0,
+                  interp_result.reason != seven::StopReason::none)
+            << "one engine faulted at the boundary and the other did not: " << label;
+        ASSERT_EQ(jit_state.gpr, interp_state.gpr) << "registers differ: " << label;
+        ASSERT_EQ(jit_state.rflags & kAluStatusFlagsMask, interp_state.rflags & kAluStatusFlagsMask)
+            << "flags differ: " << label;
+        for (std::size_t v = 0; v < 32; ++v) {
+          ASSERT_TRUE(jit_state.vectors[v].value == interp_state.vectors[v].value)
+              << "vector " << v << " differs: " << label;
+        }
+        std::array<std::uint8_t, 0x1000> jit_page{};
+        std::array<std::uint8_t, 0x1000> interp_page{};
+        ASSERT_TRUE(jit_memory.read(kData, jit_page.data(), jit_page.size()));
+        ASSERT_TRUE(interp_memory.read(kData, interp_page.data(), interp_page.size()));
+        ASSERT_EQ(jit_page, interp_page) << "the page differs: " << label;
+        if (next_state != 0) {
+          ASSERT_TRUE(jit_memory.read(kNext, jit_page.data(), jit_page.size()));
+          ASSERT_TRUE(interp_memory.read(kNext, interp_page.data(), interp_page.size()));
+          ASSERT_EQ(jit_page, interp_page) << "the spilled-into page differs: " << label;
+        }
+      }
+    }
+  }
+
+  EXPECT_GT(runs, 1000) << "no boundary placements ran, so this covers nothing";
+  EXPECT_GT(faulted_at_edge, 100)
+      << "nothing ever ran off the end of the page, so the reservation went unexercised";
+}
