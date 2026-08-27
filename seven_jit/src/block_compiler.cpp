@@ -992,9 +992,16 @@ bool classify_callout(const iced_x86::Instruction& instr) {
 // `instr` points into CompiledBlock's own copy (see callout_instrs below), not the transient span
 // compile() was called with -- it has to stay valid for as long as the compiled block does, not
 // just for this compile() call.
+//
+// Reports a device dispatch the same way the memory trampolines do. classify_callout only accepts
+// instructions can_fault() calls false, and can_fault() is true for anything with a memory operand
+// including the implicit ones, so a handler reached from here should not be able to touch guest
+// memory at all -- let alone a device. That is a property of an allowlist that has needed correcting
+// more than once, though, and checking it costs one load next to a whole interpreter dispatch.
 std::uint8_t seven_jit_callout(seven::CpuState* state, seven::Memory* memory, const iced_x86::Instruction* instr,
                                 std::uint64_t next_rip) {
   seven::detail::set_dead_flags_mask(0);
+  const auto devices_before = memory->device_dispatch_count();
   seven::ExecutionContext ctx{*state, *memory, *instr, next_rip, false};
   const auto result = seven::Executor::dispatch_handler(ctx, instr->code());
   if (result.reason != seven::StopReason::none) {
@@ -1007,7 +1014,8 @@ std::uint8_t seven_jit_callout(seven::CpuState* state, seven::Memory* memory, co
   }
   state->rip = ctx.control_flow_taken ? seven::mask_instruction_pointer(*state, state->rip) : ctx.next_rip;
   state->gpr[4] = seven::mask_stack_pointer(*state, state->gpr[4]);
-  return 1;
+  return static_cast<std::uint8_t>(
+      kAccessOk | (memory->device_dispatch_count() != devices_before ? kAccessDeviceRan : 0));
 }
 
 // Growable-function-table declarations. Present in <winnt.h> on recent SDKs but guarded behind
@@ -1600,6 +1608,14 @@ std::optional<CompiledBlock> BlockCompiler::compile(std::span<const iced_x86::In
     a.mov(asmjit::x86::rax, asmjit::imm(fault_index));
     a.jmp(epilogue);
     a.bind(ok);
+    // Same reasoning as the memory trampolines': a device callback that ran under this handler is
+    // free to have installed a hook, and the rest of the block would not see it.
+    touched_memory = true;
+    const auto no_device = a.new_label();
+    a.test(asmjit::x86::al, asmjit::imm(kAccessDeviceRan));
+    a.j(asmjit::x86::CondCode::kZ, no_device);
+    a.mov(asmjit::x86::byte_ptr(asmjit::x86::rsp, kMustStopOffset), asmjit::imm(1));
+    a.bind(no_device);
   };
 
   // Storage for callout'd instructions' own copies -- see RuntimeKeepalive. Reserved up front so
