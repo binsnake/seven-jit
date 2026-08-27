@@ -1407,64 +1407,73 @@ std::optional<CompiledBlock> BlockCompiler::compile(std::span<const iced_x86::In
     const auto slow_path = a.new_label();
     const auto fast_done = a.new_label();
 
-    a.cmp(asmjit::x86::byte_ptr(memory_reg, jit_blocked_off), asmjit::imm(0));
-    a.j(asmjit::x86::CondCode::kNZ, slow_path);
-
-    // Single-page check: (mem_addr & 0xFFF) must leave room for `width` more bytes before the page
-    // ends. An access straddling two pages is never cached by the slow path below either, so it
-    // would never hit this way anyway -- this just avoids computing a wrong host pointer for one.
-    a.mov(asmjit::x86::rax, mem_addr);
-    a.and_(asmjit::x86::rax, asmjit::imm(0xFFF));
-    a.cmp(asmjit::x86::rax, asmjit::imm(0x1000 - width));
-    a.j(asmjit::x86::CondCode::kA, slow_path);
-
-    a.mov(asmjit::x86::rdx, mem_addr);
-    a.shr(asmjit::x86::rdx, 12);  // guest page index
-
-    a.mov(asmjit::x86::r8, asmjit::x86::rdx);
-    a.and_(asmjit::x86::r8, asmjit::imm(kJitTlbMask));
-    a.imul(asmjit::x86::r8, asmjit::x86::r8, asmjit::imm(slot_size));
-    a.lea(asmjit::x86::r8, asmjit::x86::ptr(memory_reg, asmjit::x86::r8, 0, jit_tlb_off));  // r8 = &slot
-
-    a.cmp(asmjit::x86::qword_ptr(asmjit::x86::r8, slot_page_off), asmjit::x86::rdx);
-    a.j(asmjit::x86::CondCode::kNE, slow_path);
-
-    const std::uint8_t required_perm = is_write ? kWritePermBit : seven::kMemoryPermissionAll;
-    a.test(asmjit::x86::byte_ptr(asmjit::x86::r8, slot_perm_off), asmjit::imm(required_perm));
-    a.j(asmjit::x86::CondCode::kZ, slow_path);
-
-    if (is_write) {
-      // Memory::write() bumps code_epoch_ (and the page's own entry->code_epoch) whenever the
-      // written page is also executable -- that's the only signal cache_entry_stale() has to
-      // invalidate a CompiledBlock after self-modifying code. This fast path stores straight into
-      // host_data and never calls write(), so an RWX page must always fall through to the slow-path
-      // trampoline instead, or a write here would silently never invalidate a stale cached block.
-      a.test(asmjit::x86::byte_ptr(asmjit::x86::r8, slot_perm_off), asmjit::imm(kExecutePermBit));
+    // The fast path below can only perform a 4- or 8-byte access, and its single-page check is
+    // written in terms of `width`. Those two agree today because classify() never produces any
+    // other width, but nothing enforces that: a 1- or 2-byte form would pass a bounds check that
+    // leaves room for 1 byte and then store 4, and three bytes past the end of PageEntry::data is
+    // that page's own permissions byte. Anything it cannot do exactly, it does not do at all -- the
+    // trampoline handles every width correctly.
+    const bool fast_path_handles_width = (width == 4 || width == 8);
+    if (fast_path_handles_width) {
+      a.cmp(asmjit::x86::byte_ptr(memory_reg, jit_blocked_off), asmjit::imm(0));
       a.j(asmjit::x86::CondCode::kNZ, slow_path);
-    }
 
-    a.mov(asmjit::x86::r10, asmjit::x86::qword_ptr(asmjit::x86::r8, slot_data_off));
-    a.add(asmjit::x86::r10, asmjit::x86::rax);  // rax still holds the page offset from above
+      // Single-page check: (mem_addr & 0xFFF) must leave room for `width` more bytes before the page
+      // ends. An access straddling two pages is never cached by the slow path below either, so it
+      // would never hit this way anyway -- this just avoids computing a wrong host pointer for one.
+      a.mov(asmjit::x86::rax, mem_addr);
+      a.and_(asmjit::x86::rax, asmjit::imm(0xFFF));
+      a.cmp(asmjit::x86::rax, asmjit::imm(0x1000 - width));
+      a.j(asmjit::x86::CondCode::kA, slow_path);
 
-    if (is_write) {
-      if (width == 8) {
-        a.mov(asmjit::x86::rax, asmjit::x86::qword_ptr(asmjit::x86::rsp, kScratchSlotOffset));
-        a.mov(asmjit::x86::qword_ptr(asmjit::x86::r10), asmjit::x86::rax);
-      } else {
-        a.mov(asmjit::x86::eax, asmjit::x86::dword_ptr(asmjit::x86::rsp, kScratchSlotOffset));
-        a.mov(asmjit::x86::dword_ptr(asmjit::x86::r10), asmjit::x86::eax);
+      a.mov(asmjit::x86::rdx, mem_addr);
+      a.shr(asmjit::x86::rdx, 12);  // guest page index
+
+      a.mov(asmjit::x86::r8, asmjit::x86::rdx);
+      a.and_(asmjit::x86::r8, asmjit::imm(kJitTlbMask));
+      a.imul(asmjit::x86::r8, asmjit::x86::r8, asmjit::imm(slot_size));
+      a.lea(asmjit::x86::r8, asmjit::x86::ptr(memory_reg, asmjit::x86::r8, 0, jit_tlb_off));  // r8 = &slot
+
+      a.cmp(asmjit::x86::qword_ptr(asmjit::x86::r8, slot_page_off), asmjit::x86::rdx);
+      a.j(asmjit::x86::CondCode::kNE, slow_path);
+
+      const std::uint8_t required_perm = is_write ? kWritePermBit : seven::kMemoryPermissionAll;
+      a.test(asmjit::x86::byte_ptr(asmjit::x86::r8, slot_perm_off), asmjit::imm(required_perm));
+      a.j(asmjit::x86::CondCode::kZ, slow_path);
+
+      if (is_write) {
+        // Memory::write() bumps code_epoch_ (and the page's own entry->code_epoch) whenever the
+        // written page is also executable -- that's the only signal cache_entry_stale() has to
+        // invalidate a CompiledBlock after self-modifying code. This fast path stores straight into
+        // host_data and never calls write(), so an RWX page must always fall through to the slow-path
+        // trampoline instead, or a write here would silently never invalidate a stale cached block.
+        a.test(asmjit::x86::byte_ptr(asmjit::x86::r8, slot_perm_off), asmjit::imm(kExecutePermBit));
+        a.j(asmjit::x86::CondCode::kNZ, slow_path);
       }
-    } else {
-      if (width == 8) {
-        a.mov(asmjit::x86::rax, asmjit::x86::qword_ptr(asmjit::x86::r10));
-        a.mov(asmjit::x86::qword_ptr(asmjit::x86::rsp, kScratchSlotOffset), asmjit::x86::rax);
+
+      a.mov(asmjit::x86::r10, asmjit::x86::qword_ptr(asmjit::x86::r8, slot_data_off));
+      a.add(asmjit::x86::r10, asmjit::x86::rax);  // rax still holds the page offset from above
+
+      if (is_write) {
+        if (width == 8) {
+          a.mov(asmjit::x86::rax, asmjit::x86::qword_ptr(asmjit::x86::rsp, kScratchSlotOffset));
+          a.mov(asmjit::x86::qword_ptr(asmjit::x86::r10), asmjit::x86::rax);
+        } else {
+          a.mov(asmjit::x86::eax, asmjit::x86::dword_ptr(asmjit::x86::rsp, kScratchSlotOffset));
+          a.mov(asmjit::x86::dword_ptr(asmjit::x86::r10), asmjit::x86::eax);
+        }
       } else {
-        a.mov(asmjit::x86::eax, asmjit::x86::dword_ptr(asmjit::x86::r10));
-        a.mov(asmjit::x86::dword_ptr(asmjit::x86::rsp, kScratchSlotOffset), asmjit::x86::eax);
+        if (width == 8) {
+          a.mov(asmjit::x86::rax, asmjit::x86::qword_ptr(asmjit::x86::r10));
+          a.mov(asmjit::x86::qword_ptr(asmjit::x86::rsp, kScratchSlotOffset), asmjit::x86::rax);
+        } else {
+          a.mov(asmjit::x86::eax, asmjit::x86::dword_ptr(asmjit::x86::r10));
+          a.mov(asmjit::x86::dword_ptr(asmjit::x86::rsp, kScratchSlotOffset), asmjit::x86::eax);
+        }
       }
+      a.inc(asmjit::x86::qword_ptr(memory_reg, jit_hits_off));
+      a.jmp(fast_done);
     }
-    a.inc(asmjit::x86::qword_ptr(memory_reg, jit_hits_off));
-    a.jmp(fast_done);
 
     a.bind(slow_path);
     a.mov(asmjit::x86::rcx, memory_reg);
