@@ -1385,7 +1385,7 @@ TEST(KuberaJit, JmpIndirectMemoryTargetWithSibMatchesInterpreter) {
   EXPECT_EQ(compiled->instructions_compiled(), 1u);
 
   constexpr std::uint64_t kDataBase = 0x2000;
-  constexpr std::uint64_t kTargetValue = 0x1000'2000'3000'4000ull;
+  constexpr std::uint64_t kTargetValue = 0x0000'2000'3000'4000ull;  // canonical, so the branch takes it
 
   seven::CpuState jit_state = seed_state();
   jit_state.gpr[3] = kDataBase;  // rbx
@@ -1418,7 +1418,7 @@ TEST(KuberaJit, JmpIndirectMemoryTargetRipRelativeMatchesInterpreter) {
   ASSERT_EQ(instrs.size(), 1u);
   ASSERT_TRUE(instrs[0].is_ip_rel_memory_operand());
   const std::uint64_t addr = instrs[0].ip_rel_memory_address();
-  constexpr std::uint64_t kTargetValue = 0x1000'2000'3000'4000ull;
+  constexpr std::uint64_t kTargetValue = 0x0000'2000'3000'4000ull;  // canonical, so the branch takes it
 
   std::vector<const iced_x86::Instruction*> instr_ptrs;
   std::vector<std::uint64_t> dead_masks;
@@ -1464,7 +1464,7 @@ TEST(KuberaJit, CallIndirectRegisterAndMemoryTargetsPushReturnAddressAndMatchInt
   };
 
   constexpr std::uint64_t kDataBase = 0x2000;
-  constexpr std::uint64_t kMemTargetValue = 0x5000'6000'7000'8000ull;
+  constexpr std::uint64_t kMemTargetValue = 0x0000'6000'7000'8000ull;
   constexpr std::uint64_t kStack = 0x4000;
 
   for (const auto& c : cases) {
@@ -1545,7 +1545,7 @@ TEST(KuberaJit, CallIndirectTargetReadThroughRspSurvivesThePushDecrementingRsp) 
   EXPECT_EQ(compiled->instructions_compiled(), 1u);
 
   constexpr std::uint64_t kStack = 0x4000;
-  constexpr std::uint64_t kOriginalTopOfStack = 0x1122'3344'5566'7788ull;
+  constexpr std::uint64_t kOriginalTopOfStack = 0x0000'3344'5566'7788ull;
 
   seven::CpuState jit_state = seed_state();
   jit_state.gpr[4] = kStack;
@@ -1845,9 +1845,10 @@ TEST(KuberaJit, PopRspOverwritesRspWithPoppedValueMatchingInterpreter) {
   EXPECT_EQ(jit_state.gpr[4], interp_state.gpr[4]);
 }
 
-TEST(KuberaJit, PushFaultsOnUnmappedStackAndReportsDecrementedAddress) {
-  // push_width decrements rsp BEFORE attempting the write -- same ordering CALL's push already
-  // established -- so the faulting address is rsp-8, not rsp itself.
+TEST(KuberaJit, PushFaultsOnUnmappedStackAndLeavesRspUntouched) {
+  // The faulting address is the slot, rsp-8, not rsp itself. rsp only moves once that slot is
+  // actually written, so an aborted push leaves it exactly where it was -- which is what lets a
+  // fault hook map the page and have the same push run again.
   const std::vector<std::uint8_t> bytes = {0x50};  // push rax
   const auto instrs = decode_all(bytes);
   ASSERT_EQ(instrs.size(), 1u);
@@ -1868,7 +1869,7 @@ TEST(KuberaJit, PushFaultsOnUnmappedStackAndReportsDecrementedAddress) {
   ASSERT_EQ(jit_result.instructions_completed, 0u);
   ASSERT_TRUE(jit_result.fault_address.has_value());
   EXPECT_EQ(*jit_result.fault_address, kUnmappedStack - 8);
-  EXPECT_EQ(jit_state.gpr[4], kUnmappedStack - 8) << "rsp is decremented even though the write faulted";
+  EXPECT_EQ(jit_state.gpr[4], kUnmappedStack) << "an aborted push must not move rsp";
 }
 
 TEST(KuberaJit, PopFaultsOnUnmappedStackLeavesRspUntouched) {
@@ -2134,7 +2135,7 @@ TEST(KuberaJit, PushMemoryOperandFaultsOnUnmappedSourceLeavesRspUntouched) {
   // push qword ptr [rbx+8] where the SOURCE is unmapped but the stack is fine -- matches
   // push_operand_width's ordering: the source read happens BEFORE push_width ever touches rsp, so
   // a source fault must leave rsp completely untouched, unlike the destination-write fault
-  // PushFaultsOnUnmappedStackAndReportsDecrementedAddress covers (rsp IS decremented there).
+  // PushFaultsOnUnmappedStackAndLeavesRspUntouched covers.
   constexpr std::uint64_t kUnmappedData = 0x2000;
   constexpr std::uint64_t kStack = 0x4000;
   const std::vector<std::uint8_t> bytes = {0xFF, 0x73, 0x08};  // push qword ptr [rbx+8]
@@ -2161,12 +2162,10 @@ TEST(KuberaJit, PushMemoryOperandFaultsOnUnmappedSourceLeavesRspUntouched) {
   EXPECT_EQ(jit_state.gpr[4], kStack) << "a source-read fault must leave rsp untouched";
 }
 
-TEST(KuberaJit, PopMemoryOperandFaultsOnUnmappedDestinationLeavesRspAdvanced) {
-  // pop qword ptr [rbx+8] where the stack read succeeds but the DESTINATION is unmapped -- matches
-  // pop_operand_width's ordering: pop_width already advanced rsp before write_operand_checked ever
-  // runs, so a destination-write fault must leave rsp already advanced, same as the register-form
-  // PopFaultsOnUnmappedStackLeavesRspUntouched test's stack-read fault leaves it untouched (the two
-  // tests cover opposite ends of pop_operand_width's ordering).
+TEST(KuberaJit, PopMemoryOperandFaultsOnUnmappedDestinationLeavesRspUntouched) {
+  // pop qword ptr [rbx+8] where the stack read succeeds but the DESTINATION is unmapped. The
+  // destination address is still computed from the advanced rsp, but the instruction is aborted,
+  // so pop_operand_width puts rsp back before returning the fault.
   constexpr std::uint64_t kUnmappedData = 0x2000;
   constexpr std::uint64_t kStack = 0x4000;
   constexpr std::uint64_t kPoppedValue = 0x1122'3344'5566'7788ull;
@@ -2192,7 +2191,7 @@ TEST(KuberaJit, PopMemoryOperandFaultsOnUnmappedDestinationLeavesRspAdvanced) {
   ASSERT_EQ(jit_result.instructions_completed, 0u);
   ASSERT_TRUE(jit_result.fault_address.has_value());
   EXPECT_EQ(*jit_result.fault_address, kUnmappedData + 8);
-  EXPECT_EQ(jit_state.gpr[4], kStack + 8) << "rsp is already advanced even though the destination write faulted";
+  EXPECT_EQ(jit_state.gpr[4], kStack) << "an aborted pop puts rsp back";
 }
 
 TEST(KuberaJit, PushRm64MemoryOperandRipRelativeMatchesInterpreter) {
@@ -4102,4 +4101,57 @@ TEST(KuberaJit, DR7WithNoBreakpointsArmedDoesNotDisableTheJit) {
   EXPECT_EQ(std::get<0>(armed), seven::StopReason::halted);
   EXPECT_EQ(std::get<1>(armed), 8u);
   EXPECT_EQ(std::get<2>(armed), 0u) << "an armed breakpoint must not run compiled blocks";
+}
+
+// The block's own page range reaches the emitted code as the two operands of a `cmp r64, imm`, and
+// cmp has no 64-bit immediate form. A page index stops fitting one as soon as the guest runs above
+// 8TB, which is exactly where a Windows image is ordinarily loaded -- asmjit refuses the encoding,
+// nothing here checks what it returned, and the two conditional jumps that follow are left reading
+// whatever flags the `shr` before them happened to set. The store then never marks the block as
+// having rewritten itself, and the rest of the block runs the bytes it was compiled from.
+TEST(KuberaJit, AStoreOntoItsOwnPageStopsTheBlockAtAHighGuestAddress) {
+  constexpr std::uint64_t kHighBase = 0x0000'7FF8'0000'0000ull;
+  static_assert(kHighBase / seven::Memory::kPageSize > 0x7FFF'FFFFull,
+                "the page index has to be past what a cmp immediate can hold for this to prove anything");
+
+  const std::vector<std::uint8_t> bytes = {
+      0x01, 0x03,  // add dword ptr [rbx], eax  -- rbx points at the instruction right after this one
+      0x01, 0xC8,  // add eax, ecx              -- rewritten to `sub eax, ecx` by the store above
+      0xF4,        // hlt   -- ends the block here
+      0x90,        // padding, so the dword the store touches is fully inside the block
+  };
+
+  std::vector<iced_x86::Instruction> instrs;
+  iced_x86::Decoder decoder(64, std::span<const std::uint8_t>(bytes.data(), bytes.size()), kHighBase,
+                             iced_x86::DecoderOptions::NO_INVALID_CHECK);
+  for (;;) {
+    const auto decoded = decoder.decode();
+    if (!decoded.has_value()) break;
+    instrs.push_back(*decoded);
+  }
+  std::vector<const iced_x86::Instruction*> ptrs;
+  std::vector<std::uint64_t> masks;
+  liveness_for(instrs, ptrs, masks);
+
+  seven_jit::BlockCompiler compiler;
+  const auto compiled = compiler.compile(ptrs, masks);
+  ASSERT_TRUE(compiled.has_value());
+  ASSERT_EQ(compiled->instructions_compiled(), 2u)
+      << "both adds have to compile natively -- declining the block is not a fix for this";
+
+  seven::Memory memory{};
+  memory.map(kHighBase, 0x1000, seven::kMemoryPermissionAll);
+  ASSERT_TRUE(memory.write(kHighBase, bytes.data(), bytes.size()));
+
+  seven::CpuState state = seed_state();
+  state.rip = kHighBase;
+  state.gpr[0] = 0x28;           // eax: turns the 0x01 opcode byte at kHighBase+2 into 0x29
+  state.gpr[1] = 5;              // ecx
+  state.gpr[3] = kHighBase + 2;  // rbx
+  const auto result = compiled->run(state, memory);
+
+  EXPECT_TRUE(result.code_changed)
+      << "a store onto the block's own executable page has to stop the block";
+  EXPECT_EQ(result.instructions_completed, 1u)
+      << "the instruction the store rewrote ran from the bytes it was compiled from";
 }

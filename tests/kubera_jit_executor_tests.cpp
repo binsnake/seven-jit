@@ -1177,6 +1177,56 @@ TEST(KuberaJitExecutor, AStoreIntoTheBlockStillRunningIsSeenByTheRestOfIt) {
   EXPECT_EQ(jit_state.rip, interp_state.rip);
 }
 
+TEST(KuberaJitExecutor, AStoreIntoTheBlockStillRunningIsSeenAtAHighGuestAddressToo) {
+  // Same contract as AStoreIntoTheBlockStillRunningIsSeenByTheRestOfIt above, run from an address
+  // a real image would be loaded at. The guard that stops the block compares the written page
+  // against the block's own page range, and those bounds were emitted as cmp immediates -- a form
+  // that only exists up to 32 bits, so above 8TB the comparisons were silently dropped and the
+  // guard fell through to "nothing changed" every time.
+  constexpr std::uint64_t kHighBase = 0x0000'7FF8'0000'0000ull;
+  const std::vector<std::uint8_t> bytes = {
+      0x01, 0x03,  // add dword ptr [rbx], eax
+      0x01, 0xC8,  // add eax, ecx  -- rewritten to `sub eax, ecx`
+      0xF4,        // hlt
+      0x90,
+  };
+
+  const auto seed = [] {
+    seven::CpuState state{};
+    state.mode = seven::ExecutionMode::long64;
+    state.rip = kHighBase;
+    state.rflags = 0x202;
+    state.gpr[0] = 0x28;           // eax
+    state.gpr[1] = 5;              // ecx
+    state.gpr[3] = kHighBase + 2;  // rbx
+    return state;
+  };
+
+  seven::Memory jit_memory{};
+  jit_memory.map(kHighBase, 0x1000, seven::kMemoryPermissionAll);
+  ASSERT_TRUE(jit_memory.write(kHighBase, bytes.data(), bytes.size()));
+  seven::CpuState jit_state = seed();
+  seven_jit::JitExecutor jit;
+  (void)jit.run(jit_state, jit_memory, 2);
+  EXPECT_EQ(jit.compile_count(), 2u) << "a store has to end the block it is in";
+
+  seven::Memory interp_memory{};
+  interp_memory.map(kHighBase, 0x1000, seven::kMemoryPermissionAll);
+  ASSERT_TRUE(interp_memory.write(kHighBase, bytes.data(), bytes.size()));
+  seven::CpuState interp_state = seed();
+  seven::Executor interpreter{};
+  (void)interpreter.run(interp_state, interp_memory, 2);
+
+  std::uint8_t rewritten = 0;
+  ASSERT_TRUE(interp_memory.read(kHighBase + 2, &rewritten, 1));
+  EXPECT_EQ(rewritten, 0x29) << "sanity: the store has to have rewritten the opcode byte";
+  EXPECT_EQ(interp_state.gpr[0], 0x23u) << "sanity: the interpreter must run the rewritten sub";
+
+  EXPECT_EQ(jit_state.gpr[0], interp_state.gpr[0])
+      << "eax: the compiled block ran the instruction it was compiled from, not the one now there";
+  EXPECT_EQ(jit_state.rip, interp_state.rip);
+}
+
 TEST(KuberaJitExecutor, AMaskedSimdStoreIntoTheBlockIsNotInlinedIntoIt) {
   // maskmovdqu writes up to 16 bytes at [rdi], but the destination is an implicit ES:[rDI] operand
   // rather than an OpKind::MEMORY one, so can_fault() reported false and the callout bridge happily

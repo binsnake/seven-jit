@@ -1272,6 +1272,21 @@ struct RuntimeKeepalive {
   std::vector<iced_x86::Instruction> callout_instrs;
 };
 
+// asmjit reports a refused encoding by returning an Error, and compile() below makes several
+// hundred emit calls without checking a single one. A refusal leaves the code buffer exactly as it
+// was and the instruction simply absent, so the block still assembles and still runs -- with
+// whatever followed the hole reading registers and flags that nothing set. That is not a failure
+// mode to leave detected only by whichever test happens to notice the behavior change, so latch it
+// and decline the block; the interpreter covers anything this could not emit.
+class EmitFailureLatch final : public asmjit::ErrorHandler {
+ public:
+  void handle_error(asmjit::Error, const char*, asmjit::BaseEmitter*) override { failed_ = true; }
+  [[nodiscard]] bool failed() const noexcept { return failed_; }
+
+ private:
+  bool failed_ = false;
+};
+
 }  // namespace
 
 struct BlockCompiler::Impl {
@@ -1290,8 +1305,11 @@ std::optional<CompiledBlock> BlockCompiler::compile(std::span<const iced_x86::In
                                                       std::span<const std::uint64_t> dead_flags_masks) {
   if (instrs.empty() || instrs.size() != dead_flags_masks.size()) return std::nullopt;
 
+  // Declared ahead of the CodeHolder that points at it, so it is still alive when that unwinds.
+  EmitFailureLatch emit_failures;
   asmjit::CodeHolder code;
   code.init(impl_->rt->environment());
+  code.set_error_handler(&emit_failures);
   asmjit::x86::Assembler a(&code);
 
   // Windows x64 ABI: EntryFn(state, memory, fault_address_out) arrive in rcx/rdx/r8. A memory
@@ -1531,16 +1549,24 @@ std::optional<CompiledBlock> BlockCompiler::compile(std::span<const iced_x86::In
       // The write moved the code epoch, i.e. it landed on an executable page and may have
       // invalidated some compiled block. Only this block's own pages matter here -- a store that
       // rewrites some other block is caught when that one is next resolved -- and both bounds are
-      // compile-time constants. r10 is dead at this point and this is the slow path only; a write
-      // to an executable page never takes the fast path (see the execute-bit test above).
+      // compile-time constants. r10 and call_target are both dead at this point and this is the
+      // slow path only; a write to an executable page never takes the fast path (see the
+      // execute-bit test above).
+      //
+      // The bounds go through call_target rather than being compared as immediates: cmp has no
+      // 64-bit immediate form, and a page index stops fitting a 32-bit one above 8TB, which is
+      // where an ordinary image gets loaded. asmjit refuses that encoding and emits nothing at all,
+      // which left both jumps below reading whatever flags the shr had set.
       const auto unchanged = a.new_label();
       a.test(asmjit::x86::al, asmjit::imm(kAccessCodeEpochMoved));
       a.j(asmjit::x86::CondCode::kZ, unchanged);
       a.mov(asmjit::x86::r10, mem_addr);
       a.shr(asmjit::x86::r10, 12);
-      a.cmp(asmjit::x86::r10, asmjit::imm(block_first_page));
+      a.mov(call_target, asmjit::imm(block_first_page));
+      a.cmp(asmjit::x86::r10, call_target);
       a.j(asmjit::x86::CondCode::kB, unchanged);
-      a.cmp(asmjit::x86::r10, asmjit::imm(block_last_page));
+      a.mov(call_target, asmjit::imm(block_last_page));
+      a.cmp(asmjit::x86::r10, call_target);
       a.j(asmjit::x86::CondCode::kA, unchanged);
       a.mov(asmjit::x86::byte_ptr(asmjit::x86::rsp, kMustStopOffset), asmjit::imm(1));
       a.bind(unchanged);
@@ -1562,6 +1588,24 @@ std::optional<CompiledBlock> BlockCompiler::compile(std::span<const iced_x86::In
   // executable page, the instructions after it in this block may no longer be the ones it was
   // compiled from, so stop here and let the caller re-resolve rip from scratch. The high bit marks
   // this as a clean stop rather than the fault an early return normally means.
+  // A guest-supplied branch target that is not canonical is a #GP at the branch itself, with rip
+  // and rsp both left alone -- branch_target_fault in the interpreter's control_flow_internal.hpp.
+  // Reporting it down emit_mem_call's fault channel gets the right reason for free, since
+  // JitExecutor derives general_protection from a non-canonical fault address. sar by 47 leaves
+  // bits 63:47 sign-replicated, so a canonical target lands on 0 or -1 and nothing else does.
+  const auto emit_canonical_target_check = [&](std::size_t fault_index) {
+    const auto ok = a.new_label();
+    a.mov(call_target, scratch_dst);
+    a.sar(call_target, asmjit::imm(47));
+    a.inc(call_target);
+    a.cmp(call_target, asmjit::imm(1));
+    a.j(asmjit::x86::CondCode::kBE, ok);
+    a.mov(asmjit::x86::qword_ptr(fault_out), scratch_dst);
+    a.mov(asmjit::x86::rax, asmjit::imm(fault_index));
+    a.jmp(epilogue);
+    a.bind(ok);
+  };
+
   const auto emit_stop_if_must_stop = [&](std::size_t completed) {
     const auto keep_going = a.new_label();
     a.cmp(asmjit::x86::byte_ptr(asmjit::x86::rsp, kMustStopOffset), asmjit::imm(0));
@@ -2052,8 +2096,8 @@ std::optional<CompiledBlock> BlockCompiler::compile(std::span<const iced_x86::In
         a.mov(mem_addr, asmjit::x86::qword_ptr(state, rsp_off));
         emit_mem_call(reinterpret_cast<void*>(&seven_jit_mem_read), 8, i);
         a.add(mem_addr, asmjit::imm(8));
-        a.mov(asmjit::x86::qword_ptr(state, rsp_off), mem_addr);
         if (push_pop.kind == PushPopKind::kPop) {
+          a.mov(asmjit::x86::qword_ptr(state, rsp_off), mem_addr);
           // The popped VALUE ends up as the new rsp for `pop rsp` specifically, overwriting the
           // just-advanced one, because the interpreter's destination write runs last and
           // unconditionally. Writing dst_off after rsp_off here reproduces that aliasing for free
@@ -2062,11 +2106,24 @@ std::optional<CompiledBlock> BlockCompiler::compile(std::span<const iced_x86::In
           const auto dst_off = gpr_off + static_cast<int32_t>(push_pop.reg_index) * 8;
           a.mov(asmjit::x86::qword_ptr(state, dst_off), scratch_dst);
         } else {
+          // Two orderings have to hold at once here. The destination addresses through the
+          // ALREADY-advanced rsp (`pop [rsp+8]` means 8 above the new one), so rsp has to be
+          // committed before load_address reads it back out of state. But pop_operand_width puts
+          // rsp back when the destination store faults, so it must be the OLD value again by the
+          // time the store runs. Stash the advanced one, commit it for the address computation,
+          // wind it back for the store, and commit it again only once the store has succeeded.
+          a.mov(asmjit::x86::qword_ptr(asmjit::x86::rsp, kTargetSlotOffset), mem_addr);
+          a.mov(asmjit::x86::qword_ptr(state, rsp_off), mem_addr);
           // The popped value is still sitting in the scratch slot from the read call above --
           // emit_mem_call's write path reads from that exact same slot, so it round-trips straight
           // to the memory destination with no intermediate register move.
           load_address(push_pop.mem);
+          a.mov(call_target, asmjit::x86::qword_ptr(asmjit::x86::rsp, kTargetSlotOffset));
+          a.sub(call_target, asmjit::imm(8));
+          a.mov(asmjit::x86::qword_ptr(state, rsp_off), call_target);
           emit_mem_call(reinterpret_cast<void*>(&seven_jit_mem_write), 8, i);
+          a.mov(scratch_dst, asmjit::x86::qword_ptr(asmjit::x86::rsp, kTargetSlotOffset));
+          a.mov(asmjit::x86::qword_ptr(state, rsp_off), scratch_dst);
         }
       } else if (push_pop.kind == PushPopKind::kPushMem) {
         // Matches push_operand_width's ordering (reads the source operand first, then calls
@@ -2077,10 +2134,10 @@ std::optional<CompiledBlock> BlockCompiler::compile(std::span<const iced_x86::In
         emit_mem_call(reinterpret_cast<void*>(&seven_jit_mem_read), 8, i);
         a.mov(mem_addr, asmjit::x86::qword_ptr(state, rsp_off));
         a.sub(mem_addr, asmjit::imm(8));
-        a.mov(asmjit::x86::qword_ptr(state, rsp_off), mem_addr);
         // The value read above is still sitting in the scratch slot -- the write call below reads
         // from that exact same slot, so it round-trips with no intermediate register move.
         emit_mem_call(reinterpret_cast<void*>(&seven_jit_mem_write), 8, i);
+        a.mov(asmjit::x86::qword_ptr(state, rsp_off), mem_addr);
       } else {
         // Load the value to push BEFORE touching rsp -- matches push_operand_width's own ordering
         // (reads the source operand first, then calls push_width), which matters for `push rsp`
@@ -2092,14 +2149,13 @@ std::optional<CompiledBlock> BlockCompiler::compile(std::span<const iced_x86::In
         } else {
           a.mov(scratch_dst, asmjit::imm(push_pop.imm));
         }
-        // Matches push_width's ordering: rsp is decremented and committed to state BEFORE the
-        // write is attempted, so a failed push still leaves rsp decremented on the fault path --
-        // emit_mem_call's fault branch jumps straight to the shared epilogue -- same as CALL above.
+        // Matches push_width's ordering: rsp only moves once the slot is actually written, so an
+        // aborted push leaves it exactly where it was -- same as CALL above.
         a.mov(mem_addr, asmjit::x86::qword_ptr(state, rsp_off));
         a.sub(mem_addr, asmjit::imm(8));
-        a.mov(asmjit::x86::qword_ptr(state, rsp_off), mem_addr);
         a.mov(asmjit::x86::qword_ptr(asmjit::x86::rsp, kScratchSlotOffset), scratch_dst);
         emit_mem_call(reinterpret_cast<void*>(&seven_jit_mem_write), 8, i);
+        a.mov(asmjit::x86::qword_ptr(state, rsp_off), mem_addr);
       }
       ++compiled;
       if (touched_memory) emit_stop_if_must_stop(compiled);
@@ -2155,17 +2211,15 @@ std::optional<CompiledBlock> BlockCompiler::compile(std::span<const iced_x86::In
           break;
         }
         case BranchKind::kCall: {
-          // Matches push_width's exact ordering (control_flow_internal.hpp): rsp is decremented
-          // and committed to state BEFORE the write is attempted, so a failed push still leaves
-          // rsp decremented on the fault path below -- emit_mem_call's fault branch jumps straight
-          // to the shared epilogue -- exactly like the interpreter's push_width does on a failed
-          // write_memory_checked.
+          // Matches push_width's exact ordering (control_flow_internal.hpp): rsp only moves once
+          // the slot is actually written, so a failed push leaves it where it was. mem_addr is
+          // non-volatile across the trampoline call, so it still holds the slot afterward.
           a.mov(mem_addr, asmjit::x86::qword_ptr(state, rsp_off));
           a.sub(mem_addr, asmjit::imm(8));
-          a.mov(asmjit::x86::qword_ptr(state, rsp_off), mem_addr);
           a.mov(scratch_dst, asmjit::imm(branch.fallthrough));
           a.mov(asmjit::x86::qword_ptr(asmjit::x86::rsp, kScratchSlotOffset), scratch_dst);
           emit_mem_call(reinterpret_cast<void*>(&seven_jit_mem_write), 8, i);
+          a.mov(asmjit::x86::qword_ptr(state, rsp_off), mem_addr);
           a.mov(scratch_dst, asmjit::imm(branch.target));
           a.mov(asmjit::x86::qword_ptr(state, rip_off), scratch_dst);
           break;
@@ -2178,6 +2232,9 @@ std::optional<CompiledBlock> BlockCompiler::compile(std::span<const iced_x86::In
           a.mov(mem_addr, asmjit::x86::qword_ptr(state, rsp_off));
           emit_mem_call(reinterpret_cast<void*>(&seven_jit_mem_read), 8, i);
           a.mov(scratch_dst, asmjit::x86::qword_ptr(asmjit::x86::rsp, kScratchSlotOffset));
+          // ret_width restores the entry rsp before faulting, which here just means checking
+          // before either commit below rather than undoing them after.
+          emit_canonical_target_check(i);
           a.mov(asmjit::x86::qword_ptr(state, rip_off), scratch_dst);
           a.add(mem_addr, asmjit::imm(8 + branch.ret_imm16));
           a.mov(asmjit::x86::qword_ptr(state, rsp_off), mem_addr);
@@ -2193,6 +2250,7 @@ std::optional<CompiledBlock> BlockCompiler::compile(std::span<const iced_x86::In
             const auto reg_off = gpr_off + static_cast<int32_t>(branch.target_reg_index) * 8;
             a.mov(scratch_dst, asmjit::x86::qword_ptr(state, reg_off));
           }
+          emit_canonical_target_check(i);
           a.mov(asmjit::x86::qword_ptr(state, rip_off), scratch_dst);
           break;
         }
@@ -2210,6 +2268,9 @@ std::optional<CompiledBlock> BlockCompiler::compile(std::span<const iced_x86::In
             const auto reg_off = gpr_off + static_cast<int32_t>(branch.target_reg_index) * 8;
             a.mov(scratch_dst, asmjit::x86::qword_ptr(state, reg_off));
           }
+          // Ahead of the push, matching call_rm_width and the SDM's order: a call to a
+          // non-canonical target faults with the return address still unwritten.
+          emit_canonical_target_check(i);
           // Stash the resolved target across the push's own call -- can't just reload it from
           // source afterward, since the target operand might itself read through rsp (`call
           // qword ptr [rsp]`), which the push is about to change.
@@ -2217,10 +2278,10 @@ std::optional<CompiledBlock> BlockCompiler::compile(std::span<const iced_x86::In
 
           a.mov(mem_addr, asmjit::x86::qword_ptr(state, rsp_off));
           a.sub(mem_addr, asmjit::imm(8));
-          a.mov(asmjit::x86::qword_ptr(state, rsp_off), mem_addr);
           a.mov(scratch_dst, asmjit::imm(branch.fallthrough));
           a.mov(asmjit::x86::qword_ptr(asmjit::x86::rsp, kScratchSlotOffset), scratch_dst);
           emit_mem_call(reinterpret_cast<void*>(&seven_jit_mem_write), 8, i);
+          a.mov(asmjit::x86::qword_ptr(state, rsp_off), mem_addr);
 
           a.mov(scratch_dst, asmjit::x86::qword_ptr(asmjit::x86::rsp, kTargetSlotOffset));
           a.mov(asmjit::x86::qword_ptr(state, rip_off), scratch_dst);
@@ -2313,6 +2374,8 @@ std::optional<CompiledBlock> BlockCompiler::compile(std::span<const iced_x86::In
   a.mov(asmjit::x86::rax, asmjit::imm(compiled));
   a.bind(epilogue);
   cleanup_and_return();
+
+  if (emit_failures.failed()) return std::nullopt;
 
   CompiledBlock::EntryFn fn = nullptr;
   const asmjit::Error err = impl_->rt->add(&fn, &code);
