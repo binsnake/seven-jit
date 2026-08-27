@@ -53,16 +53,21 @@ constexpr std::uint64_t kAluStatusFlagsMask =
     seven::kFlagCF | seven::kFlagPF | seven::kFlagAF | seven::kFlagZF | seven::kFlagSF | seven::kFlagOF;
 
 // Register index pool excludes RSP (4) -- reserved for genuine stack semantics via PUSH/POP -- and
-// RBP (5) -- reserved as the fixed memory-operand base below, so a generated instruction can never
-// clobber the address later memory operands in the same chain depend on (a pop/alu writing rbp
-// would otherwise send later [rbp+disp] operands to an unmapped, effectively random address, which
-// is a bug in the generator's addressing scheme, not a real JIT-vs-interpreter divergence to catch).
+// RBP (5) and RBX (3), reserved as the fixed memory-operand base and SIB index below, so a generated
+// instruction can never clobber the address later memory operands in the same chain depend on (a
+// pop/alu writing rbp would otherwise send later [rbp+disp] operands to an unmapped, effectively
+// random address, which is a bug in the generator's addressing scheme, not a real
+// JIT-vs-interpreter divergence to catch).
 // Indices double directly as both seven::CpuState::gpr[] indices and x86 ModRM/opcode register
 // field values -- rax=0,rcx=1,rdx=2,rbx=3,rsp=4,rbp=5,rsi=6,rdi=7 is both conventions at once, so no
 // translation table is needed anywhere below. Staying within 0-7 also means no REX.R/X/B extension
 // bit is ever needed, only REX.W for 64-bit width.
-constexpr std::array<int, 6> kGprPool = {0, 1, 2, 3, 6, 7};
+constexpr std::array<int, 5> kGprPool = {0, 1, 2, 6, 7};
 constexpr int kMemBaseIndex = 5;  // rbp, fixed -- never a member of kGprPool
+// rbx, held out of the pool for the same reason rbp is: it is the SIB index, and an instruction
+// free to write it would send later scaled operands somewhere random, which tests the generator
+// rather than the compiler. Seeded small enough that base + index*8 + disp stays in the data page.
+constexpr int kMemIndexIndex = 3;
 
 using Rng = std::mt19937_64;
 
@@ -73,7 +78,7 @@ seven::CpuState fuzz_seed_state() {
   state.gpr[0] = 0x0000'0000'FFFF'FFF0ull;  // rax
   state.gpr[1] = 0x0000'0000'0000'0011ull;  // rcx
   state.gpr[2] = 0x0000'0000'8000'0001ull;  // rdx
-  state.gpr[3] = 0x0000'0000'0000'0007ull;  // rbx
+  state.gpr[3] = 0x0000'0000'0000'0007ull;  // rbx -- fixed SIB index, small enough to stay in page
   state.gpr[4] = kStackMid;                 // rsp
   state.gpr[5] = kDataBase;                 // rbp -- fixed memory-operand base
   state.gpr[6] = 0x0F0F'0F0F'0F0F'0F0Full;   // rsi
@@ -133,28 +138,66 @@ void emit_alu_reg_imm32(std::vector<std::uint8_t>& out, AluOp op, int width, int
   emit_le32(out, imm);
 }
 
-// [rbp+disp8], reg -- disp constrained to [0,127] so mod=01 (1-byte disp) always suffices; mod=00
-// with rm=101(RBP) would decode as RIP-relative instead of [rbp], so mod=01 is mandatory here even
-// for disp==0, never mod=00.
-void emit_alu_mem_reg(std::vector<std::uint8_t>& out, AluOp op, int width, std::int8_t disp, int src) {
+// Which addressing form a memory operand uses. The compiler accepts base+disp, SIB with and without
+// an index, and RIP-relative, and each reaches different codegen, so pinning every operand to one of
+// them (this generator used to emit nothing but [rbp+disp8]) left the rest untested.
+enum class MemForm { kBaseDisp, kSibNoIndex, kSibIndex, kRipRelative };
+constexpr int kMemFormCount = 4;
+
+std::uint8_t sib(std::uint8_t scale_log2, std::uint8_t index, std::uint8_t base) {
+  return static_cast<std::uint8_t>((scale_log2 << 6) | ((index & 7) << 3) | (base & 7));
+}
+
+// Emits the ModRM (plus SIB and displacement) for one memory operand, all forms resolving to
+// kDataBase + disp. `trailing` is how many bytes the caller still appends after this, which
+// RIP-relative needs because its displacement is measured from the end of the whole instruction.
+// Chains are always assembled at kBase, which is what makes that computable here.
+void emit_mem_operand(std::vector<std::uint8_t>& out, std::uint8_t reg_field, MemForm form,
+                      std::int8_t disp, std::uint8_t scale_log2, std::size_t trailing) {
+  switch (form) {
+    case MemForm::kBaseDisp:
+      // mod=01 even for disp==0: mod=00 with rm=101 is the RIP-relative encoding, not [rbp].
+      out.push_back(modrm(1, reg_field, kMemBaseIndex));
+      out.push_back(static_cast<std::uint8_t>(disp));
+      break;
+    case MemForm::kSibNoIndex:
+      out.push_back(modrm(1, reg_field, 4));
+      out.push_back(sib(0, 4, kMemBaseIndex));  // index=100 encodes "no index"
+      out.push_back(static_cast<std::uint8_t>(disp));
+      break;
+    case MemForm::kSibIndex:
+      out.push_back(modrm(1, reg_field, 4));
+      out.push_back(sib(scale_log2, kMemIndexIndex, kMemBaseIndex));
+      out.push_back(static_cast<std::uint8_t>(disp));
+      break;
+    case MemForm::kRipRelative: {
+      out.push_back(modrm(0, reg_field, 5));
+      const auto next_rip = kBase + out.size() + 4 + trailing;
+      emit_le32(out, static_cast<std::int32_t>(kDataBase + static_cast<std::uint64_t>(disp) - next_rip));
+      break;
+    }
+  }
+}
+
+void emit_alu_mem_reg(std::vector<std::uint8_t>& out, AluOp op, int width, std::int8_t disp, int src,
+                      MemForm form, std::uint8_t scale_log2) {
   emit_rex_w(out, width);
   out.push_back(static_cast<std::uint8_t>(0x01 + 8 * static_cast<int>(op)));
-  out.push_back(modrm(1, static_cast<std::uint8_t>(src), kMemBaseIndex));
-  out.push_back(static_cast<std::uint8_t>(disp));
+  emit_mem_operand(out, static_cast<std::uint8_t>(src), form, disp, scale_log2, 0);
 }
 
-void emit_alu_reg_mem(std::vector<std::uint8_t>& out, AluOp op, int width, int dst, std::int8_t disp) {
+void emit_alu_reg_mem(std::vector<std::uint8_t>& out, AluOp op, int width, int dst, std::int8_t disp,
+                      MemForm form, std::uint8_t scale_log2) {
   emit_rex_w(out, width);
   out.push_back(static_cast<std::uint8_t>(0x03 + 8 * static_cast<int>(op)));
-  out.push_back(modrm(1, static_cast<std::uint8_t>(dst), kMemBaseIndex));
-  out.push_back(static_cast<std::uint8_t>(disp));
+  emit_mem_operand(out, static_cast<std::uint8_t>(dst), form, disp, scale_log2, 0);
 }
 
-void emit_alu_mem_imm8(std::vector<std::uint8_t>& out, AluOp op, int width, std::int8_t disp, std::int8_t imm) {
+void emit_alu_mem_imm8(std::vector<std::uint8_t>& out, AluOp op, int width, std::int8_t disp,
+                       std::int8_t imm, MemForm form, std::uint8_t scale_log2) {
   emit_rex_w(out, width);
   out.push_back(0x83);
-  out.push_back(modrm(1, static_cast<std::uint8_t>(op), kMemBaseIndex));
-  out.push_back(static_cast<std::uint8_t>(disp));
+  emit_mem_operand(out, static_cast<std::uint8_t>(op), form, disp, scale_log2, 1);
   out.push_back(static_cast<std::uint8_t>(imm));
 }
 
@@ -208,15 +251,13 @@ void emit_push_imm32(std::vector<std::uint8_t>& out, std::int32_t imm) {
   out.push_back(0x68);
   emit_le32(out, imm);
 }
-void emit_push_mem(std::vector<std::uint8_t>& out, std::int8_t disp) {
+void emit_push_mem(std::vector<std::uint8_t>& out, std::int8_t disp, MemForm form, std::uint8_t scale_log2) {
   out.push_back(0xFF);
-  out.push_back(modrm(1, 6, kMemBaseIndex));
-  out.push_back(static_cast<std::uint8_t>(disp));
+  emit_mem_operand(out, 6, form, disp, scale_log2, 0);
 }
-void emit_pop_mem(std::vector<std::uint8_t>& out, std::int8_t disp) {
+void emit_pop_mem(std::vector<std::uint8_t>& out, std::int8_t disp, MemForm form, std::uint8_t scale_log2) {
   out.push_back(0x8F);
-  out.push_back(modrm(1, 0, kMemBaseIndex));
-  out.push_back(static_cast<std::uint8_t>(disp));
+  emit_mem_operand(out, 0, form, disp, scale_log2, 0);
 }
 
 // One random instruction from the pool BlockCompiler is expected to ALWAYS compile (natively or
@@ -233,24 +274,28 @@ void emit_random_instruction(std::vector<std::uint8_t>& out, Rng& rng) {
   std::uniform_int_distribution<int> imm8_dist(-128, 127);
   std::uniform_int_distribution<int> disp_dist(0, 127);
   std::uniform_int_distribution<int> count_dist(0, 63);
+  std::uniform_int_distribution<int> form_dist(0, kMemFormCount - 1);
+  std::uniform_int_distribution<int> scale_dist(0, 3);
 
   const int width = pick_width(rng);
   const auto op = static_cast<AluOp>(op_dist(rng));
   const auto shift_op = static_cast<ShiftOp>(shift_op_dist(rng));
+  const auto form = static_cast<MemForm>(form_dist(rng));
+  const auto scale = static_cast<std::uint8_t>(scale_dist(rng));
 
   switch (category(rng)) {
     case 0: emit_alu_reg_reg(out, op, width, pick_reg(rng), pick_reg(rng)); break;
     case 1: emit_alu_reg_imm8(out, op, width, pick_reg(rng), static_cast<std::int8_t>(imm8_dist(rng))); break;
     case 2: emit_alu_reg_imm32(out, op, width, pick_reg(rng), imm32_dist(rng)); break;
-    case 3: emit_alu_mem_reg(out, op, width, static_cast<std::int8_t>(disp_dist(rng)), pick_reg(rng)); break;
-    case 4: emit_alu_reg_mem(out, op, width, pick_reg(rng), static_cast<std::int8_t>(disp_dist(rng))); break;
-    case 5: emit_alu_mem_imm8(out, op, width, static_cast<std::int8_t>(disp_dist(rng)), static_cast<std::int8_t>(imm8_dist(rng))); break;
+    case 3: emit_alu_mem_reg(out, op, width, static_cast<std::int8_t>(disp_dist(rng)), pick_reg(rng), form, scale); break;
+    case 4: emit_alu_reg_mem(out, op, width, pick_reg(rng), static_cast<std::int8_t>(disp_dist(rng)), form, scale); break;
+    case 5: emit_alu_mem_imm8(out, op, width, static_cast<std::int8_t>(disp_dist(rng)), static_cast<std::int8_t>(imm8_dist(rng)), form, scale); break;
     case 6: emit_shift_reg_1(out, shift_op, width, pick_reg(rng)); break;
     case 7: emit_shift_reg_imm8(out, shift_op, width, pick_reg(rng), static_cast<std::uint8_t>(count_dist(rng))); break;
     case 8: emit_shift_reg_cl(out, shift_op, width, pick_reg(rng)); break;
     case 9: emit_push_reg(out, pick_reg(rng)); break;
     case 10: emit_push_imm32(out, imm32_dist(rng)); break;
-    case 11: emit_push_mem(out, static_cast<std::int8_t>(disp_dist(rng))); break;
+    case 11: emit_push_mem(out, static_cast<std::int8_t>(disp_dist(rng)), form, scale); break;
     case 12:
     default: emit_pop_reg(out, pick_reg(rng)); break;
   }
@@ -906,4 +951,28 @@ TEST(KuberaJitFuzz, GuestDrivenSelfModifyingChainsMatchInterpreter) {
   }
 
   EXPECT_GT(diverged_from_plain_run, 0) << "no trial ever modified its own code, so nothing was tested";
+}
+
+// Guards the coverage the generator claims. If BlockCompiler ever declines one of these forms, the
+// chains above still pass -- they would just quietly run it through the interpreter on both sides
+// and compare two identical reference results, testing nothing.
+TEST(KuberaJitFuzz, EveryAddressingFormTheGeneratorEmitsIsCompiledNatively) {
+  for (int f = 0; f < kMemFormCount; ++f) {
+    const auto form = static_cast<MemForm>(f);
+    std::vector<std::uint8_t> bytes;
+    emit_alu_reg_mem(bytes, AluOp::kAdd, 8, 0, 0x10, form, 3);
+
+    iced_x86::Decoder decoder(64, std::span<const std::uint8_t>(bytes.data(), bytes.size()), kBase,
+                              iced_x86::DecoderOptions::NO_INVALID_CHECK);
+    const auto decoded = decoder.decode();
+    ASSERT_TRUE(decoded.has_value()) << "form " << f << " did not decode";
+    ASSERT_EQ(decoded->length(), bytes.size()) << "form " << f << " decoded a different length";
+
+    const std::vector<const iced_x86::Instruction*> instrs = {&*decoded};
+    seven_jit::BlockCompiler compiler{};
+    const auto block = compiler.compile(instrs, std::vector<std::uint64_t>(1, 0));
+    ASSERT_TRUE(block.has_value()) << "form " << f << " produced no block";
+    EXPECT_EQ(block->instructions_compiled(), 1u) << "form " << f << " was declined, so the chains "
+                                                    "above are comparing the interpreter to itself";
+  }
 }
