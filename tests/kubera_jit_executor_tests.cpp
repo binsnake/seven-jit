@@ -1227,6 +1227,61 @@ TEST(KuberaJitExecutor, AStoreIntoTheBlockStillRunningIsSeenAtAHighGuestAddressT
   EXPECT_EQ(jit_state.rip, interp_state.rip);
 }
 
+TEST(KuberaJitExecutor, AStoreStraddlingIntoTheBlocksFirstPageIsSeenByTheRestOfIt) {
+  // The in-block guard compared only the page of the store's FIRST byte against the block's own
+  // page range. A store that starts on the page below the block and runs across the boundary into
+  // it rewrites the block's own bytes while judging itself out of range, so the rest of the block
+  // carried on executing the instructions it was compiled from. Only a straddling access reaches
+  // this: the jit_tlb fast path refuses anything crossing a page, so the store always lands on the
+  // slow path where the guard lives.
+  constexpr std::uint64_t kLowPage = 0x2000;
+  constexpr std::uint64_t kCodePage = 0x3000;
+  const std::vector<std::uint8_t> bytes = {
+      0x01, 0x03,  // add dword ptr [rbx], eax -- rbx = kCodePage-1, so this store spans both pages
+      0x01, 0xC8,  // add eax, ecx  -- its opcode byte is what the store above rewrites
+      0xF4,        // hlt
+  };
+
+  const auto seed = [] {
+    seven::CpuState state{};
+    state.mode = seven::ExecutionMode::long64;
+    state.rip = kCodePage;
+    state.rflags = 0x202;
+    // The dword at kCodePage-1 reads back 00 01 03 01; +0x28000000 makes it 00 01 03 29, turning
+    // the `add eax, ecx` two bytes in into `sub eax, ecx` and leaving everything else alone.
+    state.gpr[0] = 0x2800'0000;    // eax
+    state.gpr[1] = 5;              // ecx
+    state.gpr[3] = kCodePage - 1;  // rbx
+    return state;
+  };
+
+  seven::Memory jit_memory{};
+  jit_memory.map(kLowPage, 0x1000, seven::kMemoryPermissionAll);
+  jit_memory.map(kCodePage, 0x1000, seven::kMemoryPermissionAll);
+  ASSERT_TRUE(jit_memory.write(kCodePage, bytes.data(), bytes.size()));
+  seven::CpuState jit_state = seed();
+  seven_jit::JitExecutor jit;
+  (void)jit.run(jit_state, jit_memory, 2);
+  EXPECT_EQ(jit.compile_count(), 2u) << "a store reaching into the block has to end the block it is in";
+
+  seven::Memory interp_memory{};
+  interp_memory.map(kLowPage, 0x1000, seven::kMemoryPermissionAll);
+  interp_memory.map(kCodePage, 0x1000, seven::kMemoryPermissionAll);
+  ASSERT_TRUE(interp_memory.write(kCodePage, bytes.data(), bytes.size()));
+  seven::CpuState interp_state = seed();
+  seven::Executor interpreter{};
+  (void)interpreter.run(interp_state, interp_memory, 2);
+
+  std::uint8_t rewritten = 0;
+  ASSERT_TRUE(interp_memory.read(kCodePage + 2, &rewritten, 1));
+  EXPECT_EQ(rewritten, 0x29) << "sanity: the straddling store has to have rewritten the opcode byte";
+  EXPECT_EQ(interp_state.gpr[0], 0x27FF'FFFBull) << "sanity: the interpreter must run the rewritten sub";
+
+  EXPECT_EQ(jit_state.gpr[0], interp_state.gpr[0])
+      << "eax: the compiled block ran the instruction it was compiled from, not the one now there";
+  EXPECT_EQ(jit_state.rip, interp_state.rip);
+}
+
 TEST(KuberaJitExecutor, AMaskedSimdStoreIntoTheBlockIsNotInlinedIntoIt) {
   // maskmovdqu writes up to 16 bytes at [rdi], but the destination is an implicit ES:[rDI] operand
   // rather than an OpKind::MEMORY one, so can_fault() reported false and the callout bridge happily

@@ -345,17 +345,25 @@ std::optional<CompiledBlock> BlockCompiler::compile(std::span<const iced_x86::In
       // 64-bit immediate form, and a page index stops fitting a 32-bit one above 8TB, which is
       // where an ordinary image gets loaded. asmjit refuses that encoding and emits nothing at all,
       // which left both jumps below reading whatever flags the shr had set.
+      //
+      // Both ends of the store are tested, not just its first byte. A store beginning on the page
+      // below this block and running across the boundary into it rewrites the block's own bytes
+      // while its start page sits outside the range -- Memory::write happily spans two pages, and
+      // the jit_tlb fast path refuses a straddling access, so this is the path such a store takes.
       const auto unchanged = a.new_label();
       a.test(asmjit::x86::al, asmjit::imm(kAccessCodeEpochMoved));
       a.j(asmjit::x86::CondCode::kZ, unchanged);
       a.mov(asmjit::x86::r10, mem_addr);
       a.shr(asmjit::x86::r10, 12);
-      a.mov(call_target, asmjit::imm(block_first_page));
-      a.cmp(asmjit::x86::r10, call_target);
-      a.j(asmjit::x86::CondCode::kB, unchanged);
       a.mov(call_target, asmjit::imm(block_last_page));
       a.cmp(asmjit::x86::r10, call_target);
       a.j(asmjit::x86::CondCode::kA, unchanged);
+      a.mov(asmjit::x86::r10, mem_addr);
+      a.add(asmjit::x86::r10, asmjit::imm(width - 1));
+      a.shr(asmjit::x86::r10, 12);
+      a.mov(call_target, asmjit::imm(block_first_page));
+      a.cmp(asmjit::x86::r10, call_target);
+      a.j(asmjit::x86::CondCode::kB, unchanged);
       a.mov(asmjit::x86::byte_ptr(asmjit::x86::rsp, kMustStopOffset), asmjit::imm(1));
       a.bind(unchanged);
     }
