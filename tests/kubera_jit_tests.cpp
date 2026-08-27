@@ -3075,3 +3075,140 @@ TEST(KuberaJit, AnInvalidOpcodeStillReachesTheTrapHook) {
   EXPECT_EQ(state.rip, interp_state.rip);
   EXPECT_EQ(state.gpr, interp_state.gpr);
 }
+
+// Everything the compiler accepts, checked against the interpreter one instruction at a time.
+//
+// The random lanes generate from a fixed pool of forms, so they can only ever cover what that pool
+// contains. This walks the encoding space instead: for each candidate it asks the compiler whether
+// it takes the instruction, and if so requires a one-instruction compiled block to leave the same
+// registers, flags, vector state and memory behind as a single interpreter step. That is the whole
+// contract the callout bridge rests on, and it is where an instruction that should never have been
+// bridged shows up. Code::INVALID reached the bridge for exactly that reason.
+//
+// The counters at the end are assertions rather than commentary: a sweep that quietly stopped
+// accepting anything, or stopped reaching vector instructions, would otherwise keep passing while
+// covering nothing.
+TEST(KuberaJit, EveryAcceptedInstructionMatchesOneInterpreterStep) {
+  constexpr std::uint64_t kCode = 0x1000;
+  constexpr std::uint64_t kData = 0x40000;
+  const std::vector<std::vector<std::uint8_t>> prefixes = {
+      {}, {0x0F}, {0x66}, {0x66, 0x0F}, {0xF2}, {0xF2, 0x0F}, {0xF3}, {0xF3, 0x0F},
+      {0x48}, {0x48, 0x0F}, {0x4C}, {0x66, 0x48, 0x0F},
+      {0x0F, 0x38}, {0x66, 0x0F, 0x38}, {0xF3, 0x0F, 0x38}, {0x0F, 0x3A}, {0x66, 0x0F, 0x3A},
+      {0xC5, 0xF8}, {0xC5, 0xF9}, {0xC5, 0xFA}, {0xC5, 0xFB}, {0xC5, 0xFD},
+      {0xC4, 0xE1, 0x79}, {0xC4, 0xE2, 0x7D}, {0xC4, 0xE3, 0x79},
+      {0x62, 0xF1, 0x7C, 0x08}, {0x62, 0xF1, 0xFD, 0x48}, {0x62, 0xF2, 0x7D, 0x08},
+      {0xF3, 0x48}, {0xF2, 0x48},
+  };
+  const std::uint8_t modrms[] = {0x00, 0x05, 0x45, 0x08, 0xC0, 0xC1, 0xD1, 0xEF};
+
+  int accepted = 0;
+  int accepted_vector = 0;
+  for (const auto& prefix : prefixes) {
+    for (unsigned opcode = 0; opcode < 256; ++opcode) {
+      for (const auto modrm : modrms) {
+        std::vector<std::uint8_t> bytes = prefix;
+        bytes.push_back(static_cast<std::uint8_t>(opcode));
+        bytes.push_back(modrm);
+        for (int i = 0; i < 8; ++i) bytes.push_back(0x11);
+
+        iced_x86::Decoder probe(64, std::span<const std::uint8_t>(bytes.data(), bytes.size()), kCode);
+        const auto decoded = probe.decode();
+        if (!decoded.has_value() || decoded.value().code() == iced_x86::Code::INVALID) continue;
+        bytes.resize(decoded.value().length());
+
+        const auto instrs = decode_all(bytes);
+        if (instrs.size() != 1) continue;
+        std::vector<const iced_x86::Instruction*> ptrs;
+        std::vector<std::uint64_t> masks;
+        liveness_for(instrs, ptrs, masks);
+        seven_jit::BlockCompiler compiler;
+        const auto compiled = compiler.compile(ptrs, masks);
+        if (!compiled.has_value() || compiled->instructions_compiled() != 1) continue;
+        ++accepted;
+        for (std::uint32_t oi = 0; oi < instrs[0].op_count(); ++oi) {
+          if (instrs[0].op_kind(oi) == iced_x86::OpKind::REGISTER) {
+            const auto r = static_cast<int>(instrs[0].op_register(oi));
+            if (r >= 77 && r <= 172) { ++accepted_vector; break; }  // XMM0 through ZMM31
+          }
+        }
+
+        const auto prepare = [&](seven::Memory& memory, seven::CpuState& state) {
+          memory.map(kCode, 0x1000, seven::kMemoryPermissionAll);
+          memory.write(kCode, bytes.data(), bytes.size());
+          memory.map(kData, 0x4000, seven::kMemoryPermissionReadWrite);
+          state = seed_state();
+          state.rip = kCode;
+          // Every base register points somewhere mapped, so a memory operand reaches the
+          // interesting part of a handler instead of bailing out on a fault.
+          for (int i = 0; i < 16; ++i) state.gpr[i] = kData + 0x800;
+          state.gpr[1] = 3;  // rcx small, so any counted form terminates quickly
+          state.rflags = 0x202;
+          state.mxcsr = 0x1F80;
+        };
+        seven::Memory jit_memory{};
+        seven::CpuState jit_state{};
+        prepare(jit_memory, jit_state);
+        const auto jit_result = compiled->run(jit_state, jit_memory);
+
+        seven::Memory interp_memory{};
+        seven::CpuState interp_state{};
+        prepare(interp_memory, interp_state);
+        seven::Executor interpreter{};
+        const auto interp_result = interpreter.step(interp_state, interp_memory);
+
+        std::string label = "code " + std::to_string(static_cast<int>(instrs[0].code())) + ", bytes";
+        for (const auto b : bytes) {
+          char buf[8];
+          std::snprintf(buf, sizeof(buf), " %02x", static_cast<unsigned>(b));
+          label += buf;
+        }
+
+        ASSERT_EQ(jit_result.instructions_completed == 0,
+                  interp_result.reason != seven::StopReason::none)
+            << "one engine faulted and the other did not: " << label;
+        ASSERT_EQ(jit_state.gpr, interp_state.gpr) << "registers differ: " << label;
+        ASSERT_EQ(jit_state.rflags & kAluStatusFlagsMask, interp_state.rflags & kAluStatusFlagsMask)
+            << "flags differ: " << label;
+        for (std::size_t v = 0; v < 32; ++v) {
+          ASSERT_TRUE(jit_state.vectors[v].value == interp_state.vectors[v].value)
+              << "vector " << v << " differs: " << label;
+        }
+        std::array<std::uint8_t, 0x1000> jit_data{};
+        std::array<std::uint8_t, 0x1000> interp_data{};
+        ASSERT_TRUE(jit_memory.read(kData + 0x400, jit_data.data(), jit_data.size()));
+        ASSERT_TRUE(interp_memory.read(kData + 0x400, interp_data.data(), interp_data.size()));
+        ASSERT_EQ(jit_data, interp_data) << "memory differs: " << label;
+      }
+    }
+  }
+
+  EXPECT_GT(accepted, 10000) << "the sweep stopped accepting instructions, so it covers nothing";
+  EXPECT_GT(accepted_vector, 1000)
+      << "no vector instructions were accepted, so the bridge's SIMD path went unchecked";
+}
+
+// The string instructions are declined outright rather than compiled or bridged, and that is
+// load-bearing. A rep-prefixed form yields back to its caller every few thousand iterations with rip
+// still pointing at itself, which a compiled block has no way to represent: it would carry on into
+// the instructions after it with the string op unfinished. can_fault is what keeps them away from
+// the bridge today. This fails if that ever stops being true.
+TEST(KuberaJit, StringInstructionsAreNeverCompiled) {
+  const struct Case { const char* name; std::vector<std::uint8_t> bytes; } cases[] = {
+      {"movsb", {0xA4}}, {"rep movsb", {0xF3, 0xA4}}, {"movsq", {0x48, 0xA5}},
+      {"rep movsq", {0xF3, 0x48, 0xA5}}, {"stosb", {0xAA}}, {"rep stosb", {0xF3, 0xAA}},
+      {"lodsb", {0xAC}}, {"scasb", {0xAE}}, {"repe scasb", {0xF3, 0xAE}}, {"cmpsb", {0xA6}},
+      {"maskmovdqu", {0x66, 0x0F, 0xF7, 0xC1}},
+  };
+  for (const auto& c : cases) {
+    const auto instrs = decode_all(c.bytes);
+    ASSERT_EQ(instrs.size(), 1u) << c.name;
+    std::vector<const iced_x86::Instruction*> ptrs;
+    std::vector<std::uint64_t> masks;
+    liveness_for(instrs, ptrs, masks);
+    seven_jit::BlockCompiler compiler;
+    const auto compiled = compiler.compile(ptrs, masks);
+    EXPECT_FALSE(compiled.has_value() && compiled->instructions_compiled() == 1)
+        << c.name << " is being compiled, which the rep-prefixed forms cannot survive";
+  }
+}
