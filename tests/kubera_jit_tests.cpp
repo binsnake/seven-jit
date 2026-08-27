@@ -3900,3 +3900,50 @@ TEST(KuberaJit, TheRecycleBoundHoldsEvenWhenNothingCompiles) {
   EXPECT_LT(jit.cache_size(), 1000u)
       << "the block cache grew one entry per guest instruction with no bound";
 }
+
+TEST(KuberaJit, AFaultHookGetsAChanceToRecoverInsideACompiledBlock) {
+  constexpr std::uint64_t kProg = 0x1000;
+  constexpr std::uint64_t kLazy = 0x40000;
+
+  // add eax,1 ; add eax,[rbx] ; add eax,1 ; hlt
+  const std::vector<std::uint8_t> code = {0x83, 0xC0, 0x01, 0x03, 0x03, 0x83, 0xC0, 0x01, 0xF4};
+
+  const auto go = [&](bool use_jit) {
+    seven::Memory memory{};
+    memory.map(kProg, 0x1000);
+    EXPECT_TRUE(memory.write(kProg, code.data(), code.size()));
+
+    seven_jit::JitExecutor jit{};
+    auto& interp = jit.interpreter();
+    int hook_calls = 0;
+    // Scoped to the page fault: the hlt at the end raises its own stop through the same hooks.
+    const auto id = interp.add_fault_hook([&](const seven::FaultHookEvent& event) {
+      if (event.result.reason != seven::StopReason::page_fault) {
+        return seven::FaultHookAction::stop;
+      }
+      ++hook_calls;
+      EXPECT_EQ(event.fault_address, kLazy);
+      event.memory.map(kLazy & ~std::uint64_t{0xFFF}, 0x1000);
+      const std::uint32_t value = 0x11223344;
+      EXPECT_TRUE(event.memory.write(kLazy, &value, sizeof(value)));
+      return seven::FaultHookAction::restart_instruction;
+    });
+    EXPECT_NE(id, 0u);
+
+    seven::CpuState state{};
+    state.mode = seven::ExecutionMode::long64;
+    state.rip = kProg;
+    state.rflags = 0x202;
+    state.gpr[3] = kLazy;
+    state.gpr[4] = kProg + 0x800;
+    const auto result = use_jit ? jit.run(state, memory, 64) : interp.run(state, memory, 64);
+    return std::tuple{result.reason, state.gpr[0], state.gpr[1], hook_calls};
+  };
+
+  const auto interp_run = go(false);
+  const auto jit_run = go(true);
+  EXPECT_EQ(std::get<0>(interp_run), seven::StopReason::halted);
+  EXPECT_EQ(std::get<1>(interp_run), 0x11223346u);
+  EXPECT_EQ(std::get<3>(interp_run), 1);
+  EXPECT_EQ(jit_run, interp_run) << "the compiled block faulted without ever consulting the fault hook";
+}

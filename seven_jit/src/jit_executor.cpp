@@ -231,6 +231,8 @@ bool JitExecutor::cache_entry_stale(const CacheEntry& entry, const seven::Memory
 
 seven::ExecutionResult JitExecutor::run(seven::CpuState& state, seven::Memory& memory, std::size_t max_instructions) {
   std::size_t retired = 0;
+  std::size_t fault_retries = 0;
+  std::size_t retired_at_last_fault = static_cast<std::size_t>(-1);
   ++run_depth_;
   const struct DepthGuard {
     std::size_t& depth;
@@ -383,8 +385,27 @@ seven::ExecutionResult JitExecutor::run(seven::CpuState& state, seven::Memory& m
                               ? run_result.stop_reason
                               : memory_fault_reason(run_result.fault_address.value_or(0));
       const seven::ExceptionInfo exception{reason, run_result.fault_address.value_or(0), 0};
-      return seven::ExecutionResult{reason, static_cast<std::uint64_t>(retired), exception,
-                                     entry.instr_codes[fault_index]};
+      const seven::ExecutionResult fault{reason, static_cast<std::uint64_t>(retired), exception,
+                                          entry.instr_codes[fault_index]};
+      // The interpreter owns the fault path: its hooks are the embedder's chance to map a page in and
+      // ask for the instruction again, and a demand-paging host that recovers transparently under
+      // step() used to hard-fault the moment the same instruction ran compiled. It also records the
+      // violation and notifies the stop hooks, neither of which happened here before.
+      if (!interpreter_.report_external_fault(state, memory, fault, exception.address)) {
+        return fault;
+      }
+      // Bounded the same way step() bounds its own retries: a hook that keeps asking for an
+      // instruction that keeps faulting would otherwise spin here forever, since nothing retires.
+      if (retired != retired_at_last_fault) {
+        retired_at_last_fault = retired;
+        fault_retries = 0;
+      }
+      if (++fault_retries >= seven::Executor::kMaxFaultRetries) {
+        return seven::ExecutionResult{seven::StopReason::execution_limit,
+                                       static_cast<std::uint64_t>(retired), std::nullopt, std::nullopt};
+      }
+      hint_source = nullptr;
+      continue;
     }
 
     if (!entry.block.ends_in_branch()) {
