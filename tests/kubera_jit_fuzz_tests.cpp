@@ -707,3 +707,127 @@ TEST(KuberaJitFuzz, RandomChainsWithConditionalBranchesMatchInterpreter) {
   EXPECT_GT(forward, 0) << "no forward branch was generated";
   EXPECT_GT(refused_data_page, 0) << "no trial ran against a read-only data page";
 }
+
+// The remaining compiled-but-unfuzzed shapes, and the ones where the guest picks the destination:
+// JMP/CALL through a register, JMP through memory, and RET, which takes its target off the guest
+// stack. The conditional lane above only ever produces a target the compiler baked in itself.
+//
+// r8 is the indirect register because the chain generator draws from {rax,rcx,rdx,rbx,rsi,rdi} and
+// uses rbp as its memory base, so nothing it emits can disturb r8. Both engines are seeded with the
+// same value, and one trial in eight gets a deliberately wild one: an indirect branch to an
+// unmapped address has to fail the same way in both, which is the property that says the target is
+// being treated as a guest address rather than something the host acts on.
+TEST(KuberaJitFuzz, RandomIndirectBranchesMatchInterpreter) {
+  Rng rng(kDefaultSeed ^ 0x1D1E'C701ull);
+  std::uniform_int_distribution<int> length_dist(kMinChainLength, kMaxChainLength);
+  std::uniform_int_distribution<int> form_dist(0, 5);
+  std::uniform_int_distribution<int> wild_dist(0, 7);
+  constexpr std::size_t kBudget = 32;
+  constexpr std::uint64_t kIndirectSlot = kDataBase + 0x40;
+
+  std::array<int, 6> form_counts{};
+  int wild_targets = 0;
+  for (int trial = 0; trial < kTrials; ++trial) {
+    std::vector<std::uint8_t> bytes;
+    std::vector<std::size_t> boundaries;
+    const int length = length_dist(rng);
+    for (int i = 0; i < length; ++i) {
+      boundaries.push_back(bytes.size());
+      emit_random_instruction(bytes, rng);
+    }
+    boundaries.push_back(bytes.size());
+
+    std::uniform_int_distribution<std::size_t> target_dist(0, boundaries.size() - 1);
+    const auto target_off = boundaries[target_dist(rng)];
+    const bool wild = wild_dist(rng) == 0;
+    if (wild) ++wild_targets;
+    // An address that is canonical but mapped nowhere, so both engines have to refuse it.
+    const std::uint64_t target = wild ? 0x0000'7FFF'DEAD'0000ull : kBase + target_off;
+
+    const int form = form_dist(rng);
+    ++form_counts[static_cast<std::size_t>(form)];
+    const auto branch_at = bytes.size();
+    switch (form) {
+      case 0: {  // jmp r8
+        bytes.insert(bytes.end(), {0x41, 0xFF, 0xE0});
+        break;
+      }
+      case 1: {  // call r8
+        bytes.insert(bytes.end(), {0x41, 0xFF, 0xD0});
+        break;
+      }
+      case 2: {  // jmp qword [rbp+0x40]
+        bytes.insert(bytes.end(), {0xFF, 0x65, 0x40});
+        break;
+      }
+      case 3: {  // push imm32 ; ret -- a return to a target the guest just chose
+        bytes.push_back(0x68);
+        for (int b = 0; b < 4; ++b) bytes.push_back(static_cast<std::uint8_t>((target >> (8 * b)) & 0xFF));
+        bytes.push_back(0xC3);
+        break;
+      }
+      case 4: {  // call r8, and a ret at the far end so the call can come back
+        bytes.insert(bytes.end(), {0x41, 0xFF, 0xD0});
+        bytes.push_back(0xC3);
+        break;
+      }
+      default: {  // loop rel8, backward into the body
+        const auto rel = static_cast<std::int64_t>(target_off) - static_cast<std::int64_t>(branch_at + 2);
+        if (rel < -128 || rel > 127) continue;
+        bytes.push_back(0xE2);
+        bytes.push_back(static_cast<std::uint8_t>(static_cast<std::int8_t>(rel)));
+        break;
+      }
+    }
+    for (int i = 0; i < 2; ++i) emit_random_instruction(bytes, rng);
+
+    const auto prepare = [&](seven::Memory& memory, seven::CpuState& state) {
+      memory.map(kBase, 0x1000);
+      if (!memory.write(kBase, bytes.data(), bytes.size())) return false;
+      memory.map(kDataBase, 0x1000, seven::kMemoryPermissionReadWrite);
+      memory.map(kStackMid - 0x1000, 0x2000, seven::kMemoryPermissionReadWrite);
+      if (!memory.write(kIndirectSlot, target)) return false;
+      state = fuzz_seed_state();
+      state.gpr[8] = target;
+      return true;
+    };
+
+    seven::Memory jit_memory{};
+    seven::CpuState jit_state{};
+    ASSERT_TRUE(prepare(jit_memory, jit_state));
+    seven_jit::JitExecutor jit_executor;
+    const auto jit_result = jit_executor.run(jit_state, jit_memory, kBudget);
+
+    seven::Memory interp_memory{};
+    seven::CpuState interp_state{};
+    ASSERT_TRUE(prepare(interp_memory, interp_state));
+    seven::Executor interpreter{};
+    const auto interp_result = interpreter.run(interp_state, interp_memory, kBudget);
+
+    ASSERT_EQ(static_cast<int>(jit_result.reason), static_cast<int>(interp_result.reason))
+        << "trial " << trial << " form " << form << " stop reasons differ: " << hex_dump(bytes);
+    ASSERT_EQ(jit_result.retired, interp_result.retired)
+        << "trial " << trial << " form " << form << " retired counts differ: " << hex_dump(bytes);
+    EXPECT_EQ(jit_state.rip, interp_state.rip)
+        << "trial " << trial << " form " << form << " rip differs: " << hex_dump(bytes);
+
+    for (std::size_t i = 0; i < 16; ++i) {
+      EXPECT_EQ(jit_state.gpr[i], interp_state.gpr[i])
+          << "trial " << trial << " form " << form << " gpr[" << i << "]: " << hex_dump(bytes);
+    }
+    EXPECT_EQ(jit_state.rflags, interp_state.rflags)
+        << "trial " << trial << " form " << form << " rflags: " << hex_dump(bytes);
+
+    std::array<std::uint8_t, 0x2000> jit_stack{};
+    std::array<std::uint8_t, 0x2000> interp_stack{};
+    ASSERT_TRUE(jit_memory.read(kStackMid - 0x1000, jit_stack.data(), jit_stack.size()));
+    ASSERT_TRUE(interp_memory.read(kStackMid - 0x1000, interp_stack.data(), interp_stack.size()));
+    EXPECT_EQ(jit_stack, interp_stack)
+        << "trial " << trial << " form " << form << " stack: " << hex_dump(bytes);
+  }
+
+  for (std::size_t i = 0; i < form_counts.size(); ++i) {
+    EXPECT_GT(form_counts[i], 0) << "branch form " << i << " was never generated";
+  }
+  EXPECT_GT(wild_targets, 0) << "no unmapped target was ever tried";
+}
