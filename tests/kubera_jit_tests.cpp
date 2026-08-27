@@ -3520,3 +3520,65 @@ TEST(KuberaJit, MemoryOperandsAtAPageBoundaryMatchTheInterpreter) {
   EXPECT_GT(faulted_at_edge, 100)
       << "nothing ever ran off the end of the page, so the reservation went unexercised";
 }
+
+// A device must not be able to tell whether the JIT is switched on.
+//
+// compile_at fetches up to 256 bytes at rip so it has something to decode a whole block from, which
+// is fine against ordinary memory and not fine against a device. The interpreter fetches what the
+// next instruction needs, fifteen bytes at a time. With rip pointing into an mmio region the JIT
+// issued a single 256-byte read where the interpreter issued fifteen, and asked for 813 bytes over
+// the same three instructions where the interpreter asked for 45.
+//
+// Nothing about that is speculative from the device side. A status register that clears when read,
+// or a FIFO that pops, sees a real read; the guest gets to perform it by pointing rip at the device
+// and nothing else. block_liveness_eligible gates the JIT on access hooks but not on mmio regions,
+// so an embedder with a device model could not opt out either.
+TEST(KuberaJit, TheJitDoesNotReadADeviceTheInterpreterWouldNotHaveRead) {
+  constexpr std::uint64_t kMmio = 0x50000;
+  const std::vector<std::uint8_t> code = {0x48, 0x01, 0xC8, 0x48, 0x01, 0xC8, 0x48, 0x01, 0xC8};
+
+  const auto install = [&](seven::Memory& memory, std::vector<std::size_t>& sizes) {
+    const auto id = memory.map_mmio(
+        kMmio, 0x1000,
+        [&, code](std::uint64_t offset, void* dst, std::size_t size) {
+          sizes.push_back(size);
+          std::memset(dst, 0x90, size);
+          for (std::size_t i = 0; i < size && offset + i < code.size(); ++i) {
+            static_cast<std::uint8_t*>(dst)[i] = code[static_cast<std::size_t>(offset + i)];
+          }
+          return true;
+        },
+        [](std::uint64_t, const void*, std::size_t) { return true; });
+    EXPECT_NE(id, 0u);
+  };
+  const auto seed = [](seven::CpuState& state) {
+    state = seven::CpuState{};
+    state.mode = seven::ExecutionMode::long64;
+    state.rip = kMmio;
+    state.gpr[4] = 0x30000;
+  };
+
+  std::vector<std::size_t> jit_reads;
+  seven::Memory jit_memory{};
+  install(jit_memory, jit_reads);
+  seven::CpuState jit_state{};
+  seed(jit_state);
+  seven_jit::JitExecutor jit_executor;
+  const auto jit_result = jit_executor.run(jit_state, jit_memory, 3);
+
+  std::vector<std::size_t> interp_reads;
+  seven::Memory interp_memory{};
+  install(interp_memory, interp_reads);
+  seven::CpuState interp_state{};
+  seed(interp_state);
+  seven::Executor interpreter{};
+  const auto interp_result = interpreter.run(interp_state, interp_memory, 3);
+
+  EXPECT_FALSE(interp_reads.empty()) << "the device was never read, so this proves nothing";
+  EXPECT_EQ(jit_reads, interp_reads)
+      << "the JIT asked the device for different reads than the interpreter did";
+  EXPECT_EQ(static_cast<int>(jit_result.reason), static_cast<int>(interp_result.reason));
+  EXPECT_EQ(jit_result.retired, interp_result.retired);
+  EXPECT_EQ(jit_state.gpr, interp_state.gpr);
+  EXPECT_EQ(jit_state.rip, interp_state.rip);
+}

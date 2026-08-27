@@ -72,6 +72,18 @@ JitExecutor::CacheEntry JitExecutor::compile_at(std::uint64_t rip, seven::Memory
     return entry;
   }
 
+  // Never build a block out of device memory. The fetch below deliberately asks for far more bytes
+  // than the block will end up using, and against an mmio region that turns into a single 256-byte
+  // device read where the interpreter, fetching per instruction, asks for fifteen. A register that
+  // changes when it is read cannot tell the difference between a real fetch and a speculative one,
+  // so pointing rip at a device was enough to make the JIT perturb it in ways the guest's own
+  // instructions never would. Declining hands the span to the interpreter, whose device traffic is
+  // exactly what the executed instructions imply.
+  if (memory.is_mmio_address(rip)) {
+    stamp_pages();
+    return entry;
+  }
+
   std::array<std::uint8_t, 256> buffer{};
   std::size_t usable = 0;
   for (const std::size_t size : {std::size_t{256}, std::size_t{128}, std::size_t{64}, std::size_t{32}, std::size_t{16}, std::size_t{8}}) {
