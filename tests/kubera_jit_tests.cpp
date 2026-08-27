@@ -3,6 +3,7 @@
 #include <span>
 #include <vector>
 
+#include <cstring>
 #include <gtest/gtest.h>
 #include <iced_x86/decoder.hpp>
 
@@ -2549,4 +2550,257 @@ TEST(KuberaJit, CompiledCodeIsNotWritableThroughTheMappingItRunsFrom) {
   }
   EXPECT_NE(info.Protect & (PAGE_EXECUTE | PAGE_EXECUTE_READ), 0u)
       << "the block still has to be executable, protect=0x" << std::hex << info.Protect;
+}
+
+// Compiled code reads Memory::jit_tlb directly, through offsetof-computed addressing, and then
+// stores straight through the host pointer it finds there. No sanitizer instruments that store:
+// AddressSanitizer does not see JIT-generated code at all. So the only thing standing between a
+// stale slot and a write through a dangling or wrong-page host pointer is that every mutator of
+// the mapping state clears the cache.
+//
+// That has been checked by reading the mutators. This checks the state itself: after each one, a
+// populated slot must still name the live page it claims to, with the permissions that page
+// actually has now. A mutator that forgets to invalidate fails here rather than in the field.
+namespace {
+
+void expect_jit_tlb_coherent(const seven::Memory& memory, const char* after) {
+  for (std::size_t i = 0; i < memory.jit_tlb.size(); ++i) {
+    const auto& slot = memory.jit_tlb[i];
+    if (slot.guest_page == ~0ull) continue;
+    EXPECT_EQ(slot.host_data, memory.page_data(slot.guest_page))
+        << "slot " << i << " host pointer is stale after " << after;
+    EXPECT_EQ(slot.permissions, memory.page_permissions(slot.guest_page))
+        << "slot " << i << " permissions are stale after " << after;
+  }
+}
+
+}  // namespace
+
+TEST(KuberaJit, EveryMappingMutatorLeavesTheJitTlbCoherent) {
+  // add rax, [rbx]; a store as well, so both directions populate slots.
+  const std::vector<std::uint8_t> bytes = {0x48, 0x03, 0x03, 0x48, 0x89, 0x43, 0x10};
+  const auto instrs = decode_all(bytes);
+  ASSERT_EQ(instrs.size(), 2u);
+  std::vector<const iced_x86::Instruction*> instr_ptrs;
+  std::vector<std::uint64_t> dead_masks;
+  liveness_for(instrs, instr_ptrs, dead_masks);
+
+  seven_jit::BlockCompiler compiler;
+  const auto compiled = compiler.compile(instr_ptrs, dead_masks);
+  ASSERT_TRUE(compiled.has_value());
+
+  constexpr std::uint64_t kDataBase = 0x2000;
+  constexpr std::uint64_t kOtherBase = 0x9000;
+
+  const auto warm = [&](seven::Memory& memory, seven::CpuState& state) {
+    state = seed_state();
+    state.gpr[3] = kDataBase;
+    (void)compiled->run(state, memory);
+  };
+
+  // Each case warms the cache by running the compiled block, then performs one mutation and
+  // checks what the cache is left holding.
+  {
+    seven::Memory memory{};
+    memory.map(kDataBase, 0x1000, seven::kMemoryPermissionAll);
+    seven::CpuState state{};
+    warm(memory, state);
+    memory.reprotect(kDataBase, 0x1000, seven::kMemoryPermissionReadWrite);
+    expect_jit_tlb_coherent(memory, "reprotect");
+  }
+  {
+    seven::Memory memory{};
+    memory.map(kDataBase, 0x1000, seven::kMemoryPermissionAll);
+    seven::CpuState state{};
+    warm(memory, state);
+    memory.unmap(kDataBase, 0x1000);
+    expect_jit_tlb_coherent(memory, "unmap");
+  }
+  {
+    seven::Memory memory{};
+    memory.map(kDataBase, 0x1000, seven::kMemoryPermissionAll);
+    seven::CpuState state{};
+    warm(memory, state);
+    // Remapping an already-mapped page keeps the entry but can change its permissions.
+    memory.map(kDataBase, 0x1000, seven::kMemoryPermissionReadWrite);
+    expect_jit_tlb_coherent(memory, "map over an existing page");
+  }
+  {
+    seven::Memory memory{};
+    memory.map(kDataBase, 0x1000, seven::kMemoryPermissionAll);
+    seven::CpuState state{};
+    warm(memory, state);
+    // restore_pages rebuilds pages_ from scratch, so every cached host pointer is freed.
+    const auto snapshot = memory.snapshot_pages();
+    memory.restore_pages(snapshot);
+    expect_jit_tlb_coherent(memory, "restore_pages");
+  }
+  {
+    seven::Memory memory{};
+    memory.map(kDataBase, 0x1000, seven::kMemoryPermissionAll);
+    seven::CpuState state{};
+    warm(memory, state);
+    // Mapping an unrelated page still rehashes pages_, and grows it.
+    for (std::uint64_t page = 0; page < 64; ++page) {
+      memory.map(kOtherBase + page * 0x1000, 0x1000, seven::kMemoryPermissionAll);
+    }
+    expect_jit_tlb_coherent(memory, "mapping many other pages");
+  }
+  {
+    seven::Memory memory{};
+    memory.map(kDataBase, 0x1000, seven::kMemoryPermissionAll);
+    seven::CpuState state{};
+    warm(memory, state);
+    const auto id = memory.add_access_hook([](const seven::MemoryAccessEvent&) { return true; });
+    ASSERT_NE(id, 0u);
+    expect_jit_tlb_coherent(memory, "installing an access hook");
+    EXPECT_TRUE(memory.jit_fast_path_blocked) << "a hook must take the fast path out of service";
+    EXPECT_TRUE(memory.remove_access_hook(id));
+    expect_jit_tlb_coherent(memory, "removing an access hook");
+  }
+  {
+    seven::Memory memory{};
+    memory.map(kDataBase, 0x1000, seven::kMemoryPermissionAll);
+    seven::CpuState state{};
+    warm(memory, state);
+    const auto id = memory.map_mmio(kOtherBase, 0x1000,
+                                    [](std::uint64_t, void*, std::size_t) { return true; },
+                                    [](std::uint64_t, const void*, std::size_t) { return true; });
+    ASSERT_NE(id, 0u);
+    expect_jit_tlb_coherent(memory, "registering an mmio region");
+    EXPECT_TRUE(memory.jit_fast_path_blocked) << "an mmio region must take the fast path out of service";
+    EXPECT_TRUE(memory.unmap_mmio(id));
+    expect_jit_tlb_coherent(memory, "unregistering an mmio region");
+  }
+  {
+    seven::Memory memory{};
+    memory.map(kDataBase, 0x1000, seven::kMemoryPermissionAll);
+    seven::CpuState state{};
+    warm(memory, state);
+    memory.set_passthrough([](std::uint64_t, void*, std::size_t) { return true; }, nullptr);
+    expect_jit_tlb_coherent(memory, "installing a passthrough");
+    EXPECT_TRUE(memory.jit_fast_path_blocked) << "a passthrough must take the fast path out of service";
+    memory.clear_passthrough();
+    expect_jit_tlb_coherent(memory, "clearing a passthrough");
+  }
+}
+
+// Coherence of the cache is not the property an embedder actually depends on. What it depends on
+// is that its policy still holds once a block is compiled and its fast path is warm: a write hook
+// that vetoes a store has to veto it whether the store came from the interpreter or from emitted
+// code that already holds a host pointer to the page. The warm case is the interesting one,
+// because that is where the emitted code has everything it needs to write without asking anyone.
+namespace {
+
+// add [rbx+0x10], rax. A read-modify-write rather than a plain mov, because that is a form the
+// block compiler emits inline; the point is to exercise the emitted store, not a callout.
+const std::vector<std::uint8_t> kStoreBlock = {0x48, 0x01, 0x43, 0x10};
+
+constexpr std::uint64_t kStoreDataBase = 0x2000;
+constexpr std::uint64_t kStoreTarget = kStoreDataBase + 0x10;
+
+std::optional<seven_jit::CompiledBlock> compile_store_block(seven_jit::BlockCompiler& compiler,
+                                                            std::vector<iced_x86::Instruction>& instrs,
+                                                            std::vector<const iced_x86::Instruction*>& ptrs,
+                                                            std::vector<std::uint64_t>& masks) {
+  instrs = decode_all(kStoreBlock);
+  liveness_for(instrs, ptrs, masks);
+  return compiler.compile(ptrs, masks);
+}
+
+}  // namespace
+
+TEST(KuberaJit, AWarmFastPathStillHonoursAVetoingWriteHook) {
+  seven_jit::BlockCompiler compiler;
+  std::vector<iced_x86::Instruction> instrs;
+  std::vector<const iced_x86::Instruction*> ptrs;
+  std::vector<std::uint64_t> masks;
+  const auto compiled = compile_store_block(compiler, instrs, ptrs, masks);
+  ASSERT_TRUE(compiled.has_value());
+  ASSERT_EQ(compiled->instructions_compiled(), 1u) << "the store must be inside the compiled block";
+
+  seven::Memory memory{};
+  memory.map(kStoreDataBase, 0x1000, seven::kMemoryPermissionReadWrite);
+
+  // Read the page bytes directly rather than through Memory::read, so the check itself never
+  // trips the very hook whose behaviour is under test.
+  const auto stored = [&]() {
+    std::uint64_t value = 0;
+    std::memcpy(&value, memory.page_data(kStoreDataBase / seven::Memory::kPageSize) + 0x10,
+                sizeof(value));
+    return value;
+  };
+  const auto add_to_target = [&](std::uint64_t addend) {
+    seven::CpuState state = seed_state();
+    state.gpr[3] = kStoreDataBase;
+    state.gpr[0] = addend;
+    return compiled->run(state, memory);
+  };
+
+  // Two runs: the first is necessarily the miss that populates the slot, the second is the one
+  // that goes through the warm fast path.
+  add_to_target(0x0000'0000'1111'1111ull);
+  add_to_target(0x0000'0000'1111'1111ull);
+  ASSERT_EQ(stored(), 0x0000'0000'2222'2222ull) << "the warm-up stores did not reach the page";
+  EXPECT_GT(memory.jit_fast_path_hits, 0u) << "the fast path never engaged, so nothing was proven";
+
+  bool hook_ran = false;
+  const auto id = memory.add_access_hook([&](const seven::MemoryAccessEvent& event) {
+    if (event.kind == seven::MemoryAccessKind::data_write && event.address == kStoreTarget) {
+      hook_ran = true;
+      return false;
+    }
+    return true;
+  });
+  ASSERT_NE(id, 0u);
+
+  const auto vetoed = add_to_target(0x0000'0000'1111'1111ull);
+  EXPECT_TRUE(hook_ran) << "compiled code wrote without ever consulting the hook";
+  EXPECT_EQ(stored(), 0x0000'0000'2222'2222ull) << "a vetoed write still reached the page";
+  EXPECT_TRUE(vetoed.fault_address.has_value()) << "a refused write should surface as a fault";
+
+  // And the policy lifts cleanly: once the hook is gone the store works again.
+  EXPECT_TRUE(memory.remove_access_hook(id));
+  add_to_target(0x0000'0000'1111'1111ull);
+  EXPECT_EQ(stored(), 0x0000'0000'3333'3333ull);
+}
+
+// Same question asked of the permission bits. A page reprotected read-only after the fast path
+// went warm must reject the store rather than write through the pointer the cache already holds.
+TEST(KuberaJit, AWarmFastPathStillHonoursALaterReprotect) {
+  seven_jit::BlockCompiler compiler;
+  std::vector<iced_x86::Instruction> instrs;
+  std::vector<const iced_x86::Instruction*> ptrs;
+  std::vector<std::uint64_t> masks;
+  const auto compiled = compile_store_block(compiler, instrs, ptrs, masks);
+  ASSERT_TRUE(compiled.has_value());
+  ASSERT_EQ(compiled->instructions_compiled(), 1u) << "the store must be inside the compiled block";
+
+  seven::Memory memory{};
+  memory.map(kStoreDataBase, 0x1000, seven::kMemoryPermissionReadWrite);
+
+  const auto stored = [&]() {
+    std::uint64_t value = 0;
+    std::memcpy(&value, memory.page_data(kStoreDataBase / seven::Memory::kPageSize) + 0x10,
+                sizeof(value));
+    return value;
+  };
+  const auto add_to_target = [&](std::uint64_t addend) {
+    seven::CpuState state = seed_state();
+    state.gpr[3] = kStoreDataBase;
+    state.gpr[0] = addend;
+    return compiled->run(state, memory);
+  };
+
+  add_to_target(0x0000'0000'1111'1111ull);
+  add_to_target(0x0000'0000'1111'1111ull);
+  ASSERT_EQ(stored(), 0x0000'0000'2222'2222ull);
+  EXPECT_GT(memory.jit_fast_path_hits, 0u) << "the fast path never engaged, so nothing was proven";
+
+  memory.reprotect(kStoreDataBase, 0x1000,
+                   static_cast<seven::MemoryPermissionMask>(seven::MemoryPermission::read));
+  const auto result = add_to_target(0x0000'0000'1111'1111ull);
+  EXPECT_EQ(stored(), 0x0000'0000'2222'2222ull) << "compiled code wrote to a read-only page";
+  EXPECT_TRUE(result.fault_address.has_value())
+      << "the store should have faulted rather than completed";
 }
