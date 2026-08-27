@@ -3077,7 +3077,8 @@ TEST(KuberaJit, AnInvalidOpcodeStillReachesTheTrapHook) {
   EXPECT_EQ(state.gpr, interp_state.gpr);
 }
 
-// Everything the compiler accepts, checked against the interpreter one instruction at a time.
+// Everything the compiler accepts, checked against the interpreter one instruction at a time, under
+// several different machine states.
 //
 // The random lanes generate from a fixed pool of forms, so they can only ever cover what that pool
 // contains. This walks the encoding space instead: for each candidate it asks the compiler whether
@@ -3086,9 +3087,15 @@ TEST(KuberaJit, AnInvalidOpcodeStillReachesTheTrapHook) {
 // contract the callout bridge rests on, and it is where an instruction that should never have been
 // bridged shows up. Code::INVALID reached the bridge for exactly that reason.
 //
-// The counters at the end are assertions rather than commentary: a sweep that quietly stopped
-// accepting anything, or stopped reaching vector instructions, would otherwise keep passing while
-// covering nothing.
+// The state is varied because one seeding is not a test of much. The first version of this ran
+// everything with rflags at 0x202, which leaves CF clear, so every carry-consuming form (ADC, SBB,
+// the rotates through carry, CMOVc, SETc) only ever saw one of its two inputs. The seeds below also
+// vary DF and OF, the vector registers, the opmask registers, and MXCSR's flush-to-zero and
+// rounding bits.
+//
+// All three counters are assertions rather than commentary. A version of this that quietly stopped
+// accepting instructions, stopped reaching vector forms, or whose seeds all produced identical
+// results would otherwise keep passing while covering nothing.
 TEST(KuberaJit, EveryAcceptedInstructionMatchesOneInterpreterStep) {
   constexpr std::uint64_t kCode = 0x1000;
   constexpr std::uint64_t kData = 0x40000;
@@ -3102,9 +3109,12 @@ TEST(KuberaJit, EveryAcceptedInstructionMatchesOneInterpreterStep) {
       {0xF3, 0x48}, {0xF2, 0x48},
   };
   const std::uint8_t modrms[] = {0x00, 0x05, 0x45, 0x08, 0xC0, 0xC1, 0xD1, 0xEF};
+  const std::uint64_t rflag_seeds[] = {0x202, 0x2C5, 0xAD7, 0x8D5};
+  constexpr int kSeeds = 4;
 
   int accepted = 0;
   int accepted_vector = 0;
+  int seed_sensitive = 0;
   for (const auto& prefix : prefixes) {
     for (unsigned opcode = 0; opcode < 256; ++opcode) {
       for (const auto modrm : modrms) {
@@ -3134,52 +3144,74 @@ TEST(KuberaJit, EveryAcceptedInstructionMatchesOneInterpreterStep) {
           }
         }
 
-        const auto prepare = [&](seven::Memory& memory, seven::CpuState& state) {
-          memory.map(kCode, 0x1000, seven::kMemoryPermissionAll);
-          memory.write(kCode, bytes.data(), bytes.size());
-          memory.map(kData, 0x4000, seven::kMemoryPermissionReadWrite);
-          state = seed_state();
-          state.rip = kCode;
-          // Every base register points somewhere mapped, so a memory operand reaches the
-          // interesting part of a handler instead of bailing out on a fault.
-          for (int i = 0; i < 16; ++i) state.gpr[i] = kData + 0x800;
-          state.gpr[1] = 3;  // rcx small, so any counted form terminates quickly
-          state.rflags = 0x202;
-          state.mxcsr = 0x1F80;
-        };
-        seven::Memory jit_memory{};
-        seven::CpuState jit_state{};
-        prepare(jit_memory, jit_state);
-        const auto jit_result = compiled->run(jit_state, jit_memory);
+        std::array<std::uint64_t, kSeeds> interp_fingerprint{};
+        for (int seed = 0; seed < kSeeds; ++seed) {
+          const auto prepare = [&](seven::Memory& memory, seven::CpuState& state) {
+            memory.map(kCode, 0x1000, seven::kMemoryPermissionAll);
+            memory.write(kCode, bytes.data(), bytes.size());
+            memory.map(kData, 0x4000, seven::kMemoryPermissionReadWrite);
+            state = seed_state();
+            state.rip = kCode;
+            // Every base register points somewhere mapped, so a memory operand reaches the
+            // interesting part of a handler instead of bailing out on a fault.
+            for (int i = 0; i < 16; ++i) state.gpr[i] = kData + 0x800;
+            state.gpr[1] = (seed & 1) ? 3 : 0;  // rcx, small so any counted form terminates
+            state.rflags = rflag_seeds[seed];
+            state.mxcsr = (seed == 3) ? 0x9FC0 : 0x1F80;
+            for (int v = 0; v < 32; ++v) {
+              state.vectors[v].value = (seed == 2) ? seven::SimdUint(~std::uint64_t{0})
+                                                   : seven::SimdUint(static_cast<std::uint64_t>(seed + 1));
+            }
+            for (int k = 0; k < 8; ++k) state.opmask[k] = (seed & 2) ? ~std::uint64_t{0} : 0;
+          };
+          seven::Memory jit_memory{};
+          seven::CpuState jit_state{};
+          prepare(jit_memory, jit_state);
+          const auto jit_result = compiled->run(jit_state, jit_memory);
 
-        seven::Memory interp_memory{};
-        seven::CpuState interp_state{};
-        prepare(interp_memory, interp_state);
-        seven::Executor interpreter{};
-        const auto interp_result = interpreter.step(interp_state, interp_memory);
+          seven::Memory interp_memory{};
+          seven::CpuState interp_state{};
+          prepare(interp_memory, interp_state);
+          seven::Executor interpreter{};
+          const auto interp_result = interpreter.step(interp_state, interp_memory);
 
-        std::string label = "code " + std::to_string(static_cast<int>(instrs[0].code())) + ", bytes";
-        for (const auto b : bytes) {
-          char buf[8];
-          std::snprintf(buf, sizeof(buf), " %02x", static_cast<unsigned>(b));
-          label += buf;
+          std::string label = "seed " + std::to_string(seed) + ", code " +
+                              std::to_string(static_cast<int>(instrs[0].code())) + ", bytes";
+          for (const auto b : bytes) {
+            char buf[8];
+            std::snprintf(buf, sizeof(buf), " %02x", static_cast<unsigned>(b));
+            label += buf;
+          }
+
+          ASSERT_EQ(jit_result.instructions_completed == 0,
+                    interp_result.reason != seven::StopReason::none)
+              << "one engine faulted and the other did not: " << label;
+          ASSERT_EQ(jit_state.gpr, interp_state.gpr) << "registers differ: " << label;
+          ASSERT_EQ(jit_state.rflags & kAluStatusFlagsMask, interp_state.rflags & kAluStatusFlagsMask)
+              << "flags differ: " << label;
+          for (std::size_t v = 0; v < 32; ++v) {
+            ASSERT_TRUE(jit_state.vectors[v].value == interp_state.vectors[v].value)
+                << "vector " << v << " differs: " << label;
+          }
+          std::array<std::uint8_t, 0x1000> jit_data{};
+          std::array<std::uint8_t, 0x1000> interp_data{};
+          ASSERT_TRUE(jit_memory.read(kData + 0x400, jit_data.data(), jit_data.size()));
+          ASSERT_TRUE(interp_memory.read(kData + 0x400, interp_data.data(), interp_data.size()));
+          ASSERT_EQ(jit_data, interp_data) << "memory differs: " << label;
+
+          std::uint64_t fingerprint = interp_state.rflags & kAluStatusFlagsMask;
+          for (const auto g : interp_state.gpr) fingerprint = fingerprint * 1099511628211ull + g;
+          for (std::size_t v = 0; v < 32; ++v) {
+            fingerprint = fingerprint * 1099511628211ull +
+                          static_cast<std::uint64_t>(interp_state.vectors[v].value);
+          }
+          interp_fingerprint[static_cast<std::size_t>(seed)] = fingerprint;
         }
-
-        ASSERT_EQ(jit_result.instructions_completed == 0,
-                  interp_result.reason != seven::StopReason::none)
-            << "one engine faulted and the other did not: " << label;
-        ASSERT_EQ(jit_state.gpr, interp_state.gpr) << "registers differ: " << label;
-        ASSERT_EQ(jit_state.rflags & kAluStatusFlagsMask, interp_state.rflags & kAluStatusFlagsMask)
-            << "flags differ: " << label;
-        for (std::size_t v = 0; v < 32; ++v) {
-          ASSERT_TRUE(jit_state.vectors[v].value == interp_state.vectors[v].value)
-              << "vector " << v << " differs: " << label;
+        if (interp_fingerprint[0] != interp_fingerprint[1] ||
+            interp_fingerprint[0] != interp_fingerprint[2] ||
+            interp_fingerprint[0] != interp_fingerprint[3]) {
+          ++seed_sensitive;
         }
-        std::array<std::uint8_t, 0x1000> jit_data{};
-        std::array<std::uint8_t, 0x1000> interp_data{};
-        ASSERT_TRUE(jit_memory.read(kData + 0x400, jit_data.data(), jit_data.size()));
-        ASSERT_TRUE(interp_memory.read(kData + 0x400, interp_data.data(), interp_data.size()));
-        ASSERT_EQ(jit_data, interp_data) << "memory differs: " << label;
       }
     }
   }
@@ -3187,6 +3219,8 @@ TEST(KuberaJit, EveryAcceptedInstructionMatchesOneInterpreterStep) {
   EXPECT_GT(accepted, 10000) << "the sweep stopped accepting instructions, so it covers nothing";
   EXPECT_GT(accepted_vector, 1000)
       << "no vector instructions were accepted, so the bridge's SIMD path went unchecked";
+  EXPECT_GT(seed_sensitive, 1000)
+      << "the seeds all produced the same result, so varying the machine state tested nothing";
 }
 
 // The string instructions are declined outright rather than compiled or bridged, and that is
