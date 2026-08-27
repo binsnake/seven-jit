@@ -46,9 +46,16 @@
 
 namespace {
 
-constexpr std::uint64_t kBase = 0x1000;
-constexpr std::uint64_t kDataBase = 0x2000;
-constexpr std::uint64_t kStackMid = 0x5000;
+// Deliberately up where a real image gets loaded rather than at a token low address. A guest RIP
+// below 2^43 keeps its page index inside a 32-bit immediate, and codegen that only breaks past
+// that point is invisible to a corpus that never leaves page 1 -- which is exactly how the
+// self-modification guard came to be emitted as an unencodable cmp r64, imm64 and silently
+// dropped by the assembler. The three move together: RIP-relative operands encode
+// kDataBase - next_rip as a disp32, so the distances between them have to stay small even though
+// the region itself does not.
+constexpr std::uint64_t kBase = 0x0000'7FF8'0000'1000;
+constexpr std::uint64_t kDataBase = 0x0000'7FF8'0000'2000;
+constexpr std::uint64_t kStackMid = 0x0000'7FF8'0000'5000;
 constexpr std::uint64_t kAluStatusFlagsMask =
     seven::kFlagCF | seven::kFlagPF | seven::kFlagAF | seven::kFlagZF | seven::kFlagSF | seven::kFlagOF;
 
