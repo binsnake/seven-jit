@@ -3989,3 +3989,32 @@ TEST(KuberaJit, ADeviceInsideTheFetchWindowIsNotCompiledFromPageBytes) {
   EXPECT_EQ(interp_run.second, 16u) << "the device should have ended the run at kProg+0x30";
   EXPECT_EQ(jit_run, interp_run) << "the block was compiled from the page bytes under the device";
 }
+
+TEST(KuberaJit, RunningACompiledBlockLeavesAnOuterCalloutStopReasonAlone) {
+  seven::Memory memory{};
+  memory.map(0x1000, 0x1000);
+  const std::vector<std::uint8_t> code = {0x83, 0xC0, 0x01};  // add eax,1
+  ASSERT_TRUE(memory.write(0x1000, code.data(), code.size()));
+
+  iced_x86::Decoder decoder(64, std::span<const std::uint8_t>(code.data(), code.size()), 0x1000,
+                            iced_x86::DecoderOptions::NO_INVALID_CHECK);
+  const auto decoded = decoder.decode();
+  ASSERT_TRUE(decoded.has_value());
+  const std::vector<const iced_x86::Instruction*> instrs = {&*decoded};
+
+  seven_jit::BlockCompiler compiler{};
+  auto block = compiler.compile(instrs, std::vector<std::uint64_t>(1, 0));
+  ASSERT_TRUE(block.has_value());
+
+  // Stands in for an outer frame's parked reason, which a nested run must not consume.
+  seven_jit::detail::callout_stop_reason() = seven::StopReason::divide_error;
+  seven::CpuState state{};
+  state.mode = seven::ExecutionMode::long64;
+  state.rip = 0x1000;
+  state.gpr[4] = 0x1800;
+  const auto result = block->run(state, memory);
+  EXPECT_EQ(result.instructions_completed, 1u);
+  EXPECT_EQ(seven_jit::detail::callout_stop_reason(), seven::StopReason::divide_error)
+      << "a nested block cleared the slot the outer frame was going to read";
+  seven_jit::detail::callout_stop_reason() = seven::StopReason::none;
+}

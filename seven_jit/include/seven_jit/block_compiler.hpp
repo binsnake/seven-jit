@@ -83,6 +83,10 @@ class CompiledBlock {
 
   [[nodiscard]] RunResult run(seven::CpuState& state, seven::Memory& memory) const noexcept {
     std::uint64_t fault_address = 0;
+    // Saved, not just cleared: a device callback reached from inside this block may run another
+    // compiled block on the same thread, and its reason would otherwise be left parked here for this
+    // frame to read back as its own. seven_core's DeadFlagsMaskScope guards the same shape.
+    const auto outer_reason = detail::callout_stop_reason();
     detail::callout_stop_reason() = seven::StopReason::none;
     const std::uint64_t completed = entry_(&state, &memory, &fault_address);
     RunResult result;
@@ -92,6 +96,7 @@ class CompiledBlock {
       result.fault_address = fault_address;
       result.stop_reason = detail::callout_stop_reason();
     }
+    detail::callout_stop_reason() = outer_reason;
     return result;
   }
 
