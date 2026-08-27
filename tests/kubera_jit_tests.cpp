@@ -3582,3 +3582,86 @@ TEST(KuberaJit, TheJitDoesNotReadADeviceTheInterpreterWouldNotHaveRead) {
   EXPECT_EQ(jit_state.gpr, interp_state.gpr);
   EXPECT_EQ(jit_state.rip, interp_state.rip);
 }
+
+// Every embedder hook has to see the same thing whether or not the JIT is on. The way that is
+// arranged is not by making compiled code call hooks -- it is by refusing to compile at all while
+// any of them are installed, which block_liveness_eligible decides.
+//
+// That gate is worth a test rather than a reading, because it is exactly the kind of list that goes
+// stale: it already turned out to say nothing about mmio regions, which is how a device ended up
+// being read 256 bytes at a time by the block compiler's prefetch. This pins each hook type by
+// behaviour -- nothing compiles, and the hook fires exactly as often as it does under the plain
+// interpreter -- and pins the negative case too, since a gate that refused everything would satisfy
+// the first half while making the JIT pointless.
+TEST(KuberaJit, EveryEmbedderHookSeesTheSameRunWithTheJitOn) {
+  const std::vector<std::uint8_t> code = {0x48, 0x01, 0xC8, 0x48, 0x01, 0xC8, 0x48, 0x01, 0xC8};
+  enum Kind { kNone, kInstruction, kCode, kExecution, kExecutionAddress, kAccess, kCount };
+  const char* names[] = {"no hooks", "instruction hook", "code hook",
+                         "execution hook", "execution-address hook", "memory access hook"};
+
+  for (int kind = 0; kind < kCount; ++kind) {
+    int jit_hits = 0;
+    int interp_hits = 0;
+
+    const auto arm = [&](seven::Executor& executor, seven::Memory& memory, int& hits) {
+      switch (kind) {
+        case kInstruction:
+          EXPECT_NE(executor.add_instruction_hook([&](seven::InstructionHookContext&) {
+            ++hits;
+            return seven::InstructionHookResult{};
+          }), 0u);
+          break;
+        case kCode:
+          EXPECT_NE(executor.add_code_hook(iced_x86::Code::ADD_RM64_R64,
+                                           [&](seven::InstructionHookContext&) {
+                                             ++hits;
+                                             return seven::InstructionHookResult{};
+                                           }), 0u);
+          break;
+        case kExecution:
+          EXPECT_NE(executor.add_execution_hook([&](std::uint64_t) { ++hits; }), 0u);
+          break;
+        case kExecutionAddress:
+          EXPECT_NE(executor.add_execution_hook(kBase, [&](std::uint64_t) { ++hits; }), 0u);
+          break;
+        case kAccess:
+          EXPECT_NE(memory.add_access_hook([&](const seven::MemoryAccessEvent&) {
+            ++hits;
+            return true;
+          }), 0u);
+          break;
+        default:
+          break;
+      }
+    };
+
+    seven::Memory jit_memory{};
+    jit_memory.map(kBase, 0x1000);
+    ASSERT_TRUE(jit_memory.write(kBase, code.data(), code.size()));
+    seven::CpuState jit_state = seed_state();
+    seven_jit::JitExecutor jit_executor;
+    arm(jit_executor.interpreter(), jit_memory, jit_hits);
+    const auto jit_result = jit_executor.run(jit_state, jit_memory, 3);
+
+    seven::Memory interp_memory{};
+    interp_memory.map(kBase, 0x1000);
+    ASSERT_TRUE(interp_memory.write(kBase, code.data(), code.size()));
+    seven::CpuState interp_state = seed_state();
+    seven::Executor interpreter;
+    arm(interpreter, interp_memory, interp_hits);
+    const auto interp_result = interpreter.run(interp_state, interp_memory, 3);
+
+    if (kind == kNone) {
+      EXPECT_GT(jit_executor.compile_count(), 0u)
+          << "the JIT never compiled even with nothing installed, so the cases below prove nothing";
+    } else {
+      EXPECT_EQ(jit_executor.compile_count(), 0u)
+          << names[kind] << " did not take the JIT out of service";
+      EXPECT_GT(interp_hits, 0) << names[kind] << " never fired at all, so nothing is being compared";
+    }
+    EXPECT_EQ(jit_hits, interp_hits) << names[kind] << " fired a different number of times";
+    EXPECT_EQ(static_cast<int>(jit_result.reason), static_cast<int>(interp_result.reason)) << names[kind];
+    EXPECT_EQ(jit_result.retired, interp_result.retired) << names[kind];
+    EXPECT_EQ(jit_state.gpr, interp_state.gpr) << names[kind];
+  }
+}
