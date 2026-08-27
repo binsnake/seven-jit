@@ -304,10 +304,14 @@ bool describe(const iced_x86::Instruction& instr, DescribedInstr& out) {
   out.width = form.width;
   // A memory operand's value travels through the frame's scratch slot, which is 8 bytes with the
   // branch-target slot immediately after it, so a wider access would have the trampoline write
-  // straight through the frame. Every form in the table above is 4 or 8 and the fast path checks
-  // for those two by name; this makes the frame's side of that agreement a checked property rather
-  // than a remembered one, and declining costs nothing because nothing produces another width.
-  if (out.width > kScratchSlotBytes) return false;
+  // straight through the frame. A narrower one is the subtler half of the same agreement: the
+  // trampoline fills only part of the slot, while the load emitted right after it still takes a
+  // full 4 or 8 bytes back out (see the is_64 pair in compile()), so the bytes it did not fill
+  // reach a guest register straight from the host's own frame. Every form in the table above is 4
+  // or 8 and the fast path checks for those two by name; pin both ends of that here rather than
+  // only the wide one, so it stays a checked property rather than a remembered one.
+  static_assert(kScratchSlotBytes == 8, "the accepted widths below are the slot's size and half of it");
+  if (out.width != 4 && out.width != 8) return false;
 
   if (form.dst_is_op0) {
     if (instr.op0_kind() == iced_x86::OpKind::REGISTER) {
