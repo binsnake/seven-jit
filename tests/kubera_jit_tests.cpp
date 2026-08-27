@@ -3809,3 +3809,84 @@ TEST(KuberaJit, AHookInstalledFromInsideADeviceCallbackIsNotSkipped) {
   EXPECT_EQ(jit_state.gpr, interp_state.gpr);
   EXPECT_EQ(jit_state.rip, interp_state.rip);
 }
+
+// An embedder rewriting guest code from inside the instruction fetch that is compiling it.
+//
+// compile_at fetches up to 256 bytes, compiles a block out of them, and only then records the page
+// epochs it will later judge that block's freshness against. A passthrough is the embedder's whole
+// memory backend, so it is host code running underneath that very fetch, and it is free to write
+// guest memory while serving it. Recording the epochs afterwards folds that write into the stamp:
+// the entry ends up holding pre-write semantics next to a post-write epoch, so cache_entry_stale
+// calls it fresh for as long as it lives and the block replays instructions that are no longer
+// there. seven_core's own decode cache does not have this problem because step_impl samples rip's
+// page epoch before its fetch and stamps that value.
+//
+// jit_bypass_eligible deliberately says nothing about a passthrough, so compiled blocks really do
+// run in this configuration. The interpreter is the oracle: whatever the patch does to the run, both
+// engines have to agree about it.
+TEST(KuberaJit, CodeRewrittenDuringTheCompilingFetchDoesNotLeaveAStaleBlock) {
+  constexpr std::uint64_t kProg = 0x1000;
+  // loop: add rax,rbx ; sub rcx,1 ; jne loop ; hlt   -- the patch turns the add into a sub, so the
+  // two engines disagree in the result register unless both see the rewrite.
+  const std::vector<std::uint8_t> original = {0x48, 0x01, 0xD8, 0x48, 0x83, 0xE9, 0x01, 0x75, 0xF7, 0xF4};
+  const std::vector<std::uint8_t> patched = {0x48, 0x29, 0xD8};  // sub rax, rbx
+
+  const auto go = [&](bool use_jit, seven::CpuState& st, seven::ExecutionResult& out,
+                      int& patches, std::size_t& compiles) {
+    std::vector<std::uint8_t> backing(0x4000, 0);
+    std::memcpy(backing.data() + kProg, original.data(), original.size());
+    seven::Memory memory{};
+    seven_jit::JitExecutor jit;
+    seven::Executor plain;
+    int calls = 0;
+    memory.set_passthrough(
+        [&](std::uint64_t addr, void* dst, std::size_t size) {
+          if (addr + size > backing.size()) return false;
+          // Serve the fetch with what is there NOW, then rewrite. Patching first would just hand
+          // the compiler the new bytes and prove nothing; the bug is the block being compiled from
+          // bytes that stop being current before the epoch is ever sampled. The rewrite goes
+          // through Memory::write rather than straight into the backing store, because that is what
+          // moves code_epoch_ -- which is the whole signal the staleness check runs on.
+          std::memcpy(dst, backing.data() + addr, size);
+          if (calls++ == 0) {
+            ++patches;
+            (void)memory.write(kProg, patched.data(), patched.size());
+          }
+          return true;
+        },
+        [&](std::uint64_t addr, const void* src, std::size_t size) {
+          if (addr + size > backing.size()) return false;
+          std::memcpy(backing.data() + addr, src, size);
+          return true;
+        });
+    st = seven::CpuState{};
+    st.mode = seven::ExecutionMode::long64;
+    st.rip = kProg;
+    st.rflags = 0x202;
+    st.gpr[0] = 0;      // rax
+    st.gpr[3] = 1;      // rbx
+    st.gpr[1] = 5;      // rcx -- five trips round the loop
+    st.gpr[4] = 0x3000;
+    out = use_jit ? jit.run(st, memory, 256) : plain.run(st, memory, 256);
+    compiles = use_jit ? jit.compile_count() : 0;
+  };
+
+  seven::CpuState jit_state{};
+  seven::CpuState interp_state{};
+  seven::ExecutionResult jit_result{};
+  seven::ExecutionResult interp_result{};
+  int jit_patches = 0;
+  int interp_patches = 0;
+  std::size_t jit_compiles = 0;
+  std::size_t unused = 0;
+  go(true, jit_state, jit_result, jit_patches, jit_compiles);
+  go(false, interp_state, interp_result, interp_patches, unused);
+
+  ASSERT_EQ(jit_patches, 1) << "the rewrite never happened on the JIT side";
+  ASSERT_EQ(interp_patches, 1) << "the rewrite never happened on the interpreter side";
+  ASSERT_GT(jit_compiles, 0u) << "the JIT compiled nothing, so agreeing with the interpreter is free";
+  EXPECT_EQ(jit_state.gpr[0], interp_state.gpr[0])
+      << "the compiled block kept running code the embedder had already replaced";
+  EXPECT_EQ(jit_state.rip, interp_state.rip);
+  EXPECT_EQ(static_cast<int>(jit_result.reason), static_cast<int>(interp_result.reason));
+}

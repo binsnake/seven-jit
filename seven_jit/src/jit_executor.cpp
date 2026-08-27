@@ -41,12 +41,33 @@ JitExecutor::CacheEntry JitExecutor::compile_at(std::uint64_t rip, seven::Memory
   CacheEntry entry;
   entry.mode = mode;
 
+  // Sampled HERE, before the instruction fetch below, and stamped from these values afterwards.
+  //
+  // The fetch can run embedder code: a passthrough is the embedder's whole memory backend, and
+  // jit_bypass_eligible deliberately says nothing about one, so compiled blocks do run in that
+  // configuration. That code is free to write guest memory while it serves the read. Sampling the
+  // epochs after the fetch folds such a write into the stamp, so the entry ends up holding
+  // pre-write semantics next to a post-write epoch and cache_entry_stale calls it fresh for as long
+  // as it lives -- the block goes on replaying instructions that are no longer there. Sampling
+  // first errs the other way instead: a write during the fetch leaves the entry looking stale and
+  // costs one recompile. seven_core's own decode cache reads rip's page epoch before its fetch for
+  // exactly this reason.
+  //
+  // Two pages is the whole range any block can cover, since the fetch buffer is 256 bytes.
+  const auto first_page = rip / seven::Memory::kPageSize;
+  std::array<std::pair<std::uint64_t, std::uint64_t>, CacheEntry::kMaxPages> sampled{};
+  std::size_t sampled_count = 0;
+  for (std::size_t i = 0; i < CacheEntry::kMaxPages; ++i) {
+    const auto page = first_page + i;
+    if (i != 0 && page < first_page) break;  // the address space wrapped
+    sampled[sampled_count++] = {page, memory.page_code_epoch(page)};
+  }
+
   // Stamps entry.page_epochs from whatever entry.byte_length ended up being (0 if we never got
   // past fetch/decode/probe -- still stamp rip's own page then, so a later write there triggers a
   // retry instead of leaving this "uncompilable" verdict cached forever).
   const auto stamp_pages = [&] {
     const auto span = entry.byte_length != 0 ? entry.byte_length : std::size_t{1};
-    const auto first_page = rip / seven::Memory::kPageSize;
     // rip + span - 1 wraps for a block sitting in the last few bytes of the address space, which
     // used to leave last_page below first_page so the loop stamped nothing at all -- and an entry
     // with no page epochs is never judged stale by anything, ever.
@@ -54,8 +75,9 @@ JitExecutor::CacheEntry JitExecutor::compile_at(std::uint64_t rip, seven::Memory
     const auto last_page = last_byte < rip ? ~std::uint64_t{0} / seven::Memory::kPageSize
                                             : last_byte / seven::Memory::kPageSize;
     entry.page_epoch_count = 0;
-    for (auto page = first_page; page <= last_page && entry.page_epoch_count < CacheEntry::kMaxPages; ++page) {
-      entry.page_epochs[entry.page_epoch_count++] = {page, memory.page_code_epoch(page)};
+    for (std::size_t i = 0; i < sampled_count && entry.page_epoch_count < CacheEntry::kMaxPages; ++i) {
+      if (sampled[i].first > last_page) break;
+      entry.page_epochs[entry.page_epoch_count++] = sampled[i];
     }
   };
 
