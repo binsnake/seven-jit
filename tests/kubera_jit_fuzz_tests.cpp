@@ -595,3 +595,115 @@ TEST(KuberaJitFuzz, JitExecutorAndInterpreterAgreeAcrossRefusedStores) {
 
   EXPECT_GT(refused, 0) << "no chain was ever refused, so the fault path went untested";
 }
+
+// Every lane above generates straight-line code, so none of them has ever produced a branch. That
+// leaves the branch codegen -- the conditional path in particular, which restores guest rflags into
+// the host's own flags with a popfq before testing the condition -- covered only by hand-written
+// cases. The one real bug found in that code (guest DF surviving the popfq and reversing the host's
+// own string copies) came from precisely there.
+//
+// Chains here get a conditional jump appended, aimed at a recorded instruction boundary so both
+// engines decode the same bytes whichever way it goes. A backward target makes a loop, which the
+// instruction budget bounds and which exercises block reuse and successor hints as a side effect.
+TEST(KuberaJitFuzz, RandomChainsWithConditionalBranchesMatchInterpreter) {
+  Rng rng(kDefaultSeed ^ 0xB2A0'C40Dull);
+  std::uniform_int_distribution<int> length_dist(kMinChainLength, kMaxChainLength);
+  std::uniform_int_distribution<int> cc_dist(0, 15);
+  constexpr std::size_t kBudget = 32;
+
+  int backward = 0;
+  int forward = 0;
+  int refused_data_page = 0;
+  for (int trial = 0; trial < kTrials; ++trial) {
+    std::vector<std::uint8_t> bytes;
+    std::vector<std::size_t> boundaries;
+    const int length = length_dist(rng);
+    for (int i = 0; i < length; ++i) {
+      boundaries.push_back(bytes.size());
+      emit_random_instruction(bytes, rng);
+    }
+    boundaries.push_back(bytes.size());
+
+    // jcc rel8 goes down with a placeholder displacement. The instructions after it are emitted
+    // first so their boundaries are candidate targets too -- picking only from what came before
+    // would make every branch backward, which an assertion at the end of this test now checks.
+    const auto jcc_pos = bytes.size();
+    bytes.push_back(static_cast<std::uint8_t>(0x70 | cc_dist(rng)));
+    bytes.push_back(0);
+    for (int i = 0; i < 2; ++i) {
+      boundaries.push_back(bytes.size());
+      emit_random_instruction(bytes, rng);
+    }
+    boundaries.push_back(bytes.size());
+
+    std::uniform_int_distribution<std::size_t> target_dist(0, boundaries.size() - 1);
+    const auto target = boundaries[target_dist(rng)];
+    const auto rel = static_cast<std::int64_t>(target) - static_cast<std::int64_t>(jcc_pos + 2);
+    if (rel < -128 || rel > 127) continue;
+    bytes[jcc_pos + 1] = static_cast<std::uint8_t>(static_cast<std::int8_t>(rel));
+    if (rel < 0) ++backward; else if (rel > 0) ++forward;
+
+    // Alternate the data page between writable and read-only. The read-only half puts a refused
+    // store inside a block that ends in a branch, which is a case jit_executor.cpp makes an explicit
+    // claim about ("a fault here means the branch itself never got far enough to touch state.rip")
+    // and which no lane reached before: the fault lanes generate no branches and this one used to
+    // let every store succeed.
+    const bool writable_data = (trial % 2) == 0;
+    if (!writable_data) ++refused_data_page;
+    const auto map_regions = [&](seven::Memory& memory) {
+      memory.map(kBase, 0x1000);
+      if (!memory.write(kBase, bytes.data(), bytes.size())) return false;
+      memory.map(kDataBase, 0x1000,
+                 writable_data ? seven::kMemoryPermissionReadWrite
+                               : static_cast<seven::MemoryPermissionMask>(seven::MemoryPermission::read));
+      memory.map(kStackMid - 0x1000, 0x2000, seven::kMemoryPermissionReadWrite);
+      return true;
+    };
+
+    seven::Memory jit_memory{};
+    ASSERT_TRUE(map_regions(jit_memory));
+    seven::CpuState jit_state = fuzz_seed_state();
+    seven_jit::JitExecutor jit_executor;
+    const auto jit_result = jit_executor.run(jit_state, jit_memory, kBudget);
+
+    seven::Memory interp_memory{};
+    ASSERT_TRUE(map_regions(interp_memory));
+    seven::CpuState interp_state = fuzz_seed_state();
+    seven::Executor interpreter{};
+    const auto interp_result = interpreter.run(interp_state, interp_memory, kBudget);
+
+    ASSERT_EQ(static_cast<int>(jit_result.reason), static_cast<int>(interp_result.reason))
+        << "trial " << trial << " stop reasons differ: " << hex_dump(bytes);
+    ASSERT_EQ(jit_result.retired, interp_result.retired)
+        << "trial " << trial << " retired counts differ: " << hex_dump(bytes);
+    EXPECT_EQ(jit_state.rip, interp_state.rip)
+        << "trial " << trial << " rip differs after the branch: " << hex_dump(bytes);
+
+    for (std::size_t i = 0; i < 16; ++i) {
+      EXPECT_EQ(jit_state.gpr[i], interp_state.gpr[i])
+          << "trial " << trial << " gpr[" << i << "]: " << hex_dump(bytes);
+    }
+    EXPECT_EQ(jit_state.rflags & kAluStatusFlagsMask, interp_state.rflags & kAluStatusFlagsMask)
+        << "trial " << trial << " rflags: " << hex_dump(bytes);
+    // The whole of rflags, not just the ALU status bits: DF is the one that got out last time, and
+    // the mask used everywhere else would not have noticed it.
+    EXPECT_EQ(jit_state.rflags, interp_state.rflags)
+        << "trial " << trial << " full rflags: " << hex_dump(bytes);
+
+    std::array<std::uint8_t, 0x1000> jit_data{};
+    std::array<std::uint8_t, 0x1000> interp_data{};
+    ASSERT_TRUE(jit_memory.read(kDataBase, jit_data.data(), jit_data.size()));
+    ASSERT_TRUE(interp_memory.read(kDataBase, interp_data.data(), interp_data.size()));
+    EXPECT_EQ(jit_data, interp_data) << "trial " << trial << " data page: " << hex_dump(bytes);
+
+    std::array<std::uint8_t, 0x2000> jit_stack{};
+    std::array<std::uint8_t, 0x2000> interp_stack{};
+    ASSERT_TRUE(jit_memory.read(kStackMid - 0x1000, jit_stack.data(), jit_stack.size()));
+    ASSERT_TRUE(interp_memory.read(kStackMid - 0x1000, interp_stack.data(), interp_stack.size()));
+    EXPECT_EQ(jit_stack, interp_stack) << "trial " << trial << " stack: " << hex_dump(bytes);
+  }
+
+  EXPECT_GT(backward, 0) << "no backward branch was generated, so no loop was ever formed";
+  EXPECT_GT(forward, 0) << "no forward branch was generated";
+  EXPECT_GT(refused_data_page, 0) << "no trial ran against a read-only data page";
+}
