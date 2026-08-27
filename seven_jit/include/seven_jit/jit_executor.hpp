@@ -108,6 +108,8 @@ class JitExecutor {
   // Counted against BlockCompiler::blocks_emitted rather than against compile_at() calls: compiling
   // a fully covered span runs the compiler twice (a probe with no flags elided, then the real one),
   // so counting requests let through twice the executable memory the threshold names.
+  // Also caps how many cache entries run() may hold, since compile_at caches a verdict even when
+  // it compiled nothing.
   void set_recycle_threshold(std::size_t compiles) noexcept { recycle_threshold_ = compiles; }
   [[nodiscard]] std::size_t recycle_threshold() const noexcept { return recycle_threshold_; }
   // Number of automatic recycles run() has performed -- diagnostics/tests only.

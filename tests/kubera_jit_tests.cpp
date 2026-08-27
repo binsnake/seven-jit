@@ -3732,20 +3732,10 @@ TEST(KuberaJit, RebuildingMemoryFromInsideADeviceCallbackLeavesNothingStale) {
   }
 }
 
-// A hook installed by an embedder from inside a device callback, while the compiled block that made
-// that access is still running.
-//
-// run() decides once, before entering a block, that nothing is installed that would need
-// per-instruction attention -- that is jit_bypass_eligible. A device callback is the one thing that
-// runs host code in the middle of a block afterwards, and it is free to install a hook. The
-// remaining instructions of that block then execute without ever firing it, while the plain
-// interpreter fires it on the very next instruction. An embedder using an instruction hook as a
-// control gets it silently skipped for the rest of the block.
-//
-// Memory access hooks were already handled, because every mutator that installs one refreshes
-// jit_fast_path_blocked and the emitted fast path rechecks it per access. Instruction, code and
-// execution hooks have no such path, so the trampolines report the dispatch instead and the block
-// stops at the end of that instruction, letting run() re-decide.
+// run() checks jit_bypass_eligible once, on the way into a block. A device callback runs host code
+// after that and can install a hook, which the rest of the block would then never fire even though
+// the interpreter fires it on the very next instruction. Access hooks were already covered by
+// jit_fast_path_blocked; instruction/code/execution hooks had no such path.
 TEST(KuberaJit, AHookInstalledFromInsideADeviceCallbackIsNotSkipped) {
   constexpr std::uint64_t kMmio = 0x50000;
   // add eax,[rbx] ; add ecx,edx ; add esi,edi ; hlt -- rbx addresses the device, so the first
@@ -3810,20 +3800,10 @@ TEST(KuberaJit, AHookInstalledFromInsideADeviceCallbackIsNotSkipped) {
   EXPECT_EQ(jit_state.rip, interp_state.rip);
 }
 
-// An embedder rewriting guest code from inside the instruction fetch that is compiling it.
-//
-// compile_at fetches up to 256 bytes, compiles a block out of them, and only then records the page
-// epochs it will later judge that block's freshness against. A passthrough is the embedder's whole
-// memory backend, so it is host code running underneath that very fetch, and it is free to write
-// guest memory while serving it. Recording the epochs afterwards folds that write into the stamp:
-// the entry ends up holding pre-write semantics next to a post-write epoch, so cache_entry_stale
-// calls it fresh for as long as it lives and the block replays instructions that are no longer
-// there. seven_core's own decode cache does not have this problem because step_impl samples rip's
-// page epoch before its fetch and stamps that value.
-//
-// jit_bypass_eligible deliberately says nothing about a passthrough, so compiled blocks really do
-// run in this configuration. The interpreter is the oracle: whatever the patch does to the run, both
-// engines have to agree about it.
+// An embedder rewriting guest code from inside the fetch that is compiling it. A passthrough is
+// host code serving that read, so a write from there used to land in the page-epoch stamp taken
+// afterwards, leaving the block looking fresh forever while replaying bytes that are gone. The
+// interpreter is the oracle: both engines have to agree about what the rewrite did.
 TEST(KuberaJit, CodeRewrittenDuringTheCompilingFetchDoesNotLeaveAStaleBlock) {
   constexpr std::uint64_t kProg = 0x1000;
   // loop: add rax,rbx ; sub rcx,1 ; jne loop ; hlt   -- the patch turns the add into a sub, so the
@@ -3889,4 +3869,34 @@ TEST(KuberaJit, CodeRewrittenDuringTheCompilingFetchDoesNotLeaveAStaleBlock) {
       << "the compiled block kept running code the embedder had already replaced";
   EXPECT_EQ(jit_state.rip, interp_state.rip);
   EXPECT_EQ(static_cast<int>(jit_result.reason), static_cast<int>(interp_result.reason));
+}
+
+// The recycle bound counts blocks_emitted, but run() caches compile_at's verdict even when it
+// compiled nothing, so a guest that keeps it declining grew the cache per distinct rip while the
+// counter never moved. compat32 is one such configuration and the guest picks its own bitness with
+// a far jmp, so this needs no embedder help.
+TEST(KuberaJit, TheRecycleBoundHoldsEvenWhenNothingCompiles) {
+  constexpr std::uint64_t kProg = 0x10000;
+  constexpr std::size_t kSpan = 0x8000;
+  seven::Memory memory{};
+  memory.map(kProg, kSpan + 0x2000);
+  const std::vector<std::uint8_t> nops(kSpan, 0x90);
+  ASSERT_TRUE(memory.write(kProg, nops.data(), nops.size()));
+
+  seven_jit::JitExecutor jit;
+  jit.set_recycle_threshold(64);
+  seven::CpuState state{};
+  state.mode = seven::ExecutionMode::compat32;
+  state.rip = kProg;
+  state.rflags = 0x202;
+  state.gpr[4] = kProg + kSpan;
+  const auto result = jit.run(state, memory, 20000);
+
+  ASSERT_EQ(result.retired, 20000u) << "the run did not get far enough to accumulate anything";
+  ASSERT_GT(jit.compile_count(), 1000u)
+      << "nothing reached compile_at, so there is no accumulation to bound";
+  EXPECT_GT(jit.auto_recycle_count(), 0u)
+      << "20000 distinct rips past a threshold of 64 and the bound never once fired";
+  EXPECT_LT(jit.cache_size(), 1000u)
+      << "the block cache grew one entry per guest instruction with no bound";
 }

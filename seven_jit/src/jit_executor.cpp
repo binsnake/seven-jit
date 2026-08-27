@@ -41,19 +41,9 @@ JitExecutor::CacheEntry JitExecutor::compile_at(std::uint64_t rip, seven::Memory
   CacheEntry entry;
   entry.mode = mode;
 
-  // Sampled HERE, before the instruction fetch below, and stamped from these values afterwards.
-  //
-  // The fetch can run embedder code: a passthrough is the embedder's whole memory backend, and
-  // jit_bypass_eligible deliberately says nothing about one, so compiled blocks do run in that
-  // configuration. That code is free to write guest memory while it serves the read. Sampling the
-  // epochs after the fetch folds such a write into the stamp, so the entry ends up holding
-  // pre-write semantics next to a post-write epoch and cache_entry_stale calls it fresh for as long
-  // as it lives -- the block goes on replaying instructions that are no longer there. Sampling
-  // first errs the other way instead: a write during the fetch leaves the entry looking stale and
-  // costs one recompile. seven_core's own decode cache reads rip's page epoch before its fetch for
-  // exactly this reason.
-  //
-  // Two pages is the whole range any block can cover, since the fetch buffer is 256 bytes.
+  // Sampled before the fetch, not after. The fetch can run embedder code (a passthrough serving
+  // the read), and a write from there would otherwise land in the stamp, leaving the entry looking
+  // fresh forever while the block replays bytes that are gone. step_impl samples early too.
   const auto first_page = rip / seven::Memory::kPageSize;
   std::array<std::pair<std::uint64_t, std::uint64_t>, CacheEntry::kMaxPages> sampled{};
   std::size_t sampled_count = 0;
@@ -309,7 +299,11 @@ seven::ExecutionResult JitExecutor::run(seven::CpuState& state, seven::Memory& m
     // here rather than between run() calls is what makes the bound hold against a guest that never
     // leaves a single run() -- a self-modifying loop recompiles forever without the cache ever
     // growing, so cache_.size() never notices while executable memory keeps climbing.
-    if (recycle_pending_ || (recycle_threshold_ != 0 && compiler_.blocks_emitted() >= recycle_threshold_)) {
+    // cache_.size() counts too: compile_at caches a verdict even when it compiled nothing, so a
+    // guest that keeps it declining grows the cache while blocks_emitted stands still.
+    if (recycle_pending_ ||
+        (recycle_threshold_ != 0 &&
+         (compiler_.blocks_emitted() >= recycle_threshold_ || cache_.size() >= recycle_threshold_))) {
       hint_source = nullptr;  // points into cache_, which the recycle is about to clear
       recycle_now();
       ++auto_recycles_;

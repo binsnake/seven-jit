@@ -302,15 +302,10 @@ bool describe(const iced_x86::Instruction& instr, DescribedInstr& out) {
 
   out.op = form.op;
   out.width = form.width;
-  // A memory operand's value travels through the frame's scratch slot, which is 8 bytes with the
-  // branch-target slot immediately after it, so a wider access would have the trampoline write
-  // straight through the frame. A narrower one is the subtler half of the same agreement: the
-  // trampoline fills only part of the slot, while the load emitted right after it still takes a
-  // full 4 or 8 bytes back out (see the is_64 pair in compile()), so the bytes it did not fill
-  // reach a guest register straight from the host's own frame. Every form in the table above is 4
-  // or 8 and the fast path checks for those two by name; pin both ends of that here rather than
-  // only the wide one, so it stays a checked property rather than a remembered one.
-  static_assert(kScratchSlotBytes == 8, "the accepted widths below are the slot's size and half of it");
+  // The value travels through the frame's 8-byte scratch slot. Wider and the trampoline writes
+  // through the frame; narrower and it fills only part of the slot while the load after it still
+  // takes a full 4 or 8 back out, handing the guest whatever the host left there.
+  static_assert(kScratchSlotBytes == 8, "the accepted widths are the slot's size and half of it");
   if (out.width != 4 && out.width != 8) return false;
 
   if (form.dst_is_op0) {
@@ -835,20 +830,15 @@ void refresh_jit_tlb_slot(seven::Memory* memory, std::uint64_t address, std::siz
 // operand's memory access always means) happens once, at C++ compile time. Both also refresh the
 // jit_tlb slot for this address on success -- see refresh_jit_tlb_slot and emit_mem_call's fast
 // path in BlockCompiler::compile below.
-// Both trampolines answer with a bitmask rather than a plain bool: 0 is failure, and on success
-// kAccessOk plus whichever of the two "the block cannot just carry on" conditions applied. They are
-// separate bits because they are filtered differently -- a code-epoch move only matters when it
-// landed on this block's own pages, while a device dispatch matters wherever it happened.
+// 0 is failure; on success kAccessOk plus whichever reason the block must not just carry on.
+// Separate bits because they filter differently: an epoch move only matters on this block's own
+// pages, a device dispatch matters wherever it happened.
 constexpr std::uint8_t kAccessOk = 1;
 constexpr std::uint8_t kAccessCodeEpochMoved = 2;
 constexpr std::uint8_t kAccessDeviceRan = 4;
 
-// A device callback is host code running in the middle of a compiled block, and it is free to do
-// things the block already decided it did not have to worry about. Installing an embedder hook is
-// the sharp one: JitExecutor::run checks jit_bypass_eligible before entering a block, so a hook
-// added underneath one is not seen until the block ends, and every remaining instruction runs
-// without firing it -- the plain interpreter fires it on the very next instruction. Reporting the
-// dispatch lets the block stop at the end of this instruction and let run() decide again.
+// A device callback can install an embedder hook mid-block, and run() only checks
+// jit_bypass_eligible on the way in, so the rest of the block would never fire it.
 std::uint8_t seven_jit_mem_read(seven::Memory* memory, std::uint64_t address, void* dst, std::size_t size) {
   const auto devices_before = memory->device_dispatch_count();
   if (!memory->read(address, dst, size)) return 0;
@@ -857,9 +847,8 @@ std::uint8_t seven_jit_mem_read(seven::Memory* memory, std::uint64_t address, vo
       kAccessOk | (memory->device_dispatch_count() != devices_before ? kAccessDeviceRan : 0));
 }
 
-// kAccessCodeEpochMoved is set exactly when Memory::write bumped the code epoch, which it does when
-// the written page is executable, i.e. when some compiled block may have just been invalidated --
-// possibly the one making this call. See kMustStopOffset.
+// kAccessCodeEpochMoved means Memory::write bumped the code epoch, i.e. the page was executable and
+// some compiled block may have just been invalidated -- possibly this one. See kMustStopOffset.
 std::uint8_t seven_jit_mem_write(seven::Memory* memory, std::uint64_t address, const void* src, std::size_t size) {
   const auto epoch_before = memory->code_epoch();
   const auto devices_before = memory->device_dispatch_count();
@@ -993,11 +982,8 @@ bool classify_callout(const iced_x86::Instruction& instr) {
 // compile() was called with -- it has to stay valid for as long as the compiled block does, not
 // just for this compile() call.
 //
-// Reports a device dispatch the same way the memory trampolines do. classify_callout only accepts
-// instructions can_fault() calls false, and can_fault() is true for anything with a memory operand
-// including the implicit ones, so a handler reached from here should not be able to touch guest
-// memory at all -- let alone a device. That is a property of an allowlist that has needed correcting
-// more than once, though, and checking it costs one load next to a whole interpreter dispatch.
+// Reports a device dispatch like the memory trampolines do. Should be unreachable, since
+// classify_callout only takes instructions can_fault() calls false, but that list has been wrong before.
 std::uint8_t seven_jit_callout(seven::CpuState* state, seven::Memory* memory, const iced_x86::Instruction* instr,
                                 std::uint64_t next_rip) {
   seven::detail::set_dead_flags_mask(0);
@@ -1559,9 +1545,8 @@ std::optional<CompiledBlock> BlockCompiler::compile(std::span<const iced_x86::In
       a.mov(asmjit::x86::byte_ptr(asmjit::x86::rsp, kMustStopOffset), asmjit::imm(1));
       a.bind(unchanged);
     }
-    // A device callback ran underneath this access, in either direction. Unlike the epoch case
-    // there is nothing to filter on: what it may have changed is the executor's own configuration,
-    // not a page. al survives the block above, which only touches r10.
+    // A device ran underneath this access. Nothing to filter on: what it may have changed is the
+    // executor's configuration, not a page. al survives the block above, which only touches r10.
     {
       const auto no_device = a.new_label();
       a.test(asmjit::x86::al, asmjit::imm(kAccessDeviceRan));
