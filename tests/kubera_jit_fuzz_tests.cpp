@@ -274,7 +274,7 @@ void emit_pop_mem(std::vector<std::uint8_t>& out, std::int8_t disp, MemForm form
 // would violate the always-fully-compiles invariant these tests rely on rather than exercise a real
 // gap.
 void emit_random_instruction(std::vector<std::uint8_t>& out, Rng& rng) {
-  std::uniform_int_distribution<int> category(0, 12);
+  std::uniform_int_distribution<int> category(0, 13);
   std::uniform_int_distribution<int> op_dist(0, kAluOpCount - 1);
   std::uniform_int_distribution<int> shift_op_dist(0, kShiftOpCount - 1);
   std::uniform_int_distribution<std::int32_t> imm32_dist(INT32_MIN, INT32_MAX);
@@ -303,7 +303,8 @@ void emit_random_instruction(std::vector<std::uint8_t>& out, Rng& rng) {
     case 9: emit_push_reg(out, pick_reg(rng)); break;
     case 10: emit_push_imm32(out, imm32_dist(rng)); break;
     case 11: emit_push_mem(out, static_cast<std::int8_t>(disp_dist(rng)), form, scale); break;
-    case 12:
+    case 12: emit_pop_mem(out, static_cast<std::int8_t>(disp_dist(rng)), form, scale); break;
+    case 13:
     default: emit_pop_reg(out, pick_reg(rng)); break;
   }
 }
