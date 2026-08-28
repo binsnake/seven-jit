@@ -352,6 +352,7 @@ seven::ExecutionResult JitExecutor::run(seven::CpuState& state, seven::Memory& m
       continue;
     }
 
+    ++blocks_run_;
     const auto run_result = entry.block.run(state, memory);
     retired += run_result.instructions_completed;
 

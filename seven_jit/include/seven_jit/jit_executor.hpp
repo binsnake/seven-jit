@@ -71,6 +71,11 @@ class JitExecutor {
   // is: correct output alone can't distinguish "used the hint" from "fell back to the hashmap and
   // got the same answer anyway."
   [[nodiscard]] std::size_t hint_hit_count() const noexcept { return hint_hits_; }
+  // Number of times a compiled block was actually entered -- diagnostics/tests only. compile_count()
+  // cannot answer this: run() compiles before it checks whether the block fits the caller's
+  // remaining budget, so a block that was built and then declined still counts as a compile. A
+  // caller that wants to be sure it is exercising the JIT and not the interpreter has to watch this.
+  [[nodiscard]] std::size_t blocks_run_count() const noexcept { return blocks_run_; }
 
   // Bulk-reclaims every previously compiled block's executable memory at once, by dropping every
   // cache entry (and therefore every CompiledBlock's reference to the current BlockCompiler's
@@ -193,6 +198,7 @@ class JitExecutor {
   std::unordered_map<std::uint64_t, CacheEntry> cache_;
   std::size_t compile_count_ = 0;
   std::size_t hint_hits_ = 0;
+  std::size_t blocks_run_ = 0;
   // Sized so an ordinary working set never trips it -- a program compiles each block once, and a
   // legitimate 64k-block working set is far past anything this runs -- while a self-modifying loop,
   // which recompiles the same handful of addresses without ever growing the cache, reaches it

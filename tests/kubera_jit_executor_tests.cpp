@@ -1598,3 +1598,36 @@ TEST(KuberaJitExecutor, AnExplicitRecycleFromInsideABlockIsDeferredNotHonouredIm
   EXPECT_EQ(state.gpr[0], 7u) << "the MMIO read returned zero, so rax is unchanged";
   EXPECT_GE(jit.auto_recycle_count(), 1u) << "the deferred recycle still has to happen, just later";
 }
+
+// run() compiles a block before it checks whether the block fits the caller's remaining budget, so
+// a caller asking for one instruction at a time gets a compiled block built and then declined every
+// single time: instructions_covered is almost always greater than 1, because the lifter keeps going
+// past the instruction the caller cared about. compile_count() cannot see this, which is what makes
+// it worth a test -- it counts the compile that happened, not the execution that did not.
+//
+// This is exactly the shape the differential fuzzer's JIT lane uses (one generated instruction,
+// budget of 1, rest of the code page zeroed, which decodes as a run of add [rax],al), so if this
+// ever regresses that lane silently stops testing the JIT and starts re-testing the interpreter.
+TEST(KuberaJitExecutor, ASingleInstructionBudgetStillEntersACompiledBlock) {
+  struct Case { const char* name; std::vector<std::uint8_t> bytes; };
+  const Case cases[] = {
+      {"add rax, rcx", {0x48, 0x01, 0xC8}},
+      {"add rax, [rbx]", {0x48, 0x03, 0x03}},
+      {"mov eax, 5", {0xB8, 0x05, 0x00, 0x00, 0x00}},
+      {"shl rdx, 3", {0x48, 0xC1, 0xE2, 0x03}},
+  };
+
+  for (const auto& c : cases) {
+    seven::Memory memory{};
+    memory.map(kBase, 0x1000);
+    ASSERT_TRUE(memory.write(kBase, c.bytes.data(), c.bytes.size()));
+
+    seven::CpuState state = seed_state();
+    seven_jit::JitExecutor jit_executor;
+    const auto result = jit_executor.run(state, memory, 1);
+
+    ASSERT_NE(result.reason, seven::StopReason::none) << c.name;
+    EXPECT_GT(jit_executor.blocks_run_count(), 0u)
+        << c.name << ": a one-instruction budget ran no compiled code, so nothing here tested the JIT";
+  }
+}
