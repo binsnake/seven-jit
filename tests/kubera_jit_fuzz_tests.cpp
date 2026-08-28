@@ -1,6 +1,7 @@
 #include <array>
 #include <cstdint>
 #include <cstring>
+#include <memory>
 #include <random>
 #include <span>
 #include <sstream>
@@ -918,6 +919,90 @@ TEST(KuberaJitFuzz, JitExecutorAgreesWithInterpreterAcrossADeclinedInstruction) 
     ASSERT_TRUE(interp_memory.read(kStackMid - 0x1000, interp_stack.data(), interp_stack.size()));
     EXPECT_EQ(jit_stack, interp_stack) << "trial " << trial << " stack: " << hex_dump(bytes);
   }
+}
+
+// A passthrough is the embedder's whole memory backend: Memory::read/write route EVERY access
+// through it, so it forces the compiled slow path (jit_fast_path_blocked) AND, being neither an MMIO
+// region nor an access hook, still leaves compiled blocks eligible to run (jit_bypass_eligible only
+// asks about hooks, not passthrough). Every passthrough access bumps device_dispatch_count, which a
+// compiled block reads as kAccessDeviceRan and stops on -- so this is the only config that drives
+// run()'s device-ran clean-stop-and-re-resolve path with a data operand hitting a device MID a
+// compiled block. No other lane reaches it: the access-hook lane forces interpret-only, everything
+// else runs plain RAM. A passthrough write also bumps the global code epoch, so under one every write
+// invalidates every cached block (page_code_epoch reports the global counter while a passthrough is
+// installed) -- which means this also exercises that invalidation across random chains, not just the
+// two hand-written self-modifying-passthrough cases. The functor is the whole address space backed by
+// one byte vector per engine, seeded identically, so both engines see the same memory and any
+// divergence is a real bug in how the JIT hands the slow path and the re-resolve off to run().
+TEST(KuberaJitFuzz, JitExecutorAgreesWithInterpreterUnderAMemoryPassthrough) {
+  Rng rng(kDefaultSeed ^ 0x9A55'7409ull);
+  std::uniform_int_distribution<int> length_dist(kMinChainLength, kMaxChainLength);
+
+  // Enough headroom below/above the code, data and stack the generator uses (code at kBase, data at
+  // kBase+0x1000, stack around kBase+0x4000). Smaller trial count than the plain lanes because every
+  // passthrough write recompiles the whole cache, so each trial does far more work.
+  constexpr std::uint64_t kSpan = 0x6000;
+  constexpr int kPassthroughTrials = 20000;
+
+  const auto install = [](seven::Memory& memory, const std::shared_ptr<std::vector<std::uint8_t>>& backing) {
+    memory.set_passthrough(
+        [backing](std::uint64_t addr, void* dst, std::size_t size) -> bool {
+          if (addr < kBase || addr - kBase + size > backing->size()) return false;
+          std::memcpy(dst, backing->data() + (addr - kBase), size);
+          return true;
+        },
+        [backing](std::uint64_t addr, const void* src, std::size_t size) -> bool {
+          if (addr < kBase || addr - kBase + size > backing->size()) return false;
+          std::memcpy(backing->data() + (addr - kBase), src, size);
+          return true;
+        });
+  };
+
+  std::size_t total_blocks_run = 0;
+  for (int trial = 0; trial < kPassthroughTrials; ++trial) {
+    const int length = length_dist(rng);
+    const auto bytes = generate_chain_bytes(rng, length);
+    const auto instrs = decode_all(bytes);
+    ASSERT_EQ(instrs.size(), static_cast<std::size_t>(length));
+
+    const auto seed_backing = [&] {
+      auto b = std::make_shared<std::vector<std::uint8_t>>(kSpan, std::uint8_t{0});
+      std::memcpy(b->data(), bytes.data(), bytes.size());  // code lives at offset 0, which is kBase
+      return b;
+    };
+
+    auto jit_backing = seed_backing();
+    seven::Memory jit_memory{};
+    install(jit_memory, jit_backing);
+    seven::CpuState jit_state = fuzz_seed_state();
+    seven_jit::JitExecutor jit_executor;
+    const auto jit_result = jit_executor.run(jit_state, jit_memory, instrs.size());
+    total_blocks_run += jit_executor.blocks_run_count();
+
+    auto interp_backing = seed_backing();
+    seven::Memory interp_memory{};
+    install(interp_memory, interp_backing);
+    seven::CpuState interp_state = fuzz_seed_state();
+    seven::Executor interpreter{};
+    const auto interp_result = interpreter.run(interp_state, interp_memory, instrs.size());
+
+    ASSERT_EQ(static_cast<int>(jit_result.reason), static_cast<int>(interp_result.reason))
+        << "trial " << trial << " stop reasons differ: " << hex_dump(bytes);
+    ASSERT_EQ(jit_result.retired, interp_result.retired)
+        << "trial " << trial << " retired counts differ: " << hex_dump(bytes);
+    EXPECT_EQ(jit_state.rip, interp_state.rip) << "trial " << trial << " rip differs: " << hex_dump(bytes);
+
+    for (std::size_t i = 0; i < 16; ++i) {
+      EXPECT_EQ(jit_state.gpr[i], interp_state.gpr[i]) << "trial " << trial << " gpr[" << i << "]: " << hex_dump(bytes);
+    }
+    EXPECT_EQ(jit_state.rflags & kAluStatusFlagsMask, interp_state.rflags & kAluStatusFlagsMask)
+        << "trial " << trial << " rflags: " << hex_dump(bytes);
+    EXPECT_EQ(*jit_backing, *interp_backing)
+        << "trial " << trial << " passthrough-backed memory differs: " << hex_dump(bytes);
+  }
+
+  EXPECT_GT(total_blocks_run, 0u)
+      << "no compiled block ran under the passthrough, so this lane only compared the interpreter to itself";
 }
 
 // Every lane above generates straight-line code, so none of them has ever produced a branch. That
