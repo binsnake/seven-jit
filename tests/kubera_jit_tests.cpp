@@ -4282,6 +4282,42 @@ TEST(KuberaJit, X87RegisterFormsDoReachTheCalloutBridge) {
   }
 }
 
+// The bridge decides what to inline from an allowlist, so an instruction nobody has considered
+// interprets rather than running its handler in the middle of a compiled block. This pins the other
+// direction of that: instructions whose handlers reach past the register files a block models must
+// stay out. They are not hypothetical -- when the gate was still a denylist, measuring what got
+// through it found 1414 distinct codes reaching the bridge during this suite alone, these among
+// them, alongside the whole of x87 and SSE.
+//
+// Refusal is what is being asserted, not which gate does the refusing: several of these are also
+// caught by can_fault() or the trap check, and that redundancy is the point of keeping those behind
+// the allowlist rather than replacing them with it.
+TEST(KuberaJit, SystemAndPortInstructionsAreNeverInlinedByTheBridge) {
+  const std::vector<std::pair<const char*, std::vector<std::uint8_t>>> refused = {
+      {"in al, 0x60", {0xE4, 0x60}},
+      {"out 0x60, al", {0xE6, 0x60}},
+      {"in eax, dx", {0xED}},
+      {"out dx, eax", {0xEF}},
+      {"vmread rax, rbx", {0x0F, 0x78, 0xD8}},
+      {"vmwrite rax, rbx", {0x0F, 0x79, 0xC3}},
+      {"lar eax, ebx", {0x0F, 0x02, 0xC3}},
+      {"lsl eax, ebx", {0x0F, 0x03, 0xC3}},
+      {"sldt eax", {0x0F, 0x00, 0xC0}},
+      {"lldt ax", {0x0F, 0x00, 0xD0}},
+      {"verw ax", {0x0F, 0x00, 0xE8}},
+      {"rdpmc", {0x0F, 0x33}},
+      {"wrpkru", {0x0F, 0x01, 0xEF}},
+      {"rdfsbase rax", {0xF3, 0x48, 0x0F, 0xAE, 0xC0}},
+      {"wrfsbase rax", {0xF3, 0x48, 0x0F, 0xAE, 0xD0}},
+  };
+  for (const auto& [name, bytes] : refused) {
+    const auto probe = probe_bridge(bytes);
+    EXPECT_EQ(probe.decoded, 3u) << name << ": the probe span itself did not decode as expected";
+    EXPECT_EQ(probe.compiled, 1u)
+        << name << " was inlined into a compiled block (" << probe.compiled << " instructions)";
+  }
+}
+
 // ---------------------------------------------------------------------------------------------
 // x87 register forms are the largest block of newly-reachable callout-bridge traffic, and their
 // handlers now save and restore two softfloat globals around every operation. Host state that

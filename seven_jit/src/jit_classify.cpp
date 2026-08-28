@@ -4,6 +4,9 @@
 
 #include <iced_x86/flow_control.hpp>
 #include <iced_x86/instruction_info.hpp>
+#include <iced_x86/mnemonic.hpp>
+#include <iced_x86/op_kind.hpp>
+#include <iced_x86/register_info.hpp>
 
 #include "seven/executor.hpp"
 #include "seven/flag_liveness.hpp"
@@ -705,7 +708,186 @@ bool terminates_outside_memory_fault(iced_x86::Code code) {
   }
 }
 
+// Which instructions the bridge is allowed to inline, named positively.
+//
+// The gates in classify_callout below all answer "is this one of the things we know is dangerous",
+// so anything nobody has thought about is inlined by default. That is how IRET, the string ops and
+// SYSENTER each ended up inlined in turn, and measuring it showed how wide the default really is:
+// 1414 distinct codes reached the bridge during the JIT test suite alone, including VMCALL, VMREAD,
+// VMWRITE, GETSEC, ENCLV, LLDT, SLDT, VERW, LAR, LSL, WRPKRU, IN, OUT, RDPMC, all of x87 and all of
+// SSE. None of those belong in the middle of a compiled block.
+//
+// So name what IS allowed and let everything else interpret. The cost of being wrong in this
+// direction is a shorter block and nothing more -- classify_callout returning false just ends the
+// block early, and JitExecutor runs the instruction through the interpreter. The cost of being
+// wrong in the other direction is a handler running mid-block with effects the block never modelled.
+//
+// Same shape as the popfq mask in block_compiler.cpp: an explicit allowlist, with the existing
+// gates kept behind it as belt and braces rather than as the only line of defence.
+// x87 register-form instructions. Enumerated rather than inferred from operands because most of
+// them take none at all (FLD1, FSQRT, FCHS), so there is nothing to look at. Every one of these
+// touches only the x87 register file and status word in CpuState, which is state the block does not
+// cache in host registers, so a handler running mid-block cannot surprise it.
+bool x87_register_form_mnemonic(iced_x86::Mnemonic m) {
+  switch (m) {
+    case iced_x86::Mnemonic::F2XM1: case iced_x86::Mnemonic::FABS: case iced_x86::Mnemonic::FADD:
+    case iced_x86::Mnemonic::FADDP: case iced_x86::Mnemonic::FCHS: case iced_x86::Mnemonic::FCMOVB:
+    case iced_x86::Mnemonic::FCMOVBE: case iced_x86::Mnemonic::FCMOVE: case iced_x86::Mnemonic::FCMOVNB:
+    case iced_x86::Mnemonic::FCMOVNBE: case iced_x86::Mnemonic::FCMOVNE: case iced_x86::Mnemonic::FCMOVNU:
+    case iced_x86::Mnemonic::FCMOVU: case iced_x86::Mnemonic::FCOM: case iced_x86::Mnemonic::FCOMI:
+    case iced_x86::Mnemonic::FCOMIP: case iced_x86::Mnemonic::FCOMP: case iced_x86::Mnemonic::FCOMPP:
+    case iced_x86::Mnemonic::FCOS: case iced_x86::Mnemonic::FDECSTP: case iced_x86::Mnemonic::FDIV:
+    case iced_x86::Mnemonic::FDIVP: case iced_x86::Mnemonic::FDIVR: case iced_x86::Mnemonic::FDIVRP:
+    case iced_x86::Mnemonic::FFREE: case iced_x86::Mnemonic::FFREEP: case iced_x86::Mnemonic::FINCSTP:
+    case iced_x86::Mnemonic::FLD: case iced_x86::Mnemonic::FLD1: case iced_x86::Mnemonic::FLDL2E:
+    case iced_x86::Mnemonic::FLDL2T: case iced_x86::Mnemonic::FLDLG2: case iced_x86::Mnemonic::FLDLN2:
+    case iced_x86::Mnemonic::FLDPI: case iced_x86::Mnemonic::FLDZ: case iced_x86::Mnemonic::FMUL:
+    case iced_x86::Mnemonic::FMULP: case iced_x86::Mnemonic::FNCLEX: case iced_x86::Mnemonic::FNINIT:
+    case iced_x86::Mnemonic::FNOP: case iced_x86::Mnemonic::FNSTSW: case iced_x86::Mnemonic::FPATAN:
+    case iced_x86::Mnemonic::FPREM: case iced_x86::Mnemonic::FPREM1: case iced_x86::Mnemonic::FPTAN:
+    case iced_x86::Mnemonic::FRNDINT: case iced_x86::Mnemonic::FSCALE: case iced_x86::Mnemonic::FSIN:
+    case iced_x86::Mnemonic::FSINCOS: case iced_x86::Mnemonic::FSQRT: case iced_x86::Mnemonic::FST:
+    case iced_x86::Mnemonic::FSTP: case iced_x86::Mnemonic::FSUB: case iced_x86::Mnemonic::FSUBP:
+    case iced_x86::Mnemonic::FSUBR: case iced_x86::Mnemonic::FSUBRP: case iced_x86::Mnemonic::FTST:
+    case iced_x86::Mnemonic::FUCOM: case iced_x86::Mnemonic::FUCOMI: case iced_x86::Mnemonic::FUCOMIP:
+    case iced_x86::Mnemonic::FUCOMP: case iced_x86::Mnemonic::FUCOMPP: case iced_x86::Mnemonic::FXAM:
+    case iced_x86::Mnemonic::FXCH: case iced_x86::Mnemonic::FXTRACT: case iced_x86::Mnemonic::FYL2X:
+    case iced_x86::Mnemonic::FYL2XP1:
+      return true;
+    default:
+      return false;
+  }
+}
+
+bool callout_allowlisted(const iced_x86::Instruction& instr) {
+  // Key locker is the one family that takes vector operands and still reaches state outside the
+  // register files, so the operand rule below would otherwise wave it through.
+  switch (instr.mnemonic()) {
+    case iced_x86::Mnemonic::LOADIWKEY:
+    case iced_x86::Mnemonic::ENCODEKEY128:
+    case iced_x86::Mnemonic::ENCODEKEY256:
+      return false;
+    default:
+      break;
+  }
+
+  // Every operand has to name a register file the block models, or be an immediate. This is what
+  // keeps the mnemonic lists below from being widened by an encoding that merely shares a name:
+  // MOV also spells the CR, DR, segment and moffs forms, and none of those belong here. Anything
+  // with a memory operand is already refused by can_fault() further down; refusing it here too
+  // costs nothing and does not rely on that list being complete.
+  bool touches_fp_or_vector = false;
+  for (std::uint32_t i = 0; i < instr.op_count(); ++i) {
+    switch (instr.op_kind(i)) {
+      case iced_x86::OpKind::REGISTER: {
+        const auto reg = instr.op_register(i);
+        if (iced_x86::is_gpr(reg)) break;
+        if (iced_x86::is_st(reg) || iced_x86::is_xmm(reg) || iced_x86::is_ymm(reg) ||
+            iced_x86::is_zmm(reg)) {
+          touches_fp_or_vector = true;
+          break;
+        }
+        return false;
+      }
+      case iced_x86::OpKind::IMMEDIATE8:
+      case iced_x86::OpKind::IMMEDIATE8_2ND:
+      case iced_x86::OpKind::IMMEDIATE16:
+      case iced_x86::OpKind::IMMEDIATE32:
+      case iced_x86::OpKind::IMMEDIATE64:
+      case iced_x86::OpKind::IMMEDIATE8TO16:
+      case iced_x86::OpKind::IMMEDIATE8TO32:
+      case iced_x86::OpKind::IMMEDIATE8TO64:
+      case iced_x86::OpKind::IMMEDIATE32TO64:
+        break;
+      default:
+        return false;
+    }
+  }
+
+  // An instruction operating on the x87 or vector register files is a compute instruction: the
+  // dangerous ones this exists to exclude (IN/OUT, VMREAD/VMWRITE, LAR/LSL, LLDT/SLDT/VERW, GETSEC,
+  // ENCLV, RDPMC, WRPKRU) all take GPR, immediate or memory operands only, so they fall through to
+  // the enumerated list below and are refused there. Key locker, the one exception, is named above.
+  if (touches_fp_or_vector) return true;
+  if (x87_register_form_mnemonic(instr.mnemonic())) return true;
+
+  switch (instr.mnemonic()) {
+    // Integer arithmetic and logic.
+    case iced_x86::Mnemonic::ADC: case iced_x86::Mnemonic::ADCX: case iced_x86::Mnemonic::ADD:
+    case iced_x86::Mnemonic::ADOX: case iced_x86::Mnemonic::AND: case iced_x86::Mnemonic::CMP:
+    case iced_x86::Mnemonic::DEC: case iced_x86::Mnemonic::IMUL: case iced_x86::Mnemonic::INC:
+    case iced_x86::Mnemonic::MUL: case iced_x86::Mnemonic::NEG: case iced_x86::Mnemonic::NOT:
+    case iced_x86::Mnemonic::OR: case iced_x86::Mnemonic::SBB: case iced_x86::Mnemonic::SUB:
+    case iced_x86::Mnemonic::TEST: case iced_x86::Mnemonic::XOR:
+    // Shifts and rotates. DIV/IDIV are deliberately absent: they raise #DE, which is a stop the
+    // bridge has no way to express from the middle of a block.
+    case iced_x86::Mnemonic::RCL: case iced_x86::Mnemonic::RCR: case iced_x86::Mnemonic::ROL:
+    case iced_x86::Mnemonic::ROR: case iced_x86::Mnemonic::SAR: case iced_x86::Mnemonic::SHL:
+    case iced_x86::Mnemonic::SHLD: case iced_x86::Mnemonic::SHR: case iced_x86::Mnemonic::SHRD:
+    // Bit scan, test and population count.
+    case iced_x86::Mnemonic::BSF: case iced_x86::Mnemonic::BSR: case iced_x86::Mnemonic::BT:
+    case iced_x86::Mnemonic::BTC: case iced_x86::Mnemonic::BTR: case iced_x86::Mnemonic::BTS:
+    case iced_x86::Mnemonic::LZCNT: case iced_x86::Mnemonic::POPCNT: case iced_x86::Mnemonic::TZCNT:
+    // Moves, extensions and exchanges.
+    case iced_x86::Mnemonic::BSWAP: case iced_x86::Mnemonic::CMPXCHG: case iced_x86::Mnemonic::MOV:
+    case iced_x86::Mnemonic::MOVSX: case iced_x86::Mnemonic::MOVSXD: case iced_x86::Mnemonic::MOVZX:
+    case iced_x86::Mnemonic::XADD: case iced_x86::Mnemonic::XCHG:
+    // Accumulator sign extenders.
+    case iced_x86::Mnemonic::CBW: case iced_x86::Mnemonic::CDQ: case iced_x86::Mnemonic::CDQE:
+    case iced_x86::Mnemonic::CQO: case iced_x86::Mnemonic::CWD: case iced_x86::Mnemonic::CWDE:
+    // Conditional moves.
+    case iced_x86::Mnemonic::CMOVA: case iced_x86::Mnemonic::CMOVAE: case iced_x86::Mnemonic::CMOVB:
+    case iced_x86::Mnemonic::CMOVBE: case iced_x86::Mnemonic::CMOVE: case iced_x86::Mnemonic::CMOVG:
+    case iced_x86::Mnemonic::CMOVGE: case iced_x86::Mnemonic::CMOVL: case iced_x86::Mnemonic::CMOVLE:
+    case iced_x86::Mnemonic::CMOVNE: case iced_x86::Mnemonic::CMOVNO: case iced_x86::Mnemonic::CMOVNP:
+    case iced_x86::Mnemonic::CMOVNS: case iced_x86::Mnemonic::CMOVO: case iced_x86::Mnemonic::CMOVP:
+    case iced_x86::Mnemonic::CMOVS:
+    // Conditional set.
+    case iced_x86::Mnemonic::SETA: case iced_x86::Mnemonic::SETAE: case iced_x86::Mnemonic::SETB:
+    case iced_x86::Mnemonic::SETBE: case iced_x86::Mnemonic::SETE: case iced_x86::Mnemonic::SETG:
+    case iced_x86::Mnemonic::SETGE: case iced_x86::Mnemonic::SETL: case iced_x86::Mnemonic::SETLE:
+    case iced_x86::Mnemonic::SETNE: case iced_x86::Mnemonic::SETNO: case iced_x86::Mnemonic::SETNP:
+    case iced_x86::Mnemonic::SETNS: case iced_x86::Mnemonic::SETO: case iced_x86::Mnemonic::SETP:
+    case iced_x86::Mnemonic::SETS:
+    // Flag manipulation. These only write the guest's own rflags copy in CpuState; the popfq in
+    // branch codegen masks its load down to the six condition flags, so a guest DF or TF set here
+    // cannot reach the host's real EFLAGS.
+    case iced_x86::Mnemonic::CLC: case iced_x86::Mnemonic::CLD: case iced_x86::Mnemonic::CMC:
+    case iced_x86::Mnemonic::LAHF: case iced_x86::Mnemonic::SAHF: case iced_x86::Mnemonic::STC:
+    case iced_x86::Mnemonic::STD:
+    case iced_x86::Mnemonic::NOP: case iced_x86::Mnemonic::PAUSE:
+      break;
+    default:
+      return false;
+  }
+  // A mnemonic is coarser than an encoding: MOV alone also spells the CR, DR, segment and moffs
+  // forms, and those reach register files this block does not model at all. Require every operand
+  // to be a general-purpose register or an immediate, so the allowlist above cannot be widened by
+  // an encoding that merely shares a name with something safe.
+  for (std::uint32_t i = 0; i < instr.op_count(); ++i) {
+    switch (instr.op_kind(i)) {
+      case iced_x86::OpKind::REGISTER:
+        if (!iced_x86::is_gpr(instr.op_register(i))) return false;
+        break;
+      case iced_x86::OpKind::IMMEDIATE8:
+      case iced_x86::OpKind::IMMEDIATE8_2ND:
+      case iced_x86::OpKind::IMMEDIATE16:
+      case iced_x86::OpKind::IMMEDIATE32:
+      case iced_x86::OpKind::IMMEDIATE64:
+      case iced_x86::OpKind::IMMEDIATE8TO16:
+      case iced_x86::OpKind::IMMEDIATE8TO32:
+      case iced_x86::OpKind::IMMEDIATE8TO64:
+      case iced_x86::OpKind::IMMEDIATE32TO64:
+        break;
+      default:
+        return false;
+    }
+  }
+  return true;
+}
+
 bool classify_callout(const iced_x86::Instruction& instr) {
+  if (!callout_allowlisted(instr)) return false;
   if (iced_x86::InstructionExtensions::flow_control(instr) != iced_x86::FlowControl::NEXT) return false;
   if (redirects_control_flow(instr.code())) return false;
   if (seven::Executor::is_trap_instruction(instr.code())) return false;
