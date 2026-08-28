@@ -31,9 +31,9 @@ Dependencies (googletest, asmjit, berkeley-softfloat-3) are fetched automaticall
 ## Library API
 
 The primary targets are:
-- **`seven_jit`** — `BlockCompiler` and `JitExecutor`, this repo's own code
-- **`seven_core`** — the interpreter and CPU/memory model, from the seven-emulator submodule
-- **`iced_x86`** — the bundled x86 decoder, linked transitively
+- **`seven_jit`** -- `BlockCompiler` and `JitExecutor`, this repo's own code
+- **`seven_core`** -- the interpreter and CPU/memory model, from the seven-emulator submodule
+- **`iced_x86`** -- the bundled x86 decoder, linked transitively
 
 ### Quick start
 
@@ -74,7 +74,7 @@ auto result = jit.run(state, memory, /*max_instructions=*/2);
 | Memory addressing | Yes | base+disp32, SIB (base+index\*scale+disp32), RIP-relative |
 | JMP, Jcc, CALL, RET (direct) | Yes | rel8/rel32 near forms only, no far forms |
 | JMP, CALL (indirect) | Yes | register or memory target |
-| Anything else that's safe to call out | Routed through the interpreter's own handler, inline | not natively codegen'd, but doesn't stop the rest of the block from staying compiled — excluded if it can fault, changes control flow, touches a vector register, or needs trap-hook dispatch |
+| Anything else that's safe to call out | Routed through the interpreter's own handler, inline | not natively codegen'd, but doesn't stop the rest of the block from staying compiled -- excluded if it can fault, changes control flow, touches a vector register, or needs trap-hook dispatch |
 | SIMD, JECXZ/LOOP, far/privileged instructions | No | falls back to the plain interpreter one instruction at a time |
 
 `BlockCompiler` only targets long (64-bit) mode. Code running in compatibility or real mode always falls back to the interpreter; `seven::Executor` itself (reachable via `JitExecutor::interpreter()`) still handles all three modes exactly as seven-emulator does.
@@ -91,7 +91,7 @@ See seven-emulator's own README for the full `StopReason` enum, hook registratio
 build/seven_benchmarks.exe
 ```
 
-`benchmarks/` has ten scenarios comparing `JitExecutor` against the plain interpreter: a register-only ALU chain, a shift/rotate chain, each of the three memory addressing modes, a direct branch loop, an indirect branch loop, a CALL/RET round trip, the callout bridge's payoff, and a mixed workload meant to be closer to a real function body than the other nine narrow ones. Every benchmark verifies its own correctness (JIT output checked bit-for-bit against the interpreter) before its timing numbers are printed — a benchmark that doesn't match is reported as a failure, not a number.
+`benchmarks/` has ten scenarios comparing `JitExecutor` against the plain interpreter: a register-only ALU chain, a shift/rotate chain, each of the three memory addressing modes, a direct branch loop, an indirect branch loop, a CALL/RET round trip, the callout bridge's payoff, and a mixed workload meant to be closer to a real function body than the other nine narrow ones. Every benchmark verifies its own correctness (JIT output checked bit-for-bit against the interpreter) before its timing numbers are printed -- a benchmark that doesn't match is reported as a failure, not a number.
 
 ## Testing
 
@@ -104,12 +104,12 @@ Anything JIT-related is tested differentially: compile a byte sequence, run it t
 
 ## Repository layout
 
-- `vendor/seven-emulator/` — git submodule, the actual home of `seven_core` and the vendored `iced_x86` decoder. seven-jit carries zero diffs against it; anything that needs to change there goes through a branch and PR on seven-emulator first, then this pointer bumps.
-- `seven_jit/include/seven_jit/`, `seven_jit/src/` — `BlockCompiler` and `JitExecutor`.
-- `benchmarks/` — the ten interpreter-vs-JIT scenarios above.
-- `tests/` — `seven_tests` (interpreter + JIT correctness, differential) and `seven_bmi2_tests` (BMI2 handler coverage).
-- `sogen_backend/` — an adapter exposing the same `Executor`/`CpuState`/`Memory` shape sogen-style consumers already expect, so retargeting from seven-emulator to seven-jit is a relink, not a rewrite.
-- `examples/` — a plain-interpreter CLI tool (`seven_example`), the same one seven-emulator ships; not JIT-aware, useful for quick manual decode/execute checks.
+- `vendor/seven-emulator/` -- git submodule, the actual home of `seven_core` and the vendored `iced_x86` decoder. seven-jit carries zero diffs against it; anything that needs to change there goes through a branch and PR on seven-emulator first, then this pointer bumps.
+- `seven_jit/include/seven_jit/`, `seven_jit/src/` -- `BlockCompiler` and `JitExecutor`.
+- `benchmarks/` -- the ten interpreter-vs-JIT scenarios above.
+- `tests/` -- `seven_tests` (interpreter + JIT correctness, differential) and `seven_bmi2_tests` (BMI2 handler coverage).
+- `sogen_backend/` -- an adapter exposing the same `Executor`/`CpuState`/`Memory` shape sogen-style consumers already expect, so retargeting from seven-emulator to seven-jit is a relink, not a rewrite.
+- `examples/` -- a plain-interpreter CLI tool (`seven_example`), the same one seven-emulator ships; not JIT-aware, useful for quick manual decode/execute checks.
 
 ## Dependencies
 
