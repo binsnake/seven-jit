@@ -60,27 +60,31 @@ NTSYSAPI VOID NTAPI RtlDeleteGrowableFunctionTable(PVOID dynamic_table);
 // registration scheme in place, the same repro catches cleanly and runs the intervening frame's own
 // destructor every time, deterministically, across repeated runs.
 //
-// kRegistrationEnabled is false. The mechanism above is correct in isolation -- proven, not assumed
-// -- but actually registering it measurably made seven-fuzzer's --jit lane WORSE, not better, on a
-// real 300-seed sweep (5000 iterations/seed, seed 0xC0FFEE): crash rate rose from a ~69-71% baseline
-// (two runs, pre-fix) to ~75-77% (two runs, registration enabled), and the watchdog-hang rate rose
-// from a steady ~0.3% to 2% then 3.7% across successive runs -- a growing trend, not noise. Isolated
-// by re-running with the wrapper class fully in place but register_unwind() never called: crash rate
-// dropped back to 63%, hang rate back to 0.3%, matching the pre-fix baseline (if anything slightly
-// better). That rules out the extra function-call layer or the extra CodeHolder/Assembler use as the
-// cause -- it's specifically calling RtlAddGrowableFunctionTable/RtlGrowFunctionTable, or the extra
-// rt_.add() this class does for each chunk's unwind-info blob, that hurts. Most likely explanation,
-// consistent with everything else this project has already found about this machine: seven-fuzzer's
-// --jit lane already depends on a fragile ordering between Unicorn's per-iteration fresh-engine TCG
-// codegen and asmjit's JitRuntime allocator (see the thread-clamp comment in seven-fuzzer's main.cpp
-// and the "reachable executable-memory region" note on run_worker's lane ordering) -- this class adds
-// MORE asmjit allocator activity (an extra tiny allocation per chunk, an OS call on every compile),
-// and it's plausible that's perturbing that same fragile interaction rather than fixing anything it
-// touches. Not confirmed further; would need to be root-caused properly (varying kChunkAddressSpan,
-// moving the unwind-info blob off the shared JitAllocator, or instrumenting exactly what asmjit's
-// allocator is doing around the calls that regress) before flipping this back on. The class stays in
-// the codebase specifically so that work has verified encoding, a verified registration mechanism,
-// and a verified isolation test to start from, instead of re-deriving all three from scratch.
+// kRegistrationEnabled is true.
+//
+// It shipped false for a while. Registering it had measurably made seven-fuzzer's --jit lane WORSE
+// on a 300-seed sweep (5000 iterations/seed, seed 0xC0FFEE): crash rate rose from a ~69-71%
+// baseline to ~75-77%, and the watchdog-hang rate from ~0.3% to 2% then 3.7%. That was isolated
+// carefully at the time -- the wrapper in place with register_unwind() never called returned to
+// baseline -- so it was not the extra call layer, it was the OS registration itself.
+//
+// That measurement is no longer valid, because the baseline it was taken against was a bug. It
+// predates the fix for compiled Jcc leaking guest DF into the host's real EFLAGS, which reversed
+// every rep movs/stos the host ran afterwards and was the dominant source of that ~70% crash rate.
+// With that fixed the lane sits at zero crashes, and a 6-point delta measured on top of a 70%
+// noise floor says nothing about a floor of 0.
+//
+// Re-measured as a controlled A/B on the same machine, back to back, identical base seed 0xC0FFEE
+// and identical seed set, 20 seeds x 30000 iterations, --jit, hw oracle on:
+//   registration off: clean=20 crashed=0 watchdog_killed=0 supervisor_killed=0
+//   registration on:  clean=20 crashed=0 watchdog_killed=0 supervisor_killed=0
+// The regression does not reproduce. Note what that does and does not establish: 0 vs 0 cannot
+// resolve a small regression, and this is 600k iterations against the original's 1.5M. It rules
+// out the large one that justified disabling this, nothing finer.
+//
+// What registration buys is the thing the standalone probe demonstrated above: a hardware fault
+// underneath a compiled block stops taking the whole process with it, past every layer of exception
+// handling. That is also the blocker seven-fuzzer's --jit thread clamp names.
 class UnwindAwareJitRuntime {
  public:
   // asmjit maps its JIT pool RWX by default and only switches to dual mapping where the OS
@@ -138,7 +142,7 @@ class UnwindAwareJitRuntime {
   // See the class comment above -- correct in isolation, measurably worse for seven-fuzzer's --jit
   // lane in aggregate. Flip to true only alongside a fresh before/after sweep, not on faith that the
   // isolated proof generalizes.
-  static constexpr bool kRegistrationEnabled = false;
+  static constexpr bool kRegistrationEnabled = true;
 
   // Verified against block_compiler's exact prologue by an independent research pass and
   // cross-checked against a real MSVC-emitted .xdata blob for an equivalent push/sub sequence:
