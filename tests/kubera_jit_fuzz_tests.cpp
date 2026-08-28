@@ -275,8 +275,13 @@ void emit_pop_mem(std::vector<std::uint8_t>& out, std::int8_t disp, MemForm form
 // terminated the block on (IRET, string ops), so a compiled-vs-interpreter check over it is the one
 // worth having. All five are register-only, non-faulting, non-branching and interpreter-handled, so
 // they keep both the always-fully-compiles and the never-faults invariants the lanes below depend on.
-enum class CalloutOp { kInc, kDec, kNot, kNeg, kTest };
-constexpr int kCalloutOpCount = 5;
+// INC/DEC/NOT/NEG and TEST write or ignore flags. The CMOVcc forms are here for the opposite
+// direction: their result READS the flags a preceding native op left in state->rflags, so they are
+// what exercises "a native flag write hands off correctly to a callout that consumes it" (CMOVE and
+// CMOVNE read ZF, CMOVB reads CF). Both engines run the same interpreter handler for a callout, so
+// CMOV can never diverge on its own semantics here -- it isolates the callout flag-input handoff.
+enum class CalloutOp { kInc, kDec, kNot, kNeg, kTest, kCmovE, kCmovNE, kCmovB };
+constexpr int kCalloutOpCount = 8;
 
 void emit_callout_op(std::vector<std::uint8_t>& out, CalloutOp op, int width, int reg, int reg2) {
   emit_rex_w(out, width);
@@ -300,6 +305,21 @@ void emit_callout_op(std::vector<std::uint8_t>& out, CalloutOp op, int width, in
     case CalloutOp::kTest:
       out.push_back(0x85);
       out.push_back(modrm(3, static_cast<std::uint8_t>(reg2), static_cast<std::uint8_t>(reg)));
+      break;
+    case CalloutOp::kCmovE:
+      out.push_back(0x0F);
+      out.push_back(0x44);
+      out.push_back(modrm(3, static_cast<std::uint8_t>(reg), static_cast<std::uint8_t>(reg2)));
+      break;
+    case CalloutOp::kCmovNE:
+      out.push_back(0x0F);
+      out.push_back(0x45);
+      out.push_back(modrm(3, static_cast<std::uint8_t>(reg), static_cast<std::uint8_t>(reg2)));
+      break;
+    case CalloutOp::kCmovB:
+      out.push_back(0x0F);
+      out.push_back(0x42);
+      out.push_back(modrm(3, static_cast<std::uint8_t>(reg), static_cast<std::uint8_t>(reg2)));
       break;
   }
 }
