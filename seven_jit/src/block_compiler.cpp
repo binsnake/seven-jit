@@ -312,6 +312,10 @@ std::optional<CompiledBlock> BlockCompiler::compile(std::span<const iced_x86::In
       a.cmp(asmjit::x86::qword_ptr(asmjit::x86::r8, slot_page_off), asmjit::x86::rdx);
       a.j(asmjit::x86::CondCode::kNE, slow_path);
 
+      // Reads test against kMemoryPermissionAll, not the read bit, and that is deliberate rather
+      // than a permission bypass: Memory::has_permission treats a data_read as allowed on read OR
+      // write OR execute, so "any bit set" is the exact rule, and test/jz here takes the slow path
+      // only when the page has no permission at all.
       const std::uint8_t required_perm = is_write ? kWritePermBit : seven::kMemoryPermissionAll;
       a.test(asmjit::x86::byte_ptr(asmjit::x86::r8, slot_perm_off), asmjit::imm(required_perm));
       a.j(asmjit::x86::CondCode::kZ, slow_path);
