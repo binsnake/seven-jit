@@ -1299,3 +1299,63 @@ TEST(KuberaMemory, AnAccessHookThatReentersForeverStopsInsteadOfExhaustingTheSta
   EXPECT_LE(depth_max, seven::Executor::kMaxStepDepth + 2)
       << "the re-entry ran deeper than the step-depth cap should ever allow";
 }
+
+// The cap above counts levels, but what has to actually fit on the host stack is bytes: one full
+// re-entry cycle (step -> step_impl -> handler -> Memory::read -> hook) times the cap. Nothing
+// checks that product, so the cap only stops a crash if the per-level cost stays small. It does not
+// on every build -- an AddressSanitizer build, which pads every local with redzones and stops
+// reusing slots between scopes, blows a default 1 MiB stack partway through the cap. This pins the
+// per-level cost to a measured number so a frame that grows quietly gets caught here first.
+TEST(KuberaMemory, ReentrantStepCostsABoundedNumberOfStackBytesPerLevel) {
+  constexpr std::uint64_t kBase = 0x1000;
+  constexpr std::uint64_t kData = 0x4000;
+
+  seven::Executor executor{};
+  seven::CpuState state{};
+  seven::Memory memory{};
+  state.mode = seven::ExecutionMode::long64;
+  state.rip = kBase;
+  state.gpr[3] = kData;  // rbx
+
+  memory.map(kBase, 0x1000);
+  memory.map(kData, 0x1000);
+  const std::uint8_t code[] = {0x48, 0x8B, 0x03};  // mov rax, [rbx]
+  ASSERT_TRUE(memory.write(kBase, code, sizeof(code)));
+
+  // One probe per nesting level, in entry order, so consecutive differences are the cost of exactly
+  // one cycle. Scoped to the data page for the same reason as the test above.
+  std::vector<const char*> marks;
+  const auto hook = memory.add_access_hook(
+      [&](const seven::MemoryAccessEvent&) {
+        volatile char probe = 0;
+        marks.push_back(const_cast<const char*>(&probe));
+        seven::CpuState nested = state;
+        nested.rip = kBase;
+        (void)executor.step(nested, memory);
+        return true;
+      },
+      seven::MemoryHookRange{kData, 0x1000});
+  (void)hook;
+
+  const auto result = executor.step(state, memory);
+  EXPECT_EQ(result.reason, seven::StopReason::none);
+  ASSERT_GE(marks.size(), 2u) << "need two nesting levels before a per-level cost means anything";
+
+  // Stack grows down, so each deeper probe sits at a lower address than the one before it.
+  std::ptrdiff_t worst_level = 0;
+  for (std::size_t i = 1; i < marks.size(); ++i) {
+    worst_level = std::max(worst_level, marks[i - 1] - marks[i]);
+  }
+  ASSERT_GT(worst_level, 0) << "probes did not descend, so this measured nothing";
+
+  // What the guard promises: the whole re-entry descends no further than the byte budget, plus the
+  // single frame that was already entered when the check for it ran. Asserting the measured total
+  // rather than a projection from the level cap is the point -- the level cap on its own permitted
+  // roughly 950 KB here, which is what made a 1 MiB stack a coin toss.
+  const auto total = static_cast<std::size_t>(marks.front() - marks.back());
+  const auto allowed = seven::Executor::kMaxStepStackBytes + static_cast<std::size_t>(worst_level);
+  EXPECT_LE(total, allowed)
+      << "the re-entry descended " << total << " bytes of host stack with a budget of "
+      << seven::Executor::kMaxStepStackBytes << " and a per-level cost of " << worst_level
+      << " bytes, so the descent is not being bounded by the byte budget any more.";
+}
