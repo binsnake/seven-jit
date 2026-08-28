@@ -25,6 +25,7 @@ cmake --build build -j4
 | `SEVEN_SIMD_PROFILE` | `AVX512` | SIMD register width for the underlying interpreter: `AVX` (128-bit), `AVX2` (256-bit), `AVX512` (512-bit) |
 | `SEVEN_ENABLE_LTO` | `ON` | Enable link-time optimization |
 | `SEVEN_ENABLE_WARNINGS_AS_ERRORS` | `OFF` | Treat warnings as errors for new targets |
+| `SEVEN_GUARDED_PAGES` | `OFF` | End every guest page against an unmapped page, so an access that runs past the end of one faults instead of landing in live heap. For tests and fuzzing: it costs a page of address space and a `VirtualAlloc` per mapped guest page, and it's the one check that covers JIT-emitted accesses, which no sanitizer instruments. |
 
 Dependencies (googletest, asmjit, berkeley-softfloat-3) are fetched automatically via CMake's `FetchContent`. `seven_core` and the vendored `iced_x86` decoder come from the `vendor/seven-emulator` git submodule, not a copy.
 
