@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <exception>
 #include <memory>
 #include <optional>
 #include <span>
@@ -21,6 +22,16 @@ namespace detail {
 // caller, so a #DE out of a register-form DIV, or a genuinely unimplemented opcode, was reported
 // as a page fault. Thread-local because a compiled block runs on the calling thread.
 [[nodiscard]] seven::StopReason& callout_stop_reason() noexcept;
+
+// Where a trampoline parks an exception thrown by an embedder callback (an MMIO device model, a
+// passthrough) so JitExecutor::run() can rethrow it once no compiled block is on the stack any
+// more. A compiled block carries no unwind info -- jit_unwind.hpp's registration is off -- so a C++
+// exception propagating through its frame desynchronises the OS unwinder, which reads the frame as
+// a leaf and walks a return address that isn't there. The result is an unrecoverable terminate the
+// embedder cannot catch with try/catch or __except around run(). Catching at the C ABI boundary and
+// returning failure instead lets the block leave through its own ret, so the exception travels only
+// across ordinary C++ frames. Thread-local for the same reason callout_stop_reason() is.
+[[nodiscard]] std::exception_ptr& pending_host_exception() noexcept;
 }  // namespace detail
 
 // Native-code-compiled prefix of a lifted basic block. Running `entry` executes the effects of up

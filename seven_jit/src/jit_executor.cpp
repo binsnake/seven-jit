@@ -354,6 +354,15 @@ seven::ExecutionResult JitExecutor::run(seven::CpuState& state, seven::Memory& m
 
     ++blocks_run_;
     const auto run_result = entry.block.run(state, memory);
+    // The block has returned, so no compiled frame is on the stack any more. If an embedder callback
+    // reached from inside it threw, the trampoline parked the exception rather than let it unwind
+    // through the JIT frame; rethrow it now, from ordinary C++, so the embedder's try/catch around
+    // run() sees exactly the exception its callback raised. See detail::pending_host_exception.
+    if (auto& pending = detail::pending_host_exception()) {
+      auto to_rethrow = pending;
+      pending = nullptr;
+      std::rethrow_exception(to_rethrow);
+    }
     retired += run_result.instructions_completed;
 
     if (run_result.code_changed) {

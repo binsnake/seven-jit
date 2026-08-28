@@ -14,6 +14,11 @@ seven::StopReason& callout_stop_reason() noexcept {
   return reason;
 }
 
+std::exception_ptr& pending_host_exception() noexcept {
+  thread_local std::exception_ptr pending;
+  return pending;
+}
+
 // After a successful slow-path access, refreshes this address's jit_tlb slot from Memory's own
 // page_data()/page_permissions() -- so a miss now warms the cache emit_mem_call's fast path checks
 // next time the same page is touched. Only bothers for a single-page access (the fast path never
@@ -46,9 +51,17 @@ void refresh_jit_tlb_slot(seven::Memory* memory, std::uint64_t address, std::siz
 
 // A device callback can install an embedder hook mid-block, and run() only checks
 // jit_bypass_eligible on the way in, so the rest of the block would never fire it.
-std::uint8_t seven_jit_mem_read(seven::Memory* memory, std::uint64_t address, void* dst, std::size_t size) {
+std::uint8_t seven_jit_mem_read(seven::Memory* memory, std::uint64_t address, void* dst, std::size_t size) noexcept {
   const auto devices_before = memory->device_dispatch_count();
-  if (!memory->read(address, dst, size)) return 0;
+  try {
+    if (!memory->read(address, dst, size)) return 0;
+  } catch (...) {
+    // A device read callback threw. Park it and fail the access: the block leaves through its own
+    // fault epilogue, and JitExecutor::run() rethrows once the JIT frame is gone. See
+    // pending_host_exception.
+    detail::pending_host_exception() = std::current_exception();
+    return 0;
+  }
   refresh_jit_tlb_slot(memory, address, size);
   return static_cast<std::uint8_t>(
       kAccessOk | (memory->device_dispatch_count() != devices_before ? kAccessDeviceRan : 0));
@@ -56,10 +69,16 @@ std::uint8_t seven_jit_mem_read(seven::Memory* memory, std::uint64_t address, vo
 
 // kAccessCodeEpochMoved means Memory::write bumped the code epoch, i.e. the page was executable and
 // some compiled block may have just been invalidated -- possibly this one. See kMustStopOffset.
-std::uint8_t seven_jit_mem_write(seven::Memory* memory, std::uint64_t address, const void* src, std::size_t size) {
+std::uint8_t seven_jit_mem_write(seven::Memory* memory, std::uint64_t address, const void* src, std::size_t size) noexcept {
   const auto epoch_before = memory->code_epoch();
   const auto devices_before = memory->device_dispatch_count();
-  if (!memory->write(address, src, size)) return 0;
+  try {
+    if (!memory->write(address, src, size)) return 0;
+  } catch (...) {
+    // A device write callback threw. Same handling as the read path above.
+    detail::pending_host_exception() = std::current_exception();
+    return 0;
+  }
   refresh_jit_tlb_slot(memory, address, size);
   return static_cast<std::uint8_t>(
       kAccessOk | (memory->code_epoch() != epoch_before ? kAccessCodeEpochMoved : 0) |
@@ -76,11 +95,19 @@ std::uint8_t seven_jit_mem_write(seven::Memory* memory, std::uint64_t address, c
 // Reports a device dispatch like the memory trampolines do. Should be unreachable, since
 // classify_callout only takes instructions can_fault() calls false, but that list has been wrong before.
 std::uint8_t seven_jit_callout(seven::CpuState* state, seven::Memory* memory, const iced_x86::Instruction* instr,
-                                std::uint64_t next_rip) {
+                                std::uint64_t next_rip) noexcept {
   ::seven::detail::set_dead_flags_mask(0);
   const auto devices_before = memory->device_dispatch_count();
   seven::ExecutionContext ctx{*state, *memory, *instr, next_rip, false};
-  const auto result = seven::Executor::dispatch_handler(ctx, instr->code());
+  seven::ExecutionResult result{};
+  try {
+    result = seven::Executor::dispatch_handler(ctx, instr->code());
+  } catch (...) {
+    // A handler dispatched here can reach a memory access and therefore an embedder callback that
+    // throws. Same handling as the memory trampolines: park it, fail the access, let run() rethrow.
+    detail::pending_host_exception() = std::current_exception();
+    return 0;
+  }
   if (result.reason != seven::StopReason::none) {
     // terminates_outside_memory_fault above is an allowlist of confirmed cases, not a proof that
     // nothing else here can stop. A register-form DIV by zero is the obvious one it misses, and an

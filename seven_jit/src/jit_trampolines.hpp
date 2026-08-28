@@ -16,9 +16,9 @@ constexpr std::uint8_t kAccessOk = 1;
 constexpr std::uint8_t kAccessCodeEpochMoved = 2;
 constexpr std::uint8_t kAccessDeviceRan = 4;
 
-std::uint8_t seven_jit_mem_read(seven::Memory* memory, std::uint64_t address, void* dst, std::size_t size);
-std::uint8_t seven_jit_mem_write(seven::Memory* memory, std::uint64_t address, const void* src, std::size_t size);
+std::uint8_t seven_jit_mem_read(seven::Memory* memory, std::uint64_t address, void* dst, std::size_t size) noexcept;
+std::uint8_t seven_jit_mem_write(seven::Memory* memory, std::uint64_t address, const void* src, std::size_t size) noexcept;
 std::uint8_t seven_jit_callout(seven::CpuState* state, seven::Memory* memory, const iced_x86::Instruction* instr,
-                                std::uint64_t next_rip);
+                                std::uint64_t next_rip) noexcept;
 
 }  // namespace seven_jit::detail
