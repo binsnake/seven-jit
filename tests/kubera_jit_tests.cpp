@@ -4409,3 +4409,97 @@ TEST(KuberaJit, BoundLesAndLdsHaveNoLongModeEncodingToReach) {
     }
   }
 }
+
+// The mutator sweep above only covers the operations Memory names. Assignment is a mutator too, and
+// the guard that is supposed to catch one -- cache_owner_ -- is an ADDRESS. The header's own
+// argument for why instance_id() exists ("a destroyed Memory's address gets handed straight back out
+// for the next one") applies to that pointer word for word and was never applied to it: a Memory
+// assigned from a copy of ITSELF is handed its own address back as the tag, so the guard matches,
+// the inherited jit_tlb survives, and every host_data in it names storage that belongs to some other
+// object now. Compiled code reads that table directly, without ever asking Memory anything.
+//
+// `keeper` takes the original pages by move first so every byte this touches is still live and the
+// store that gets through is observable rather than undefined -- an unordered_map move relocates the
+// map, not its nodes, so their addresses survive. Without it the same sequence is a plain
+// use-after-free on the assignment's own freed nodes.
+TEST(KuberaJit, AJitStoreCannotReachAMemoryItsOwnerWasCopiedFrom) {
+  constexpr std::uint64_t kDataBase = 0x2000;
+  constexpr std::uint64_t kDataPage = kDataBase / seven::Memory::kPageSize;
+  const std::vector<std::uint8_t> bytes = {0x48, 0x01, 0x43, 0x10};  // add [rbx+0x10], rax
+
+  seven::Memory guest{};
+  guest.map(kBase, 0x1000);
+  guest.map(kDataBase, 0x1000, seven::kMemoryPermissionReadWrite);
+  ASSERT_TRUE(guest.write(kBase, bytes.data(), bytes.size()));
+
+  seven_jit::JitExecutor jit;
+  const auto step_once = [&](seven::Memory& memory, std::uint64_t addend) {
+    seven::CpuState state = seed_state();
+    state.gpr[3] = kDataBase;
+    state.gpr[0] = addend;
+    (void)jit.run(state, memory, 1);
+  };
+  step_once(guest, 0x11);
+  step_once(guest, 0x11);
+  ASSERT_GT(guest.jit_fast_path_hits, 0u) << "the fast path never engaged, so nothing is proven";
+
+  const seven::Memory snapshot = guest;      // snapshot's cache tag is &guest
+  seven::Memory keeper = std::move(guest);   // keeper inherits the very PageEntry objects jit_tlb names
+  guest = snapshot;                          // fresh pages, and its own address handed back as the tag
+
+  const auto value_at = [](const seven::Memory& memory, std::size_t offset) {
+    std::uint64_t value = 0;
+    std::memcpy(&value, memory.page_data(kDataPage) + offset, sizeof(value));
+    return value;
+  };
+  const auto keeper_before = value_at(keeper, 0x10);
+  const auto guest_before = value_at(guest, 0x10);
+
+  step_once(guest, 0x11);
+
+  EXPECT_EQ(value_at(keeper, 0x10), keeper_before)
+      << "a compiled store aimed at one Memory landed in another one's page";
+  EXPECT_EQ(value_at(guest, 0x10), guest_before + 0x11) << "guest's own page never got the store";
+}
+
+// The same tag, reached without any assignment at all. Moving a Memory leaves the source's jit_tlb
+// and its cache tag exactly as they were while every page the table names becomes the destination's,
+// so the source keeps passing its own guard with a table describing somebody else's storage. The
+// moved-from object has no pages left, so every store below should fault; instead the warm slot
+// answers for a page that is not there.
+TEST(KuberaJit, AMovedFromMemoryDoesNotKeepAFastPathIntoItsDestination) {
+  const std::vector<std::uint8_t> bytes = {0x48, 0x01, 0x43, 0x10};  // add [rbx+0x10], rax
+  const auto instrs = decode_all(bytes);
+  std::vector<const iced_x86::Instruction*> instr_ptrs;
+  std::vector<std::uint64_t> dead_masks;
+  liveness_for(instrs, instr_ptrs, dead_masks);
+  seven_jit::BlockCompiler compiler;
+  const auto compiled = compiler.compile(instr_ptrs, dead_masks);
+  ASSERT_TRUE(compiled.has_value());
+  ASSERT_EQ(compiled->instructions_compiled(), 1u);
+
+  constexpr std::uint64_t kDataBase = 0x2000;
+  constexpr std::uint64_t kDataPage = kDataBase / seven::Memory::kPageSize;
+
+  seven::Memory source{};
+  source.map(kDataBase, 0x1000, seven::kMemoryPermissionReadWrite);
+  const auto store = [&](seven::Memory& memory, std::uint64_t addend) {
+    seven::CpuState state = seed_state();
+    state.gpr[3] = kDataBase;
+    state.gpr[0] = addend;
+    return compiled->run(state, memory);
+  };
+  store(source, 0x11);
+  store(source, 0x11);
+  ASSERT_GT(source.jit_fast_path_hits, 0u) << "the fast path never engaged, so nothing is proven";
+
+  seven::Memory moved_to = std::move(source);
+  std::uint64_t before = 0;
+  std::memcpy(&before, moved_to.page_data(kDataPage) + 0x10, sizeof(before));
+
+  const auto result = store(source, 0x11);
+  EXPECT_EQ(result.instructions_completed, 0u) << "a store into a Memory with no pages must fault";
+  std::uint64_t after = 0;
+  std::memcpy(&after, moved_to.page_data(kDataPage) + 0x10, sizeof(after));
+  EXPECT_EQ(after, before) << "a store against a moved-from Memory reached the object it was moved into";
+}

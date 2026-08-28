@@ -1,6 +1,9 @@
 #include <algorithm>
+#include <array>
 #include <cstdint>
+#include <functional>
 #include <cstring>
+#include <stdexcept>
 #include <type_traits>
 #include <vector>
 
@@ -1953,4 +1956,298 @@ TEST(KuberaJitExecutor, StackAndBranchFormsMatchTheInterpreterUnderHostileRspAnd
   }
   EXPECT_GT(compared, 500u);
   EXPECT_GT(blocks_run_total, 0u) << "the interpreter took every case -- this measured nothing";
+}
+
+// A compiled block carries no unwind info (jit_unwind.hpp's registration is off), so a C++
+// exception thrown by an embedder device callback used to propagate straight through the JIT frame
+// and desynchronise the OS unwinder, which reads a frame with no function-table entry as a leaf and
+// walks a return address that isn't there. The result was an unrecoverable process terminate the
+// embedder could not catch with try/catch or __except around run() -- proven with a standalone
+// probe that died with 0xE06D7363 (the C++ throw SEH code) before this fix. The trampolines catch
+// at the C ABI boundary now, so the exception only ever travels across ordinary C++ frames and
+// reaches the embedder exactly as raised.
+//
+// gtest cannot trap the pre-fix behaviour, since it terminates the whole test process rather than
+// failing an assertion; the A/B evidence for this one is the standalone probe.
+struct DeviceThrew : std::runtime_error {
+  DeviceThrew() : std::runtime_error("device model failure") {}
+};
+
+TEST(KuberaJitExecutor, AThrowingDeviceCallbackReachesTheEmbedderInsteadOfKillingTheProcess) {
+  constexpr std::uint64_t kMmio = 0x8000;
+  seven::Memory memory{};
+  memory.map(kBase, 0x1000);
+  // mov rcx, kMmio ; add qword ptr [rcx], rbx -- the store dispatches the device.
+  const std::vector<std::uint8_t> bytes = {
+      0x48, 0xC7, 0xC1, 0x00, 0x80, 0x00, 0x00,
+      0x48, 0x01, 0x19,
+  };
+  ASSERT_TRUE(memory.write(kBase, bytes.data(), bytes.size()));
+
+  int hits = 0;
+  const auto id = memory.map_mmio(
+      kMmio, 0x1000,
+      [](std::uint64_t, void* dst, std::size_t size) { std::memset(dst, 0, size); return true; },
+      [&](std::uint64_t, const void*, std::size_t) -> bool {
+        ++hits;
+        throw DeviceThrew{};
+      });
+  ASSERT_NE(id, 0u);
+
+  seven_jit::JitExecutor jit;
+  seven::CpuState state = seed_state();
+
+  EXPECT_THROW(
+      { (void)jit.run(state, memory, 8); },
+      DeviceThrew);
+  EXPECT_EQ(hits, 1) << "the device callback should have run exactly once";
+
+  // The parked-exception slot must be clear again, and the executor has to be reusable: a second
+  // ordinary run on a fresh Memory must behave like nothing happened.
+  seven::Memory clean{};
+  clean.map(kBase, 0x1000);
+  const std::vector<std::uint8_t> add = {0x48, 0x01, 0xD8};  // add rax, rbx
+  ASSERT_TRUE(clean.write(kBase, add.data(), add.size()));
+  seven::CpuState s2 = seed_state();
+  s2.gpr[0] = 7;
+  s2.gpr[3] = 0x1000;
+  const auto r2 = jit.run(s2, clean, 1);
+  EXPECT_EQ(r2.reason, seven::StopReason::execution_limit);
+  EXPECT_EQ(s2.gpr[0], 7u + 0x1000u) << "the executor still works after the unwind";
+}
+
+// Same guarantee for a read-side device: the callback on a load path can throw too.
+TEST(KuberaJitExecutor, AThrowingDeviceReadCallbackAlsoReachesTheEmbedder) {
+  constexpr std::uint64_t kMmio = 0x8000;
+  seven::Memory memory{};
+  memory.map(kBase, 0x1000);
+  // mov rcx, kMmio ; add rax, qword ptr [rcx] -- the load dispatches the device.
+  const std::vector<std::uint8_t> bytes = {
+      0x48, 0xC7, 0xC1, 0x00, 0x80, 0x00, 0x00,
+      0x48, 0x03, 0x01,
+  };
+  ASSERT_TRUE(memory.write(kBase, bytes.data(), bytes.size()));
+
+  const auto id = memory.map_mmio(
+      kMmio, 0x1000,
+      [](std::uint64_t, void*, std::size_t) -> bool { throw DeviceThrew{}; },
+      [](std::uint64_t, const void*, std::size_t) { return true; });
+  ASSERT_NE(id, 0u);
+
+  seven_jit::JitExecutor jit;
+  seven::CpuState state = seed_state();
+  EXPECT_THROW({ (void)jit.run(state, memory, 8); }, DeviceThrew);
+}
+
+// A compiled block is entered on one look at Memory and then runs up to 32 instructions without
+// looking again. An MMIO callback reached from inside it is host code, free to remap, reprotect,
+// install a hook or recycle the executor before the trampoline returns -- and everything the block
+// does after that point was decided before any of it happened. jit_bypass_eligible() is checked once
+// per dispatch-loop iteration, never mid-block; the only thing that closes the gap is the device-ran
+// bit the trampolines return, which has to make the block stop at the end of the instruction that
+// triggered it.
+//
+// Differential rather than absolute: the interpreter runs the same device callback at the same point
+// and has no block to be stale, so whatever it does is the answer.
+namespace {
+
+constexpr std::uint64_t kReentryData = 0x9000;
+constexpr std::uint64_t kReentryDevice = 0xA000;
+
+struct ReentryOutcome {
+  seven::StopReason reason = seven::StopReason::none;
+  std::uint64_t retired = 0;
+  std::uint64_t rip = 0;
+  std::uint64_t data = 0;
+  bool data_readable = false;
+  std::array<std::uint64_t, 16> gpr{};
+};
+
+// add rax, [rcx]  (rcx -> the device, so this dispatches)
+// add [rdx], rbx  (rdx -> the data page the callback below is about to interfere with)
+const std::vector<std::uint8_t> kReentryBytes = {0x48, 0x03, 0x01, 0x48, 0x01, 0x1A};
+
+template <typename Engine>
+ReentryOutcome run_reentry_case(Engine&& engine, const std::function<void(seven::Memory&)>& on_device) {
+  seven::Memory memory{};
+  memory.map(kBase, 0x1000);
+  memory.map(kReentryData, 0x1000, seven::kMemoryPermissionReadWrite);
+  EXPECT_TRUE(memory.write(kBase, kReentryBytes.data(), kReentryBytes.size()));
+  const std::uint64_t seed = 0x0000'0000'0000'1000ull;
+  EXPECT_TRUE(memory.write(kReentryData, &seed, sizeof(seed)));
+
+  const auto device = memory.map_mmio(
+      kReentryDevice, 0x1000,
+      [&](std::uint64_t, void* dst, std::size_t size) {
+        std::memset(dst, 0, size);
+        on_device(memory);
+        return true;
+      },
+      [](std::uint64_t, const void*, std::size_t) { return true; });
+  EXPECT_NE(device, 0u);
+
+  seven::CpuState state = seed_state();
+  state.gpr[1] = kReentryDevice;  // rcx
+  state.gpr[2] = kReentryData;    // rdx
+  state.gpr[3] = 7;               // rbx
+
+  ReentryOutcome out;
+  const auto result = engine(state, memory);
+  out.reason = result.reason;
+  out.retired = result.retired;
+  out.rip = state.rip;
+  for (std::size_t i = 0; i < out.gpr.size(); ++i) out.gpr[i] = state.gpr[i];
+  const auto* page = memory.page_data(kReentryData / seven::Memory::kPageSize);
+  out.data_readable = page != nullptr;
+  if (page != nullptr) std::memcpy(&out.data, page, sizeof(out.data));
+  return out;
+}
+
+void expect_same_outcome(const ReentryOutcome& jit, const ReentryOutcome& interp, const char* what) {
+  EXPECT_EQ(static_cast<int>(jit.reason), static_cast<int>(interp.reason)) << what;
+  EXPECT_EQ(jit.retired, interp.retired) << what;
+  EXPECT_EQ(jit.rip, interp.rip) << what;
+  EXPECT_EQ(jit.data_readable, interp.data_readable) << what;
+  EXPECT_EQ(jit.data, interp.data) << what;
+  for (std::size_t i = 0; i < jit.gpr.size(); ++i) {
+    EXPECT_EQ(jit.gpr[i], interp.gpr[i]) << what << " gpr[" << i << "]";
+  }
+}
+
+}  // namespace
+
+TEST(KuberaJitExecutor, ADeviceCallbackRemappingMidBlockCannotBeMissedByTheRestOfTheBlock) {
+  struct Case {
+    const char* name;
+    std::function<void(seven::Memory&)> on_device;
+  };
+  const std::vector<Case> cases = {
+      {"unmapping the page the next instruction stores to",
+       [](seven::Memory& memory) { memory.unmap(kReentryData, 0x1000); }},
+      {"revoking write permission on the page the next instruction stores to",
+       [](seven::Memory& memory) {
+         memory.reprotect(kReentryData, 0x1000, static_cast<seven::MemoryPermissionMask>(seven::MemoryPermission::read));
+       }},
+      {"installing a hook that vetoes the next instruction's store",
+       [](seven::Memory& memory) {
+         (void)memory.add_access_hook([](const seven::MemoryAccessEvent& event) {
+           return event.kind != seven::MemoryAccessKind::data_write;
+         });
+       }},
+      {"unmapping the code page the block is running out of",
+       [](seven::Memory& memory) { memory.unmap(kBase, 0x1000); }},
+      {"remapping the store target somewhere new",
+       [](seven::Memory& memory) {
+         memory.unmap(kReentryData, 0x1000);
+         memory.map(kReentryData, 0x1000, seven::kMemoryPermissionReadWrite);
+       }},
+  };
+
+  for (const auto& c : cases) {
+    seven_jit::JitExecutor jit;
+    const auto jit_out = run_reentry_case(
+        [&](seven::CpuState& state, seven::Memory& memory) { return jit.run(state, memory, 2); }, c.on_device);
+    EXPECT_GT(jit.blocks_run_count(), 0u) << c.name << ": the interpreter took it, nothing was proven";
+
+    seven::Executor interpreter;
+    const auto interp_out = run_reentry_case(
+        [&](seven::CpuState& state, seven::Memory& memory) { return interpreter.run(state, memory, 2); },
+        c.on_device);
+
+    expect_same_outcome(jit_out, interp_out, c.name);
+  }
+}
+
+// The same shape, with the callback reaching back into the executor itself rather than into Memory.
+// recycle() frees the executable memory the block making this call is going to return into, which is
+// why it defers while a run() frame is live; this drives that from the one place it actually
+// happens.
+TEST(KuberaJitExecutor, ADeviceCallbackRecyclingMidBlockDoesNotFreeTheRunningBlock) {
+  seven_jit::JitExecutor jit;
+  seven::Memory memory{};
+  memory.map(kBase, 0x1000);
+  memory.map(kReentryData, 0x1000, seven::kMemoryPermissionReadWrite);
+  ASSERT_TRUE(memory.write(kBase, kReentryBytes.data(), kReentryBytes.size()));
+  const std::uint64_t seed = 0x1000;
+  ASSERT_TRUE(memory.write(kReentryData, &seed, sizeof(seed)));
+
+  int recycles_asked = 0;
+  const auto device = memory.map_mmio(
+      kReentryDevice, 0x1000,
+      [&](std::uint64_t, void* dst, std::size_t size) {
+        std::memset(dst, 0, size);
+        ++recycles_asked;
+        jit.recycle();
+        return true;
+      },
+      [](std::uint64_t, const void*, std::size_t) { return true; });
+  ASSERT_NE(device, 0u);
+
+  for (int pass = 0; pass < 8; ++pass) {
+    seven::CpuState state = seed_state();
+    state.rip = kBase;
+    state.gpr[1] = kReentryDevice;
+    state.gpr[2] = kReentryData;
+    state.gpr[3] = 7;
+    const auto result = jit.run(state, memory, 2);
+    EXPECT_EQ(result.reason, seven::StopReason::execution_limit) << "pass " << pass;
+    EXPECT_EQ(state.rip, kBase + kReentryBytes.size()) << "pass " << pass;
+  }
+  EXPECT_GT(recycles_asked, 0) << "the device never ran, so no recycle was ever requested";
+  std::uint64_t data = 0;
+  ASSERT_TRUE(memory.read(kReentryData, &data, sizeof(data)));
+  EXPECT_EQ(data, seed + 8 * 7) << "every pass's store has to have landed";
+}
+
+// The page-level cases above all turn out to be caught by the slow path revalidating on its own --
+// verified by disabling the device-ran stop bit and watching four of the five still pass. What only
+// the stop bit can catch is the half of jit_bypass_eligible() that is not about Memory at all: a
+// callback that installs an executor hook changes nothing the trampoline would recheck, and the rest
+// of the block simply never asks again.
+TEST(KuberaJitExecutor, ADeviceCallbackInstallingAnExecutorHookMidBlockIsNotSkipped) {
+  const auto run_case = [](auto&& engine, seven::Executor& interpreter, std::vector<std::uint64_t>& seen) {
+    seven::Memory memory{};
+    memory.map(kBase, 0x1000);
+    memory.map(kReentryData, 0x1000, seven::kMemoryPermissionReadWrite);
+    EXPECT_TRUE(memory.write(kBase, kReentryBytes.data(), kReentryBytes.size()));
+    const std::uint64_t seed = 0x1000;
+    EXPECT_TRUE(memory.write(kReentryData, &seed, sizeof(seed)));
+
+    bool installed = false;
+    const auto device = memory.map_mmio(
+        kReentryDevice, 0x1000,
+        [&](std::uint64_t, void* dst, std::size_t size) {
+          std::memset(dst, 0, size);
+          if (!installed) {
+            installed = true;
+            (void)interpreter.add_execution_hook([&seen](std::uint64_t address) { seen.push_back(address); });
+          }
+          return true;
+        },
+        [](std::uint64_t, const void*, std::size_t) { return true; });
+    EXPECT_NE(device, 0u);
+
+    seven::CpuState state = seed_state();
+    state.gpr[1] = kReentryDevice;
+    state.gpr[2] = kReentryData;
+    state.gpr[3] = 7;
+    return engine(state, memory);
+  };
+
+  seven_jit::JitExecutor jit;
+  std::vector<std::uint64_t> jit_seen;
+  const auto jit_result = run_case(
+      [&](seven::CpuState& state, seven::Memory& memory) { return jit.run(state, memory, 2); },
+      jit.interpreter(), jit_seen);
+  EXPECT_GT(jit.blocks_run_count(), 0u) << "the interpreter took it, nothing was proven";
+
+  seven::Executor interpreter;
+  std::vector<std::uint64_t> interp_seen;
+  const auto interp_result = run_case(
+      [&](seven::CpuState& state, seven::Memory& memory) { return interpreter.run(state, memory, 2); },
+      interpreter, interp_seen);
+
+  EXPECT_EQ(static_cast<int>(jit_result.reason), static_cast<int>(interp_result.reason));
+  EXPECT_EQ(jit_seen, interp_seen)
+      << "a hook installed by a device callback mid-block never saw the rest of the block";
 }

@@ -49,6 +49,14 @@ namespace seven_jit {
 // completes. This is what lets a hot loop's back edge land back on an already-cached compiled
 // block on the very next cache lookup, staying in native code across iterations instead of
 // dropping to the interpreter for the branch every single pass.
+// THREADING: one JitExecutor, one thread at a time, and the same goes for the CpuState and Memory
+// handed to run(). Nothing here is synchronised and nothing checks -- run_depth_, recycle_pending_,
+// cache_ and the compiler are plain members, and Memory's own lookup caches are mutable and written
+// even on a const read. Two threads in run() on one executor is not a slow path, it is a torn
+// unordered_map and a recycle() whose "is a block executing?" guard fails open, freeing the
+// executable memory the other thread is running out of. Handing an executor between threads
+// sequentially is fine as long as the handoff itself is synchronised; there is deliberately no
+// owning-thread assertion, because that is a legitimate pattern.
 class JitExecutor {
  public:
   JitExecutor();
