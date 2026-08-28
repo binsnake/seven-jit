@@ -267,6 +267,43 @@ void emit_pop_mem(std::vector<std::uint8_t>& out, std::int8_t disp, MemForm form
   emit_mem_operand(out, 0, form, disp, scale_log2, 0);
 }
 
+// Register-operand forms BlockCompiler has no native codegen for, so it inlines each through the
+// callout bridge (seven_jit_callout -> the interpreter's own handler) instead. INC/DEC are FF /0 and
+// /1, NOT/NEG are F7 /2 and /3, TEST reg,reg is 85 /r. Every other form the generator emits is
+// codegen'd directly, so before these were added the callout path had no differential coverage at
+// all -- and it is exactly the path that has historically inlined instructions it should have
+// terminated the block on (IRET, string ops), so a compiled-vs-interpreter check over it is the one
+// worth having. All five are register-only, non-faulting, non-branching and interpreter-handled, so
+// they keep both the always-fully-compiles and the never-faults invariants the lanes below depend on.
+enum class CalloutOp { kInc, kDec, kNot, kNeg, kTest };
+constexpr int kCalloutOpCount = 5;
+
+void emit_callout_op(std::vector<std::uint8_t>& out, CalloutOp op, int width, int reg, int reg2) {
+  emit_rex_w(out, width);
+  switch (op) {
+    case CalloutOp::kInc:
+      out.push_back(0xFF);
+      out.push_back(modrm(3, 0, static_cast<std::uint8_t>(reg)));
+      break;
+    case CalloutOp::kDec:
+      out.push_back(0xFF);
+      out.push_back(modrm(3, 1, static_cast<std::uint8_t>(reg)));
+      break;
+    case CalloutOp::kNot:
+      out.push_back(0xF7);
+      out.push_back(modrm(3, 2, static_cast<std::uint8_t>(reg)));
+      break;
+    case CalloutOp::kNeg:
+      out.push_back(0xF7);
+      out.push_back(modrm(3, 3, static_cast<std::uint8_t>(reg)));
+      break;
+    case CalloutOp::kTest:
+      out.push_back(0x85);
+      out.push_back(modrm(3, static_cast<std::uint8_t>(reg2), static_cast<std::uint8_t>(reg)));
+      break;
+  }
+}
+
 // One random instruction from the pool BlockCompiler is expected to ALWAYS compile (natively or
 // via the callout bridge, never a decline) -- see the category list in BlockCompiler's class doc
 // comment. Memory-operand shifts/rotates are deliberately excluded: they're the one category still
@@ -274,9 +311,10 @@ void emit_pop_mem(std::vector<std::uint8_t>& out, std::int8_t disp, MemForm form
 // would violate the always-fully-compiles invariant these tests rely on rather than exercise a real
 // gap.
 void emit_random_instruction(std::vector<std::uint8_t>& out, Rng& rng) {
-  std::uniform_int_distribution<int> category(0, 13);
+  std::uniform_int_distribution<int> category(0, 14);
   std::uniform_int_distribution<int> op_dist(0, kAluOpCount - 1);
   std::uniform_int_distribution<int> shift_op_dist(0, kShiftOpCount - 1);
+  std::uniform_int_distribution<int> callout_op_dist(0, kCalloutOpCount - 1);
   std::uniform_int_distribution<std::int32_t> imm32_dist(INT32_MIN, INT32_MAX);
   std::uniform_int_distribution<int> imm8_dist(-128, 127);
   std::uniform_int_distribution<int> disp_dist(0, 127);
@@ -304,8 +342,9 @@ void emit_random_instruction(std::vector<std::uint8_t>& out, Rng& rng) {
     case 10: emit_push_imm32(out, imm32_dist(rng)); break;
     case 11: emit_push_mem(out, static_cast<std::int8_t>(disp_dist(rng)), form, scale); break;
     case 12: emit_pop_mem(out, static_cast<std::int8_t>(disp_dist(rng)), form, scale); break;
-    case 13:
-    default: emit_pop_reg(out, pick_reg(rng)); break;
+    case 13: emit_pop_reg(out, pick_reg(rng)); break;
+    case 14:
+    default: emit_callout_op(out, static_cast<CalloutOp>(callout_op_dist(rng)), width, pick_reg(rng), pick_reg(rng)); break;
   }
 }
 
@@ -1064,5 +1103,36 @@ TEST(KuberaJitFuzz, EveryAddressingFormTheGeneratorEmitsIsCompiledNatively) {
     ASSERT_TRUE(block.has_value()) << "form " << f << " produced no block";
     EXPECT_EQ(block->instructions_compiled(), 1u) << "form " << f << " was declined, so the chains "
                                                     "above are comparing the interpreter to itself";
+  }
+}
+
+// The mirror of the check above for the callout-bridged forms: each of INC/DEC/NOT/NEG/TEST reg has
+// to compile to a full one-instruction block. BlockCompiler has no native codegen for any of them,
+// so a block that compiles is a block that inlined the callout -- which is the whole reason they are
+// in the generator. If a later change adds native codegen for one, this still passes but the callout
+// path quietly loses its only randomized coverage; this lane at least keeps the "does not decline"
+// half honest, the same way the native lane above does.
+TEST(KuberaJitFuzz, EveryCalloutFormTheGeneratorEmitsCompilesThroughTheBridge) {
+  for (int o = 0; o < kCalloutOpCount; ++o) {
+    const auto op = static_cast<CalloutOp>(o);
+    for (const int width : {4, 8}) {
+      std::vector<std::uint8_t> bytes;
+      emit_callout_op(bytes, op, width, kGprPool[0], kGprPool[1]);
+
+      iced_x86::Decoder decoder(64, std::span<const std::uint8_t>(bytes.data(), bytes.size()), kBase,
+                                iced_x86::DecoderOptions::NO_INVALID_CHECK);
+      const auto decoded = decoder.decode();
+      ASSERT_TRUE(decoded.has_value()) << "callout op " << o << " width " << width << " did not decode";
+      ASSERT_EQ(decoded->length(), bytes.size())
+          << "callout op " << o << " width " << width << " decoded a different length";
+
+      const std::vector<const iced_x86::Instruction*> instrs = {&*decoded};
+      seven_jit::BlockCompiler compiler{};
+      const auto block = compiler.compile(instrs, std::vector<std::uint64_t>(1, 0));
+      ASSERT_TRUE(block.has_value()) << "callout op " << o << " width " << width << " produced no block";
+      EXPECT_EQ(block->instructions_compiled(), 1u)
+          << "callout op " << o << " width " << width << " was declined, so the chains above never "
+             "exercise the callout bridge";
+    }
   }
 }
