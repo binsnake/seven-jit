@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <cstdint>
 #include <cstring>
 #include <type_traits>
@@ -1630,4 +1631,326 @@ TEST(KuberaJitExecutor, ASingleInstructionBudgetStillEntersACompiledBlock) {
     EXPECT_GT(jit_executor.blocks_run_count(), 0u)
         << c.name << ": a one-instruction budget ran no compiled code, so nothing here tested the JIT";
   }
+}
+
+// A device model re-entering the guest is the one way run() nests, and the interpreter's new
+// kMaxStepDepth is what stops that recursion from eating the host stack. The JIT has to be the
+// layer that hits the cap gracefully: every nested run() is forced onto interpreter_.step(), so the
+// cap fires there, and the JIT's own rip/retired bookkeeping must survive it.
+TEST(KuberaJitExecutor, AnUnboundedDeviceReentryStopsAtTheStepDepthCap) {
+  constexpr std::uint64_t kMmio = 0x8000;
+  seven::Memory memory{};
+  memory.map(kBase, 0x1000);
+  // mov rcx, kMmio ; mov qword ptr [rcx], rbx -- the store is what dispatches the device.
+  const std::vector<std::uint8_t> bytes = {
+      0x48, 0xC7, 0xC1, 0x00, 0x80, 0x00, 0x00,  // mov rcx, 0x8000
+      0x48, 0x01, 0x19,                          // add qword ptr [rcx], rbx
+  };
+  ASSERT_TRUE(memory.write(kBase, bytes.data(), bytes.size()));
+
+  seven_jit::JitExecutor jit;
+  std::size_t depth = 0;
+  std::size_t max_depth = 0;
+  seven::CpuState nested_template = seed_state();
+
+  const auto id = memory.map_mmio(
+      kMmio, 0x1000,
+      [](std::uint64_t, void* dst, std::size_t size) {
+        std::memset(dst, 0, size);
+        return true;
+      },
+      [&](std::uint64_t, const void*, std::size_t) {
+        ++depth;
+        max_depth = std::max(max_depth, depth);
+        // Unbounded on its own: every nested guest instruction stores to this same device.
+        seven::CpuState nested = nested_template;
+        nested.rip = kBase;
+        (void)jit.run(nested, memory, 8);
+        --depth;
+        return true;
+      });
+  ASSERT_NE(id, 0u);
+
+  seven::CpuState state = seed_state();
+  const auto result = jit.run(state, memory, 2);
+
+  EXPECT_GT(max_depth, 1u) << "the device never actually re-entered, so nothing was measured";
+  EXPECT_LT(max_depth, seven::Executor::kMaxStepDepth + 4)
+      << "re-entry recursed past what kMaxStepDepth is supposed to bound";
+  EXPECT_EQ(result.reason, seven::StopReason::execution_limit);
+  EXPECT_EQ(state.rip, kBase + bytes.size())
+      << "hitting the cap several frames down must not desynchronise the outer frame's rip";
+  EXPECT_EQ(result.retired, 2u);
+}
+
+// The compiled fast path reads Memory::jit_tlb directly, and a copied Memory carries that table
+// across holding raw host pointers into the SOURCE object's pages. Memory closes that by dropping
+// both caches the first time lookup_page() notices cache_owner_ has changed -- which only helps the
+// JIT because every path into a compiled block goes through page_code_epoch() first. That coupling
+// lives in a comment; this pins it.
+TEST(KuberaJitExecutor, AFastPathStoreNeverReachesTheMemoryItWasCopiedFrom) {
+  constexpr std::uint64_t kData = 0x9000;
+  const std::vector<std::uint8_t> bytes = {0x48, 0x01, 0x19};  // add qword ptr [rcx], rbx
+
+  seven::Memory original{};
+  original.map(kBase, 0x1000);
+  original.map(kData, 0x1000);
+  ASSERT_TRUE(original.write(kBase, bytes.data(), bytes.size()));
+
+  const auto run_once = [&](seven::Memory& memory, seven_jit::JitExecutor& jit) {
+    seven::CpuState state = seed_state();
+    state.gpr[1] = kData;  // rcx
+    state.gpr[3] = 1;      // rbx
+    const auto result = jit.run(state, memory, 1);
+    EXPECT_EQ(result.reason, seven::StopReason::execution_limit);
+    EXPECT_GT(jit.blocks_run_count(), 0u) << "the interpreter took it -- the fast path never ran";
+  };
+
+  seven_jit::JitExecutor warm_jit;
+  for (int i = 0; i < 4; ++i) run_once(original, warm_jit);
+  EXPECT_GT(original.jit_fast_path_hits, 0u) << "the jit_tlb never warmed, so the copy proves nothing";
+
+  std::uint64_t original_before = 0;
+  ASSERT_TRUE(original.read(kData, &original_before, sizeof(original_before)));
+
+  seven::Memory copy = original;
+  seven_jit::JitExecutor copy_jit;
+  for (int i = 0; i < 4; ++i) run_once(copy, copy_jit);
+
+  std::uint64_t original_after = 0;
+  ASSERT_TRUE(original.read(kData, &original_after, sizeof(original_after)));
+  std::uint64_t copy_after = 0;
+  ASSERT_TRUE(copy.read(kData, &copy_after, sizeof(copy_after)));
+
+  EXPECT_EQ(original_after, original_before)
+      << "a compiled store against the copy wrote through a stale jit_tlb pointer into the original";
+  EXPECT_EQ(copy_after, original_before + 4) << "the copy's own pages did not get the stores";
+}
+
+// The compiled fast path does its own bounds and permission checks against Memory::jit_tlb instead
+// of calling Memory::read/write, so it is a second, independent implementation of the rule that
+// decides whether a guest address may be touched at all. This sweeps a memory operand across a page
+// boundary under every permission combination, with the tlb both cold and warm, and requires the
+// compiled path to agree with the interpreter on the resulting state, the resulting memory, and the
+// fault itself. A fast path that is more permissive than Memory::has_permission, or that computes a
+// host pointer for an access it should have refused, shows up here as a divergence.
+TEST(KuberaJitExecutor, MemoryOperandsAgreeWithTheInterpreterAcrossPagesAndPermissions) {
+  constexpr std::uint64_t kP0 = 0x40000;
+  constexpr std::uint64_t kP1 = 0x41000;
+  const std::array<seven::MemoryPermissionMask, 5> perms = {
+      seven::kMemoryPermissionAll,
+      seven::kMemoryPermissionReadWrite,
+      static_cast<seven::MemoryPermissionMask>(seven::MemoryPermission::read),
+      static_cast<seven::MemoryPermissionMask>(seven::MemoryPermission::write),
+      static_cast<seven::MemoryPermissionMask>(seven::MemoryPermission::execute),
+  };
+  const std::vector<std::pair<const char*, std::vector<std::uint8_t>>> forms = {
+      {"add [rcx], rbx", {0x48, 0x01, 0x19}},
+      {"add rbx, [rcx]", {0x48, 0x03, 0x19}},
+      {"add dword [rcx], ebx", {0x01, 0x19}},
+      {"add ebx, dword [rcx]", {0x03, 0x19}},
+      {"push qword [rcx]", {0xFF, 0x31}},
+      {"pop qword [rcx]", {0x8F, 0x01}},
+      {"add [rcx+rdx*2+8], rbx", {0x48, 0x01, 0x5C, 0x51, 0x08}},
+  };
+  const std::array<std::int64_t, 10> offsets = {0, 8, 0xFF0, 0xFF4, 0xFF8, 0xFFA, 0xFFC, 0xFFF, 0x1000, 0x1008};
+
+  std::uint64_t total_fast_hits = 0;
+  std::size_t compared = 0;
+  for (const auto& [name, bytes] : forms) {
+    for (const auto p0 : perms) {
+      for (const auto p1 : perms) {
+        for (const bool map_p1 : {true, false}) {
+          for (const auto offset : offsets) {
+            const auto build = [&](seven::Memory& memory) {
+              memory.map(kBase, 0x1000);
+              memory.map(kP0, 0x1000, p0);
+              if (map_p1) memory.map(kP1, 0x1000, p1);
+              ASSERT_TRUE(memory.write(kBase, bytes.data(), bytes.size()));
+              std::array<std::uint8_t, 0x1000> fill{};
+              for (std::size_t i = 0; i < fill.size(); ++i) fill[i] = static_cast<std::uint8_t>(i);
+              ASSERT_TRUE(memory.write_unchecked(kP0, fill.data(), fill.size()));
+              if (map_p1) ASSERT_TRUE(memory.write_unchecked(kP1, fill.data(), fill.size()));
+            };
+            const auto make_state = [&] {
+              seven::CpuState state = seed_state();
+              state.rip = kBase;
+              state.gpr[1] = static_cast<std::uint64_t>(static_cast<std::int64_t>(kP0) + offset);  // rcx
+              state.gpr[2] = 0;                                                                    // rdx
+              state.gpr[3] = 0x0102'0304'0506'0708ull;                                              // rbx
+              return state;
+            };
+
+            seven::Memory jit_memory{};
+            build(jit_memory);
+            if (::testing::Test::HasFatalFailure()) return;
+            seven_jit::JitExecutor jit;
+            seven::CpuState jit_state{};
+            seven::ExecutionResult jit_result{};
+            for (int pass = 0; pass < 2; ++pass) {  // second pass runs with the jit_tlb warm
+              jit_state = make_state();
+              jit_result = jit.run(jit_state, jit_memory, 1);
+            }
+            total_fast_hits += jit_memory.jit_fast_path_hits;
+
+            seven::Memory interp_memory{};
+            build(interp_memory);
+            if (::testing::Test::HasFatalFailure()) return;
+            seven::Executor interpreter{};
+            seven::CpuState interp_state{};
+            seven::ExecutionResult interp_result{};
+            for (int pass = 0; pass < 2; ++pass) {
+              interp_state = make_state();
+              interp_result = interpreter.run(interp_state, interp_memory, 1);
+            }
+
+            std::string where = std::string(name) + " p0=" + std::to_string(p0) + " p1=" +
+                                std::to_string(map_p1 ? p1 : 0xFF) + " off=" + std::to_string(offset);
+            ASSERT_EQ(static_cast<int>(jit_result.reason), static_cast<int>(interp_result.reason)) << where;
+            EXPECT_EQ(jit_result.retired, interp_result.retired) << where;
+            EXPECT_EQ(jit_state.rip, interp_state.rip) << where;
+            EXPECT_EQ(jit_result.exception.has_value(), interp_result.exception.has_value()) << where;
+            if (jit_result.exception.has_value() && interp_result.exception.has_value()) {
+              EXPECT_EQ(jit_result.exception->address, interp_result.exception->address) << where;
+            }
+            for (std::size_t i = 0; i < 16; ++i) EXPECT_EQ(jit_state.gpr[i], interp_state.gpr[i]) << where << " gpr" << i;
+            EXPECT_EQ(jit_state.rflags & kAluStatusFlagsMask, interp_state.rflags & kAluStatusFlagsMask) << where;
+
+            std::array<std::uint8_t, 0x1000> jit_page{};
+            std::array<std::uint8_t, 0x1000> interp_page{};
+            for (const auto page : {kP0, kP1}) {
+              if (page == kP1 && !map_p1) continue;
+              ASSERT_TRUE(jit_memory.read_unchecked(page, jit_page.data(), jit_page.size()));
+              ASSERT_TRUE(interp_memory.read_unchecked(page, interp_page.data(), interp_page.size()));
+              EXPECT_EQ(std::memcmp(jit_page.data(), interp_page.data(), jit_page.size()), 0)
+                  << where << " page 0x" << std::hex << page;
+            }
+            ++compared;
+            if (::testing::Test::HasFailure()) return;
+          }
+        }
+      }
+    }
+  }
+  EXPECT_GT(compared, 1000u);
+  EXPECT_GT(total_fast_hits, 0u) << "the jit_tlb fast path never fired -- this measured only the trampoline";
+}
+
+// Stack and branch codegen is where a guest-controlled value most directly becomes a next-rip or a
+// host-visible address, and where the compiled ordering (read target, check canonical, push, commit
+// rsp) is hand-matched to the interpreter's helpers rather than derived. This drives every stack and
+// branch form the compiler claims against random rsp values -- inside the stack, on a page edge,
+// unmapped, non-canonical, zero -- and random branch targets, and requires the compiled path to
+// land on the same registers, the same rsp, the same next rip, the same fault, and the same stack
+// bytes as the interpreter.
+TEST(KuberaJitExecutor, StackAndBranchFormsMatchTheInterpreterUnderHostileRspAndTargets) {
+  constexpr std::uint64_t kStackLo = 0x50000;
+  constexpr std::uint64_t kData = 0x60000;
+  const std::vector<std::pair<const char*, std::vector<std::uint8_t>>> forms = {
+      {"push rax", {0x50}},
+      {"pop rax", {0x58}},
+      {"push rsp", {0x54}},
+      {"pop rsp", {0x5C}},
+      {"push imm32", {0x68, 0x78, 0x56, 0x34, 0x12}},
+      {"push qword [rcx]", {0xFF, 0x31}},
+      {"pop qword [rcx]", {0x8F, 0x01}},
+      {"pop qword [rsp+8]", {0x8F, 0x44, 0x24, 0x08}},
+      {"push qword [rsp]", {0xFF, 0x34, 0x24}},
+      {"call rel32", {0xE8, 0x00, 0x01, 0x00, 0x00}},
+      {"ret", {0xC3}},
+      {"ret 0x10", {0xC2, 0x10, 0x00}},
+      {"jmp rax", {0xFF, 0xE0}},
+      {"call rax", {0xFF, 0xD0}},
+      {"jmp qword [rcx]", {0xFF, 0x21}},
+      {"call qword [rcx]", {0xFF, 0x11}},
+      {"jmp qword [rsp]", {0xFF, 0x24, 0x24}},
+      {"call qword [rsp]", {0xFF, 0x14, 0x24}},
+      {"loop $-2", {0xE2, 0xFE}},
+      {"jrcxz $-2", {0xE3, 0xFE}},
+      {"je $+4", {0x74, 0x02}},
+  };
+  const std::array<std::uint64_t, 8> rsps = {
+      kStackLo + 0x800, kStackLo, kStackLo + 0x1000, kStackLo + 0x1FF8,
+      kStackLo + 0x2000, 0, 0x0000'8000'0000'0000ull, ~std::uint64_t{0} - 3,
+  };
+  const std::array<std::uint64_t, 5> targets = {
+      kBase + 4, 0, 0x0000'8000'0000'0000ull, ~std::uint64_t{0}, 0x0000'7FFF'FFFF'FFFFull,
+  };
+
+  std::size_t compared = 0;
+  std::size_t blocks_run_total = 0;
+  for (const auto& [name, bytes] : forms) {
+    for (const auto rsp : rsps) {
+      for (const auto target : targets) {
+        for (const auto stack_perm : {seven::kMemoryPermissionReadWrite,
+                                      static_cast<seven::MemoryPermissionMask>(seven::MemoryPermission::read)}) {
+          const auto build = [&](seven::Memory& memory) {
+            memory.map(kBase, 0x1000);
+            memory.map(kStackLo, 0x2000, stack_perm);
+            memory.map(kData, 0x1000);
+            ASSERT_TRUE(memory.write(kBase, bytes.data(), bytes.size()));
+            std::array<std::uint8_t, 0x2000> fill{};
+            for (std::size_t i = 0; i < fill.size(); ++i) fill[i] = static_cast<std::uint8_t>(i * 7);
+            ASSERT_TRUE(memory.write_unchecked(kStackLo, fill.data(), fill.size()));
+            ASSERT_TRUE(memory.write_unchecked(kData, &target, sizeof(target)));
+          };
+          const auto make_state = [&] {
+            seven::CpuState state = seed_state();
+            state.rip = kBase;
+            state.gpr[0] = target;  // rax, the register-indirect branch target
+            state.gpr[1] = kData;   // rcx, the memory-operand address
+            state.gpr[4] = rsp;
+            return state;
+          };
+
+          seven::Memory jit_memory{};
+          build(jit_memory);
+          if (::testing::Test::HasFatalFailure()) return;
+          seven_jit::JitExecutor jit;
+          seven::CpuState jit_state{};
+          seven::ExecutionResult jit_result{};
+          for (int pass = 0; pass < 2; ++pass) {
+            jit_state = make_state();
+            jit_result = jit.run(jit_state, jit_memory, 1);
+          }
+          blocks_run_total += jit.blocks_run_count();
+
+          seven::Memory interp_memory{};
+          build(interp_memory);
+          if (::testing::Test::HasFatalFailure()) return;
+          seven::Executor interpreter{};
+          seven::CpuState interp_state{};
+          seven::ExecutionResult interp_result{};
+          for (int pass = 0; pass < 2; ++pass) {
+            interp_state = make_state();
+            interp_result = interpreter.run(interp_state, interp_memory, 1);
+          }
+
+          const std::string where = std::string(name) + " rsp=" + std::to_string(rsp) + " target=" +
+                                    std::to_string(target) + " perm=" + std::to_string(stack_perm);
+          ASSERT_EQ(static_cast<int>(jit_result.reason), static_cast<int>(interp_result.reason)) << where;
+          EXPECT_EQ(jit_result.retired, interp_result.retired) << where;
+          EXPECT_EQ(jit_state.rip, interp_state.rip) << where;
+          EXPECT_EQ(jit_result.exception.has_value(), interp_result.exception.has_value()) << where;
+          if (jit_result.exception.has_value() && interp_result.exception.has_value()) {
+            EXPECT_EQ(jit_result.exception->address, interp_result.exception->address) << where;
+            EXPECT_EQ(static_cast<int>(jit_result.exception->reason),
+                      static_cast<int>(interp_result.exception->reason)) << where;
+          }
+          for (std::size_t i = 0; i < 16; ++i) EXPECT_EQ(jit_state.gpr[i], interp_state.gpr[i]) << where << " gpr" << i;
+          EXPECT_EQ(jit_state.rflags & kAluStatusFlagsMask, interp_state.rflags & kAluStatusFlagsMask) << where;
+
+          std::array<std::uint8_t, 0x2000> jit_stack{};
+          std::array<std::uint8_t, 0x2000> interp_stack{};
+          ASSERT_TRUE(jit_memory.read_unchecked(kStackLo, jit_stack.data(), jit_stack.size()));
+          ASSERT_TRUE(interp_memory.read_unchecked(kStackLo, interp_stack.data(), interp_stack.size()));
+          EXPECT_EQ(std::memcmp(jit_stack.data(), interp_stack.data(), jit_stack.size()), 0) << where << " stack";
+          ++compared;
+          if (::testing::Test::HasFailure()) return;
+        }
+      }
+    }
+  }
+  EXPECT_GT(compared, 500u);
+  EXPECT_GT(blocks_run_total, 0u) << "the interpreter took every case -- this measured nothing";
 }

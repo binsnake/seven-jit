@@ -1,5 +1,7 @@
 #include <array>
 #include <cstdint>
+#include <random>
+#include <string>
 #include <span>
 #include <vector>
 
@@ -10,6 +12,7 @@
 #include <iced_x86/decoder.hpp>
 
 #include "seven/flag_liveness.hpp"
+#include "seven/float80.hpp"
 #include "seven/handler_helpers.hpp"
 #include "seven_jit/block_compiler.hpp"
 #include "seven_jit/jit_executor.hpp"
@@ -4154,4 +4157,255 @@ TEST(KuberaJit, AStoreOntoItsOwnPageStopsTheBlockAtAHighGuestAddress) {
       << "a store onto the block's own executable page has to stop the block";
   EXPECT_EQ(result.instructions_completed, 1u)
       << "the instruction the store rewrote ran from the bytes it was compiled from";
+}
+
+// ---------------------------------------------------------------------------------------------
+// Re-derives, by actually compiling, which instructions the callout bridge will inline today.
+// classify_callout's gates are spread across four different predicates in three repositories
+// (iced's flow_control stub, Executor::is_trap_instruction, seven::can_fault, and this compiler's
+// own redirects_control_flow), and every one of them has been wrong at least once. Reading them is
+// not the same as asking the compiler.
+namespace {
+
+struct BridgeProbe {
+  std::size_t decoded = 0;
+  std::size_t compiled = 0;
+};
+
+// [add rax,rbx] SUSPECT [add rcx,rdx]. compiled == 1 means the suspect was refused and the block
+// stopped in front of it; 2 means it was claimed as a block-terminating branch; 3 means it was
+// inlined and compilation carried on past it.
+BridgeProbe probe_bridge(const std::vector<std::uint8_t>& suspect) {
+  std::vector<std::uint8_t> bytes = {0x48, 0x01, 0xD8};
+  bytes.insert(bytes.end(), suspect.begin(), suspect.end());
+  bytes.insert(bytes.end(), {0x48, 0x01, 0xD1});
+
+  const auto instrs = decode_all(bytes);
+  BridgeProbe probe;
+  probe.decoded = instrs.size();
+  if (instrs.empty()) return probe;
+
+  std::vector<const iced_x86::Instruction*> ptrs;
+  std::vector<std::uint64_t> masks;
+  liveness_for(instrs, ptrs, masks);
+  seven_jit::BlockCompiler compiler;
+  const auto compiled = compiler.compile(ptrs, masks);
+  probe.compiled = compiled.has_value() ? compiled->instructions_compiled() : 0;
+  return probe;
+}
+
+}  // namespace
+
+// Every instruction whose handler writes ctx.state.rip, enumerated from seven_core rather than
+// guessed: the Jcc/JMP/CALL/RET families (claimed by classify_branch or refused by iced's
+// flow_control), the LOOP/JECXZ family, IRET, the fast-syscall pair, and everything that reaches
+// dispatch_interrupt. A handler that redirects rip and still reports success makes the compiled
+// block carry on executing at an address the guest chose -- the shape already found once for IRET.
+TEST(KuberaJit, NothingThatRewritesRipIsInlinedIntoABlock) {
+  struct Case {
+    const char* name;
+    std::vector<std::uint8_t> bytes;
+    std::size_t expected;  // 1 = refused, 2 = claimed as this block's terminating branch
+  };
+  const std::vector<Case> cases = {
+      {"iretd", {0xCF}, 1},
+      {"iretq", {0x48, 0xCF}, 1},
+      {"iretw", {0x66, 0xCF}, 1},
+      {"sysenter", {0x0F, 0x34}, 1},
+      {"sysexitd", {0x0F, 0x35}, 1},
+      {"sysexitq", {0x48, 0x0F, 0x35}, 1},
+      {"sysretd", {0x0F, 0x07}, 1},
+      {"sysretq", {0x48, 0x0F, 0x07}, 1},
+      {"syscall", {0x0F, 0x05}, 1},
+      {"int3", {0xCC}, 1},
+      {"int1", {0xF1}, 1},
+      {"int 0x80", {0xCD, 0x80}, 1},
+      {"retf", {0xCB}, 1},
+      {"retfq", {0x48, 0xCB}, 1},
+      {"retf imm16", {0xCA, 0x08, 0x00}, 1},
+      {"jmp far [rax]", {0xFF, 0x28}, 1},
+      {"call far [rax]", {0xFF, 0x18}, 1},
+      {"popfq", {0x9D}, 1},
+      {"pushfq", {0x9C}, 1},
+      {"hlt", {0xF4}, 1},
+      {"ud2", {0x0F, 0x0B}, 1},
+      {"xsetbv", {0x0F, 0x01, 0xD1}, 1},
+      {"wrmsr", {0x0F, 0x30}, 1},
+      {"rdmsr", {0x0F, 0x32}, 1},
+      {"swapgs", {0x0F, 0x01, 0xF8}, 1},
+      {"cli", {0xFA}, 1},
+      {"sti", {0xFB}, 1},
+      {"mov cr0, rax", {0x0F, 0x22, 0xC0}, 1},
+      {"rep movsb", {0xF3, 0xA4}, 1},
+      {"rep stosq", {0xF3, 0x48, 0xAB}, 1},
+      {"ret", {0xC3}, 2},
+      {"ret imm16", {0xC2, 0x08, 0x00}, 2},
+      {"loop", {0xE2, 0xFE}, 2},
+      {"loope", {0xE1, 0xFE}, 2},
+      {"jrcxz", {0xE3, 0xFE}, 2},
+      {"jecxz (67 prefix)", {0x67, 0xE3, 0xFE}, 2},
+      {"jmp rax", {0xFF, 0xE0}, 2},
+      {"call rax", {0xFF, 0xD0}, 2},
+      {"jne $-2", {0x75, 0xFE}, 2},
+  };
+
+  for (const auto& c : cases) {
+    const auto probe = probe_bridge(c.bytes);
+    EXPECT_EQ(probe.decoded, 3u) << c.name << ": the probe span itself did not decode as expected";
+    EXPECT_EQ(probe.compiled, c.expected)
+        << c.name << " compiled " << probe.compiled << " instructions, expected " << c.expected;
+  }
+}
+
+// The other half of the same question: the bridge really does inline things, so the test above is
+// measuring a gate rather than a compiler that refuses everything. x87 register forms are the ones
+// that matter here -- they carry no memory operand, so can_fault() is false and they reach
+// Executor::dispatch_handler straight from compiled code.
+TEST(KuberaJit, X87RegisterFormsDoReachTheCalloutBridge) {
+  const std::vector<std::pair<const char*, std::vector<std::uint8_t>>> inlined = {
+      {"fadd st0, st1", {0xD8, 0xC1}},
+      {"fmul st0, st1", {0xD8, 0xC9}},
+      {"fxch st1", {0xD9, 0xC9}},
+      {"fld1", {0xD9, 0xE8}},
+      {"fsqrt", {0xD9, 0xFA}},
+      {"fabs", {0xD9, 0xE1}},
+      {"fchs", {0xD9, 0xE0}},
+      {"fprem", {0xD9, 0xF8}},
+      {"fpatan", {0xD9, 0xF3}},
+      {"fsin", {0xD9, 0xFE}},
+      {"nop", {0x90}},
+  };
+  for (const auto& [name, bytes] : inlined) {
+    const auto probe = probe_bridge(bytes);
+    EXPECT_EQ(probe.decoded, 3u) << name;
+    EXPECT_EQ(probe.compiled, 3u) << name << " was not inlined -- the gate test above proves nothing";
+  }
+}
+
+// ---------------------------------------------------------------------------------------------
+// x87 register forms are the largest block of newly-reachable callout-bridge traffic, and their
+// handlers now save and restore two softfloat globals around every operation. Host state that
+// survives a guest instruction is the bug class that produced the DF/popfq leak, so this runs the
+// same random x87 chains through JitExecutor and the plain interpreter and compares the whole
+// architectural x87 file, not just the registers an ALU test would look at -- plus the two globals
+// themselves, which no state comparison would ever notice.
+TEST(KuberaJit, X87ChainsThroughTheBridgeMatchTheInterpreter) {
+  constexpr std::uint64_t kX87Base = 0x1000;
+  std::mt19937_64 rng(0xF00D'1234'5678'9ABCull);
+
+  std::size_t blocks_run_total = 0;
+  for (int trial = 0; trial < 4000; ++trial) {
+    std::vector<std::uint8_t> bytes;
+    // Seed the stack so the chain is not just a wall of underflows: fld1 / fldz / fldpi.
+    const std::array<std::array<std::uint8_t, 2>, 3> seeds = {{{0xD9, 0xE8}, {0xD9, 0xEE}, {0xD9, 0xEB}}};
+    const auto seed_count = 1 + (rng() % 4);
+    for (std::size_t i = 0; i < seed_count; ++i) {
+      const auto& s = seeds[rng() % seeds.size()];
+      bytes.push_back(s[0]);
+      bytes.push_back(s[1]);
+    }
+    const auto op_count = 1 + (rng() % 5);
+    for (std::size_t i = 0; i < op_count; ++i) {
+      bytes.push_back(static_cast<std::uint8_t>(0xD8 + (rng() % 8)));
+      bytes.push_back(static_cast<std::uint8_t>(0xC0 + (rng() % 0x40)));
+      if ((rng() % 3) == 0) {  // an ALU op in the mix, so the block is not purely callouts
+        bytes.push_back(0x48);
+        bytes.push_back(0x01);
+        bytes.push_back(0xD8);
+      }
+    }
+
+    const auto instrs = decode_all(bytes);
+    ASSERT_FALSE(instrs.empty()) << "trial " << trial;
+    const auto budget = instrs.size();
+
+    const std::uint16_t control_word =
+        static_cast<std::uint16_t>(0x0300u | (rng() & 0x0C00u) | (rng() & 0x003Fu));
+
+    const auto make_state = [&] {
+      seven::CpuState state = seed_state();
+      state.rip = kX87Base;
+      state.set_x87_control_word(control_word);
+      return state;
+    };
+
+    seven::Memory jit_memory{};
+    jit_memory.map(kX87Base, 0x1000);
+    ASSERT_TRUE(jit_memory.write(kX87Base, bytes.data(), bytes.size()));
+    seven::CpuState jit_state = make_state();
+    seven_jit::JitExecutor jit_executor;
+
+    softfloat_roundingMode = softfloat_round_near_even;
+    softfloat_exceptionFlags = 0;
+    const auto jit_result = jit_executor.run(jit_state, jit_memory, budget);
+    const auto jit_rounding_after = softfloat_roundingMode;
+    const auto jit_flags_after = softfloat_exceptionFlags;
+    blocks_run_total += jit_executor.blocks_run_count();
+
+    seven::Memory interp_memory{};
+    interp_memory.map(kX87Base, 0x1000);
+    ASSERT_TRUE(interp_memory.write(kX87Base, bytes.data(), bytes.size()));
+    seven::CpuState interp_state = make_state();
+    seven::Executor interpreter{};
+    softfloat_roundingMode = softfloat_round_near_even;
+    softfloat_exceptionFlags = 0;
+    const auto interp_result = interpreter.run(interp_state, interp_memory, budget);
+    const auto interp_rounding_after = softfloat_roundingMode;
+    const auto interp_flags_after = softfloat_exceptionFlags;
+
+    std::string hex;
+    for (const auto b : bytes) {
+      char buf[4];
+      std::snprintf(buf, sizeof(buf), "%02X ", b);
+      hex += buf;
+    }
+    const std::string where = "trial " + std::to_string(trial) + " bytes: " + hex;
+
+    EXPECT_EQ(jit_rounding_after, interp_rounding_after)
+        << where << ": the compiled path left the host softfloat rounding mode somewhere the "
+                    "interpreter did not";
+    EXPECT_EQ(jit_flags_after, interp_flags_after)
+        << where << ": the compiled path left the host softfloat exception flags somewhere the "
+                    "interpreter did not";
+    ASSERT_EQ(static_cast<int>(jit_result.reason), static_cast<int>(interp_result.reason)) << where;
+    EXPECT_EQ(jit_result.retired, interp_result.retired) << where;
+    EXPECT_EQ(jit_state.rip, interp_state.rip) << where;
+    EXPECT_EQ(jit_state.get_x87_top(), interp_state.get_x87_top()) << where;
+    EXPECT_EQ(jit_state.get_x87_status_word(), interp_state.get_x87_status_word()) << where;
+    EXPECT_EQ(jit_state.get_x87_control_word(), interp_state.get_x87_control_word()) << where;
+    for (std::size_t i = 0; i < 8; ++i) {
+      EXPECT_EQ(jit_state.x87_stack[i].val.signif, interp_state.x87_stack[i].val.signif) << where << " st" << i;
+      EXPECT_EQ(jit_state.x87_stack[i].val.signExp, interp_state.x87_stack[i].val.signExp) << where << " st" << i;
+      EXPECT_EQ(jit_state.x87_tags[i], interp_state.x87_tags[i]) << where << " tag" << i;
+      EXPECT_EQ(jit_state.gpr[i], interp_state.gpr[i]) << where << " gpr" << i;
+    }
+    EXPECT_EQ(jit_state.rflags & kAluStatusFlagsMask, interp_state.rflags & kAluStatusFlagsMask) << where;
+    if (::testing::Test::HasFailure()) break;
+  }
+  EXPECT_GT(blocks_run_total, 0u) << "no compiled block was ever entered -- this measured nothing";
+}
+
+// The decoder now produces LES, LDS and BOUND where it used to report a decode error, and BOUND
+// dispatches #BR through the guest stack. The expectation is that this is invisible to a long-mode
+// compiler, which is worth confirming rather than assuming: 0xC4/0xC5/0x62 are the VEX and EVEX
+// prefixes at bitness 64, so the three opcodes have no long-mode encoding at all, and everything
+// they could decode to instead either declines or carries a memory operand that can_fault() already
+// keeps off the callout bridge. compile_at refusing every mode but long64 is the second layer, and
+// is covered separately by the compat32 tests in kubera_jit_executor_tests.cpp.
+TEST(KuberaJit, BoundLesAndLdsHaveNoLongModeEncodingToReach) {
+  const std::vector<std::vector<std::uint8_t>> leads = {
+      {0x62, 0x00, 0x00, 0x00}, {0x62, 0x01, 0x02, 0x03}, {0xC4, 0x00, 0x00, 0x00},
+      {0xC4, 0x01, 0x02, 0x03}, {0xC5, 0x00, 0x00, 0x00}, {0xC5, 0x01, 0x02, 0x03},
+  };
+  for (const auto& bytes : leads) {
+    const auto instrs = decode_all(bytes);
+    for (const auto& instr : instrs) {
+      EXPECT_NE(instr.code(), iced_x86::Code::BOUND_R16_M1616);
+      EXPECT_NE(instr.code(), iced_x86::Code::BOUND_R32_M3232);
+      EXPECT_NE(instr.code(), iced_x86::Code::LES_R16_M1616);
+      EXPECT_NE(instr.code(), iced_x86::Code::LES_R32_M1632);
+      EXPECT_NE(instr.code(), iced_x86::Code::LDS_R16_M1616);
+      EXPECT_NE(instr.code(), iced_x86::Code::LDS_R32_M1632);
+    }
+  }
 }

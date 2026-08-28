@@ -147,6 +147,27 @@ std::optional<CompiledBlock> BlockCompiler::compile(std::span<const iced_x86::In
   constexpr std::int32_t kMustStopOffset = 48;
   constexpr std::int32_t kFrameSize = 56;
 
+  // The alignment argument above is the one that already cost a fuzzer run to find, and nothing but
+  // that comment was holding it. Entry rsp is 8 mod 16 and the four pushes move it by a multiple of
+  // 16, so only a frame size that is itself 8 mod 16 puts rsp back on a boundary for the calls this
+  // function makes. The rest pin the frame layout the emitted displacements assume: the first 32
+  // bytes belong to the callee as shadow space, the scratch slot has to hold a whole marshalled
+  // value without running into the target slot, and both the target slot and the must-stop byte
+  // have to stay inside the frame. jit_unwind.hpp's UNWIND_INFO blob also encodes kFrameSize by
+  // hand (UWOP_ALLOC_SMALL info=6 -> 56); changing it here means changing that too.
+  static_assert(kFrameSize % 16 == 8, "a frame this size leaves rsp misaligned at every call site");
+  static_assert(kScratchSlotOffset >= 32, "the low 32 bytes are the callee's shadow space");
+  static_assert(kScratchSlotOffset + kScratchSlotBytes <= kTargetSlotOffset,
+                "the marshalling slot runs into the indirect-call target slot");
+  static_assert(kTargetSlotOffset + 8 <= kMustStopOffset, "the target slot runs into the stop flag");
+  static_assert(kMustStopOffset < kFrameSize, "the stop flag is written outside the frame");
+
+  // Two bit positions this file emits as bare literals rather than as expressions over seven's own
+  // constants: `bt reg, 0` seeds native CF for ADC/SBB/RCL/RCR from guest CF, and `shl reg, 11`
+  // puts a software-computed OF back where the merge below expects it.
+  static_assert(seven::kFlagCF == 1ull, "bt reg, 0 no longer reads guest CF");
+  static_assert(seven::kFlagOF == (1ull << 11), "shl reg, 11 no longer lands on guest OF");
+
   a.push(asmjit::x86::rbx);
   a.push(asmjit::x86::rsi);
   a.push(asmjit::x86::rdi);
@@ -213,6 +234,16 @@ std::optional<CompiledBlock> BlockCompiler::compile(std::span<const iced_x86::In
   constexpr std::uint64_t kJitTlbMask = seven::Memory::kJitTlbSize - 1;
   constexpr std::uint8_t kWritePermBit = static_cast<std::uint8_t>(seven::MemoryPermission::write);
   constexpr std::uint8_t kExecutePermBit = static_cast<std::uint8_t>(seven::MemoryPermission::execute);
+  // The fast path below folds the page size into two literals -- `and rax, 0xFFF` for the in-page
+  // offset and `shr rdx, 12` for the page index -- and those two are the entire reason a guest
+  // address cannot reach past the 4096-byte array host_data names. They agree with kPageSize today
+  // by coincidence, not by construction, so a page size change would silently turn the fast path
+  // into an out-of-page host access rather than failing to build. The tlb index is likewise a mask
+  // rather than a modulo, which only indexes in range while the size is a power of two.
+  static_assert(seven::Memory::kPageSize == 0x1000,
+                "the fast path's 0xFFF offset mask and shr 12 page index are written for 4KB pages");
+  static_assert((seven::Memory::kJitTlbSize & (seven::Memory::kJitTlbSize - 1)) == 0,
+                "the jit_tlb index is masked, so the table size has to be a power of two");
 
   // Calls seven_jit_mem_read/write(memory_reg, mem_addr, &scratch_slot, width) on a miss. On
   // failure (AL==0), records `fault_index` and mem_addr as this call's return value /
@@ -989,6 +1020,16 @@ std::optional<CompiledBlock> BlockCompiler::compile(std::span<const iced_x86::In
           constexpr std::uint32_t kBranchReadableFlags =
               0x001u /*CF*/ | 0x002u /*reserved, always 1*/ | 0x004u /*PF*/ | 0x010u /*AF*/ |
               0x040u /*ZF*/ | 0x080u /*SF*/ | 0x800u /*OF*/;
+          // Written as literals because they are EFLAGS bit positions, not seven's own encoding --
+          // but the two do coincide, and this mask is the only thing keeping guest TF, DF and AC out
+          // of the host's real EFLAGS. If seven ever moved a flag, the literals would keep the wrong
+          // bits and let through the ones this excludes.
+          static_assert(kBranchReadableFlags ==
+                            (0x002u | seven::kFlagCF | seven::kFlagPF | seven::kFlagAF |
+                             seven::kFlagZF | seven::kFlagSF | seven::kFlagOF),
+                        "the popfq mask no longer names exactly the flags a Jcc reads");
+          static_assert((kBranchReadableFlags & 0x400u) == 0, "DF must never reach the host's EFLAGS");
+          static_assert((kBranchReadableFlags & 0x100u) == 0, "TF must never reach the host's EFLAGS");
           a.mov(scratch_rflags, asmjit::x86::qword_ptr(state, rflags_off));
           a.and_(scratch_rflags, asmjit::imm(kBranchReadableFlags));
           a.push(scratch_rflags);
