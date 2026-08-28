@@ -2039,6 +2039,68 @@ TEST(KuberaJitExecutor, AThrowingDeviceReadCallbackAlsoReachesTheEmbedder) {
   EXPECT_THROW({ (void)jit.run(state, memory, 8); }, DeviceThrew);
 }
 
+// Catching the exception is only half of it: the CpuState the embedder catches it with has to make
+// sense. run() rethrows before either of the places it advances state.rip, so a block that already
+// committed instructions ahead of the throwing access came back with rip still at the block start
+// while the registers reflected work past it. An embedder that handles the device error and resumes
+// -- which the test above explicitly says the executor supports -- then re-runs those instructions,
+// so a register gets its effect twice and any earlier device store is re-issued. The interpreter
+// running the same two instructions is the oracle for where rip belongs.
+TEST(KuberaJitExecutor, AThrowingDeviceLeavesRipWhereTheInterpreterLeavesIt) {
+  constexpr std::uint64_t kMmio = 0x8000;
+  // add rax, rbx ; add qword ptr [rcx], rdx -- rcx is seeded to the device below rather than loaded
+  // by a mov, so both instructions land in ONE compiled block and the throwing store is not the
+  // block's first instruction. That is the whole point: instruction 0 has already committed when
+  // the throw happens, so rip owes an advance that the rethrow path has to have made.
+  const std::vector<std::uint8_t> bytes = {
+      0x48, 0x01, 0xD8,
+      0x48, 0x01, 0x11,
+  };
+
+  const auto run_one = [&](bool use_jit) {
+    seven::Memory memory{};
+    memory.map(kBase, 0x1000);
+    EXPECT_TRUE(memory.write(kBase, bytes.data(), bytes.size()));
+    const auto id = memory.map_mmio(
+        kMmio, 0x1000,
+        [](std::uint64_t, void* dst, std::size_t size) { std::memset(dst, 0, size); return true; },
+        [](std::uint64_t, const void*, std::size_t) -> bool { throw DeviceThrew{}; });
+    EXPECT_NE(id, 0u);
+    seven::CpuState state = seed_state();
+    state.gpr[1] = kMmio;  // rcx
+    state.gpr[0] = 7;      // rax
+    state.gpr[3] = 11;     // rbx
+    if (use_jit) {
+      seven_jit::JitExecutor jit;
+      try {
+        (void)jit.run(state, memory, 8);
+      } catch (const DeviceThrew&) {
+      }
+      // Without this the whole comparison is vacuous: if the block never compiled, the run fell
+      // through to the same interpreter the other side uses and the two agree for free.
+      EXPECT_GT(jit.blocks_run_count(), 0u)
+          << "no compiled block ran, so this test is not comparing the compiled path against "
+             "anything";
+    } else {
+      seven::Executor interpreter;
+      try {
+        (void)interpreter.run(state, memory, 8);
+      } catch (const DeviceThrew&) {
+      }
+    }
+    return state;
+  };
+
+  const auto jit_state = run_one(true);
+  const auto interp_state = run_one(false);
+
+  EXPECT_EQ(jit_state.gpr[0], interp_state.gpr[0])
+      << "the first add committed on both sides, so rax has to agree";
+  EXPECT_EQ(jit_state.rip, interp_state.rip)
+      << "the compiled block committed the mov but reported rip at the block start, so an embedder "
+         "that resumes after handling the device error executes the mov a second time";
+}
+
 // A compiled block is entered on one look at Memory and then runs up to 32 instructions without
 // looking again. An MMIO callback reached from inside it is host code, free to remap, reprotect,
 // install a hook or recycle the executor before the trampoline returns -- and everything the block

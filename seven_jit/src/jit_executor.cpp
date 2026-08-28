@@ -378,6 +378,15 @@ seven::ExecutionResult JitExecutor::run(seven::CpuState& state, seven::Memory& m
     if (auto& pending = detail::pending_host_exception()) {
       auto to_rethrow = pending;
       pending = nullptr;
+      // A parked exception is fault-shaped: the trampoline reported failure, so the block stopped
+      // at that access with everything before it committed, exactly as a memory fault would. rip
+      // therefore owes the same advance the fault path below makes, and both of run()'s other
+      // rip writes sit past this rethrow. Without this the embedder catches with rip still at the
+      // block start while the registers are already past it, so handling the device error and
+      // resuming re-executes every instruction the block had already retired.
+      std::uint64_t completed_bytes = 0;
+      for (std::size_t i = 0; i < run_result.instructions_completed; ++i) completed_bytes += entry.instr_lengths[i];
+      state.rip = rip + completed_bytes;
       std::rethrow_exception(to_rethrow);
     }
     retired += run_result.instructions_completed;
