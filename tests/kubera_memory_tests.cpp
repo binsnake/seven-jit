@@ -9,7 +9,40 @@
 #include <gtest/gtest.h>
 
 #include "seven/executor.hpp"
+#include "seven/guarded_allocator.hpp"
 #include "seven/memory.hpp"
+
+#if defined(_MSC_VER)
+#include <excpt.h>
+
+namespace {
+
+constexpr unsigned kAccessViolation = 0xC0000005u;
+
+// __try/__except cannot share a frame with anything that unwinds, so the probes are their own
+// functions. The volatile pointer keeps the access from being optimized away.
+bool reading_faults(const volatile std::byte* p) {
+  __try {
+    (void)*p;
+    return false;
+  } __except (GetExceptionCode() == kAccessViolation ? EXCEPTION_EXECUTE_HANDLER
+                                                     : EXCEPTION_CONTINUE_SEARCH) {
+    return true;
+  }
+}
+
+bool writing_faults(volatile std::byte* p) {
+  __try {
+    *p = std::byte{0xCC};
+    return false;
+  } __except (GetExceptionCode() == kAccessViolation ? EXCEPTION_EXECUTE_HANDLER
+                                                     : EXCEPTION_CONTINUE_SEARCH) {
+    return true;
+  }
+}
+
+}  // namespace
+#endif
 
 // Regression test for a real integer-overflow bug in Memory::find_mmio_region: address + size can
 // wrap past the top of the 64-bit address space for a guest-chosen address near ~0ull, and the
@@ -1359,3 +1392,59 @@ TEST(KuberaMemory, ReentrantStepCostsABoundedNumberOfStackBytesPerLevel) {
       << seven::Executor::kMaxStepStackBytes << " and a per-level cost of " << worst_level
       << " bytes, so the descent is not being bounded by the byte budget any more.";
 }
+
+#if defined(_MSC_VER)
+// The guarded build's whole claim is that an access one byte past a guest page stops in hardware.
+// Nothing else in the suite can check that: every other test goes through Memory's own bounds
+// checks, and the accesses this is meant to catch are the ones that skip those -- the JIT's fast
+// path stores through the raw pointer page_data() hands out, from code it emitted itself, which no
+// sanitizer and no bounds check ever sees.
+//
+// So this test takes that exact pointer and walks off the end of it. It has to fail in the default
+// build for the guarded build's pass to mean anything, which is why the two halves assert opposite
+// things rather than the disabled half quietly passing.
+TEST(KuberaMemory, GuardedBuildFaultsOnAnAccessOneBytePastAGuestPage) {
+  if (!seven::kGuardedPagesEnabled) {
+    GTEST_SKIP() << "built without SEVEN_GUARDED_PAGES, so there is no guard page to hit";
+  }
+
+  seven::Memory memory;
+  memory.map(0x4000, seven::Memory::kPageSize);
+
+  auto* page = memory.page_data(0x4000 / seven::Memory::kPageSize);
+  ASSERT_NE(page, nullptr);
+
+  // The last byte the guest owns has to stay readable and writable, or the guard is simply sitting
+  // in the wrong place and the test would pass for the wrong reason.
+  EXPECT_FALSE(reading_faults(page + seven::Memory::kPageSize - 1));
+  EXPECT_FALSE(writing_faults(page + seven::Memory::kPageSize - 1));
+
+  EXPECT_TRUE(reading_faults(page + seven::Memory::kPageSize))
+      << "a read one byte past the page did not fault, so the page bytes are not ending against "
+         "the guard page";
+  EXPECT_TRUE(writing_faults(page + seven::Memory::kPageSize))
+      << "a write one byte past the page did not fault, so an emitted store that overruns a page "
+         "would still be landing in live heap memory";
+}
+
+// A one-byte overrun is the friendly case. The failure this is really aimed at is an access whose
+// width disagrees with the bounds check that let it through, which lands several bytes over.
+TEST(KuberaMemory, GuardedBuildFaultsOnAWideAccessStraddlingTheEndOfAGuestPage) {
+  if (!seven::kGuardedPagesEnabled) {
+    GTEST_SKIP() << "built without SEVEN_GUARDED_PAGES, so there is no guard page to hit";
+  }
+
+  seven::Memory memory;
+  memory.map(0x8000, seven::Memory::kPageSize);
+
+  auto* page = memory.page_data(0x8000 / seven::Memory::kPageSize);
+  ASSERT_NE(page, nullptr);
+
+  // Eight bytes starting four from the end: the first four are the guest's, the rest are not.
+  for (std::size_t i = 0; i < 8; ++i) {
+    const bool past_the_end = (seven::Memory::kPageSize - 4 + i) >= seven::Memory::kPageSize;
+    EXPECT_EQ(writing_faults(page + seven::Memory::kPageSize - 4 + i), past_the_end)
+        << "byte " << i << " of a straddling 8-byte store behaved unexpectedly";
+  }
+}
+#endif

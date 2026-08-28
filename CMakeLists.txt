@@ -9,6 +9,11 @@ set(CMAKE_MSVC_DEBUG_INFORMATION_FORMAT Embedded)
 
 option(SEVEN_ENABLE_LTO "Enable link time optimization" ON)
 option(SEVEN_ENABLE_WARNINGS_AS_ERRORS "Treat warnings as errors for new targets" OFF)
+# Places every guest page's bytes against an unmapped guard page, so an access running off the end
+# of a page faults in hardware instead of silently hitting the next allocation -- including one made
+# by JIT-emitted code, which no sanitizer instruments. Costs a page of address space per mapped
+# guest page; meant for tests and fuzzing rather than production.
+option(SEVEN_GUARDED_PAGES "Guard-page the guest page allocations (Windows only)" OFF)
 set(SEVEN_SIMD_PROFILE "AVX512" CACHE STRING "SIMD profile: AVX512, AVX2, or AVX")
 set_property(CACHE SEVEN_SIMD_PROFILE PROPERTY STRINGS AVX512 AVX2 AVX)
 
@@ -194,6 +199,10 @@ target_compile_definitions(seven_core PUBLIC
   SEVEN_MAX_VECTOR_BYTES=${SEVEN_MAX_VECTOR_BYTES}
   SOFTFLOAT_FAST_INT64
 )
+if(SEVEN_GUARDED_PAGES)
+  # PUBLIC because it changes the type of Memory::pages_, so every consumer has to agree on it.
+  target_compile_definitions(seven_core PUBLIC SEVEN_GUARDED_PAGES)
+endif()
 if(MSVC)
   target_compile_options(seven_core PRIVATE /WX-)
 endif()
