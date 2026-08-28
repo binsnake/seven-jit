@@ -766,6 +766,91 @@ TEST(KuberaJitFuzz, RandomChainsFaultAtTheSamePlaceAsTheInterpreter) {
   EXPECT_GT(refused, 0) << "no generated chain was ever refused, so this lane tested nothing new";
 }
 
+// The lane above refuses stores on a mapped-but-read-only page, which exercises the permission gate.
+// It never generates an address OUTSIDE the mapped region, so the OTHER half of the bounds check --
+// an operand landing on an unmapped page, or a wide access straddling the mapped boundary into one --
+// went unrandomized for data operands (only hostile-rsp hand-tests reached it, and only on the
+// stack). Those hit different fast-path gates than a permission refusal: the jit_tlb slot-mismatch
+// for an unmapped page and the single-page range check for a straddle, both routing to the slow path.
+// Here rbp sits 0x40 bytes short of the data page's end, so a [rbp+disp] operand with a large enough
+// displacement, or a wide access crossing the boundary, reaches the unmapped page past the data
+// region. In-bounds operands still succeed, so it is a mix -- and the compiled block is obligated to
+// fault on exactly the accesses the interpreter refuses, never one instruction later (which would
+// mean it read or wrote memory the guest was never entitled to) and never one earlier.
+TEST(KuberaJitFuzz, RandomChainsFaultTogetherWhenOperandsRunOutOfBounds) {
+  Rng rng(kDefaultSeed ^ 0x00B0'0B00ull);
+  std::uniform_int_distribution<int> length_dist(kMinChainLength, kMaxChainLength);
+
+  const auto seed = [] {
+    auto s = fuzz_seed_state();
+    s.gpr[5] = kDataBase + 0x0FC0;  // rbp, near the data-page boundary
+    return s;
+  };
+  const auto map_regions = [](seven::Memory& memory) {
+    memory.map(kBase, 0x1000);
+    memory.map(kDataBase, 0x1000, seven::kMemoryPermissionReadWrite);
+    memory.map(kStackMid - 0x1000, 0x2000, seven::kMemoryPermissionReadWrite);
+  };
+
+  int faulted = 0;
+  for (int trial = 0; trial < kTrials; ++trial) {
+    const int length = length_dist(rng);
+    const auto bytes = generate_chain_bytes(rng, length);
+    const auto instrs = decode_all(bytes);
+    ASSERT_EQ(instrs.size(), static_cast<std::size_t>(length));
+
+    std::vector<const iced_x86::Instruction*> instr_ptrs;
+    std::vector<std::uint64_t> dead_masks;
+    liveness_for(instrs, instr_ptrs, dead_masks);
+
+    seven_jit::BlockCompiler compiler;
+    const auto compiled = compiler.compile(instr_ptrs, dead_masks);
+    ASSERT_TRUE(compiled.has_value()) << "trial " << trial << " declined: " << hex_dump(bytes);
+    ASSERT_EQ(compiled->instructions_compiled(), instrs.size());
+
+    seven::CpuState jit_state = seed();
+    seven::Memory jit_memory{};
+    map_regions(jit_memory);
+    const auto jit_result = compiled->run(jit_state, jit_memory);
+
+    seven::CpuState interp_state = seed();
+    seven::Memory interp_memory{};
+    map_regions(interp_memory);
+    ASSERT_TRUE(interp_memory.write(kBase, bytes.data(), bytes.size()));
+    seven::Executor executor{};
+    const auto interp_result = executor.run(interp_state, interp_memory, instrs.size());
+
+    const bool interp_faulted = interp_result.reason != seven::StopReason::execution_limit;
+    if (interp_faulted) ++faulted;
+
+    ASSERT_EQ(jit_result.fault_address.has_value(), interp_faulted)
+        << "trial " << trial << " one engine faulted and the other did not: " << hex_dump(bytes);
+    ASSERT_EQ(jit_result.instructions_completed, interp_result.retired)
+        << "trial " << trial << " engines stopped at different instructions: " << hex_dump(bytes);
+
+    for (std::size_t i = 0; i < 16; ++i) {
+      EXPECT_EQ(jit_state.gpr[i], interp_state.gpr[i])
+          << "trial " << trial << " gpr[" << i << "], bytes: " << hex_dump(bytes);
+    }
+    EXPECT_EQ(jit_state.rflags & kAluStatusFlagsMask, interp_state.rflags & kAluStatusFlagsMask)
+        << "trial " << trial << " rflags, bytes: " << hex_dump(bytes);
+
+    std::array<std::uint8_t, 0x1000> jit_data{};
+    std::array<std::uint8_t, 0x1000> interp_data{};
+    ASSERT_TRUE(jit_memory.read(kDataBase, jit_data.data(), jit_data.size()));
+    ASSERT_TRUE(interp_memory.read(kDataBase, interp_data.data(), interp_data.size()));
+    EXPECT_EQ(jit_data, interp_data) << "trial " << trial << " data page differs: " << hex_dump(bytes);
+
+    std::array<std::uint8_t, 0x2000> jit_stack{};
+    std::array<std::uint8_t, 0x2000> interp_stack{};
+    ASSERT_TRUE(jit_memory.read(kStackMid - 0x1000, jit_stack.data(), jit_stack.size()));
+    ASSERT_TRUE(interp_memory.read(kStackMid - 0x1000, interp_stack.data(), interp_stack.size()));
+    EXPECT_EQ(jit_stack, interp_stack) << "trial " << trial << " stack: " << hex_dump(bytes);
+  }
+
+  EXPECT_GT(faulted, 0) << "no chain ever ran out of bounds, so the bounds-check fault path went untested";
+}
+
 // The lane above drives BlockCompiler directly, which leaves rip alone -- JitExecutor is what
 // advances it, by summing the lengths of however many instructions actually retired. On the fault
 // path that sum is the only thing deciding which guest bytes run next, and until now it was covered
