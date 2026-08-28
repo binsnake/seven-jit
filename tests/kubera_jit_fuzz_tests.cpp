@@ -244,6 +244,19 @@ void emit_shift_reg_cl(std::vector<std::uint8_t>& out, ShiftOp op, int width, in
   out.push_back(modrm(3, shift_digit(op), static_cast<std::uint8_t>(dst)));
 }
 
+// A memory-operand shift (C1 /digit against [mem], imm8). BlockCompiler handles shifts on a register
+// operand only, so it DECLINES this form -- which is exactly why it is here. It is the one thing the
+// generator can emit that ends a compiled block early and hands the rest to JitExecutor's interpreter
+// fallback, the boundary the always-compile lanes never reach. It reads and writes the data page like
+// any other memory operand, so both engines running the same handler for it must leave the page equal.
+void emit_shift_mem_imm8(std::vector<std::uint8_t>& out, ShiftOp op, int width, std::int8_t disp,
+                         std::uint8_t count, MemForm form, std::uint8_t scale_log2) {
+  emit_rex_w(out, width);
+  out.push_back(0xC1);
+  emit_mem_operand(out, shift_digit(op), form, disp, scale_log2, 1);
+  out.push_back(count);
+}
+
 void emit_push_reg(std::vector<std::uint8_t>& out, int reg) {
   out.push_back(static_cast<std::uint8_t>(0x50 + reg));
 }
@@ -371,6 +384,33 @@ void emit_random_instruction(std::vector<std::uint8_t>& out, Rng& rng) {
 std::vector<std::uint8_t> generate_chain_bytes(Rng& rng, int length) {
   std::vector<std::uint8_t> bytes;
   for (int i = 0; i < length; ++i) emit_random_instruction(bytes, rng);
+  return bytes;
+}
+
+// Same as generate_chain_bytes but splices one BlockCompiler-declined memory-operand shift in at a
+// random position, so the chain is guaranteed to make JitExecutor end a block early and resume after
+// an interpreter step. emit_random_instruction never produces a declined form on its own, so this
+// injected one is the only decline in the chain.
+std::vector<std::uint8_t> generate_chain_with_a_decline(Rng& rng, int length) {
+  std::uniform_int_distribution<int> shift_op_dist(0, kShiftOpCount - 1);
+  std::uniform_int_distribution<int> count_dist(0, 63);
+  std::uniform_int_distribution<int> disp_dist(0, 127);
+  std::uniform_int_distribution<int> form_dist(0, kMemFormCount - 1);
+  std::uniform_int_distribution<int> scale_dist(0, 3);
+  std::uniform_int_distribution<int> pos_dist(0, length);
+
+  const int insert_at = pos_dist(rng);
+  std::vector<std::uint8_t> bytes;
+  const auto splice = [&] {
+    emit_shift_mem_imm8(bytes, static_cast<ShiftOp>(shift_op_dist(rng)), pick_width(rng),
+                        static_cast<std::int8_t>(disp_dist(rng)), static_cast<std::uint8_t>(count_dist(rng)),
+                        static_cast<MemForm>(form_dist(rng)), static_cast<std::uint8_t>(scale_dist(rng)));
+  };
+  for (int i = 0; i < length; ++i) {
+    if (i == insert_at) splice();
+    emit_random_instruction(bytes, rng);
+  }
+  if (insert_at == length) splice();
   return bytes;
 }
 
@@ -789,6 +829,95 @@ TEST(KuberaJitFuzz, JitExecutorAndInterpreterAgreeAcrossRefusedStores) {
   }
 
   EXPECT_GT(refused, 0) << "no chain was ever refused, so the fault path went untested";
+}
+
+// Guards the premise of the lane below: BlockCompiler must decline the memory-operand shift, or the
+// fallback path never gets exercised. [native add][declined mem-shift] has to compile to exactly one
+// instruction -- the add -- with the block ending at the shift.
+TEST(KuberaJitFuzz, AMemoryOperandShiftIsDeclinedSoTheFallbackLaneHasSomethingToTest) {
+  std::vector<std::uint8_t> bytes;
+  emit_alu_reg_reg(bytes, AluOp::kAdd, 8, kGprPool[0], kGprPool[1]);
+  emit_shift_mem_imm8(bytes, ShiftOp::kShl, 8, 0x10, 3, MemForm::kBaseDisp, 0);
+
+  const auto instrs = decode_all(bytes);
+  ASSERT_EQ(instrs.size(), 2u);
+  std::vector<const iced_x86::Instruction*> instr_ptrs;
+  std::vector<std::uint64_t> dead_masks;
+  liveness_for(instrs, instr_ptrs, dead_masks);
+
+  seven_jit::BlockCompiler compiler{};
+  const auto block = compiler.compile(instr_ptrs, dead_masks);
+  ASSERT_TRUE(block.has_value());
+  EXPECT_EQ(block->instructions_compiled(), 1u)
+      << "the memory-operand shift compiled instead of being declined, so the fallback lane below "
+         "tests nothing new";
+}
+
+// Every lane so far generates only forms BlockCompiler fully compiles, so JitExecutor's interpreter
+// fallback -- end the block early on a declined instruction, run that one through the interpreter,
+// resume compiling after it -- had no randomized coverage. That boundary is where state has to be
+// handed off intact in both directions: the compiled prefix's register/flag/memory writes have to be
+// visible to the interpreter step, and the interpreter step's writes have to be visible to the
+// resumed block. generate_chain_with_a_decline splices exactly one declined memory-operand shift into
+// each chain to force it, and the data page is writable here (unlike the refused-stores lane) so the
+// declined instruction genuinely runs and its memory effect is part of what gets compared.
+TEST(KuberaJitFuzz, JitExecutorAgreesWithInterpreterAcrossADeclinedInstruction) {
+  Rng rng(kDefaultSeed ^ 0xDEC1'11E5ull);
+  std::uniform_int_distribution<int> length_dist(kMinChainLength, kMaxChainLength);
+
+  const auto map_regions = [](seven::Memory& memory, const std::vector<std::uint8_t>& bytes) {
+    memory.map(kBase, 0x1000);
+    if (!memory.write(kBase, bytes.data(), bytes.size())) return false;
+    memory.map(kDataBase, 0x1000, seven::kMemoryPermissionReadWrite);
+    memory.map(kStackMid - 0x1000, 0x2000, seven::kMemoryPermissionReadWrite);
+    return true;
+  };
+
+  for (int trial = 0; trial < kTrials; ++trial) {
+    const int length = length_dist(rng);
+    const auto bytes = generate_chain_with_a_decline(rng, length);
+    const auto instrs = decode_all(bytes);
+    ASSERT_EQ(instrs.size(), static_cast<std::size_t>(length) + 1)
+        << "trial " << trial << " decoded to an unexpected count: " << hex_dump(bytes);
+
+    seven::Memory jit_memory{};
+    ASSERT_TRUE(map_regions(jit_memory, bytes));
+    seven::CpuState jit_state = fuzz_seed_state();
+    seven_jit::JitExecutor jit_executor;
+    const auto jit_result = jit_executor.run(jit_state, jit_memory, instrs.size());
+
+    seven::Memory interp_memory{};
+    ASSERT_TRUE(map_regions(interp_memory, bytes));
+    seven::CpuState interp_state = fuzz_seed_state();
+    seven::Executor interpreter{};
+    const auto interp_result = interpreter.run(interp_state, interp_memory, instrs.size());
+
+    ASSERT_EQ(static_cast<int>(jit_result.reason), static_cast<int>(interp_result.reason))
+        << "trial " << trial << " stop reasons differ: " << hex_dump(bytes);
+    ASSERT_EQ(jit_result.retired, interp_result.retired)
+        << "trial " << trial << " retired counts differ: " << hex_dump(bytes);
+    EXPECT_EQ(jit_state.rip, interp_state.rip)
+        << "trial " << trial << " rip differs after the fallback: " << hex_dump(bytes);
+
+    for (std::size_t i = 0; i < 16; ++i) {
+      EXPECT_EQ(jit_state.gpr[i], interp_state.gpr[i])
+          << "trial " << trial << " gpr[" << i << "]: " << hex_dump(bytes);
+    }
+    EXPECT_EQ(jit_state.rflags & kAluStatusFlagsMask, interp_state.rflags & kAluStatusFlagsMask)
+        << "trial " << trial << " rflags: " << hex_dump(bytes);
+
+    std::array<std::uint8_t, 0x1000> jit_data{};
+    std::array<std::uint8_t, 0x1000> interp_data{};
+    ASSERT_TRUE(jit_memory.read(kDataBase, jit_data.data(), jit_data.size()));
+    ASSERT_TRUE(interp_memory.read(kDataBase, interp_data.data(), interp_data.size()));
+    EXPECT_EQ(jit_data, interp_data) << "trial " << trial << " data page differs: " << hex_dump(bytes);
+
+    std::array<std::uint8_t, 0x2000> jit_stack{};
+    std::array<std::uint8_t, 0x2000> interp_stack{};
+    ASSERT_TRUE(jit_memory.read(kStackMid - 0x1000, jit_stack.data(), jit_stack.size()));
+    ASSERT_TRUE(interp_memory.read(kStackMid - 0x1000, interp_stack.data(), interp_stack.size()));
+    EXPECT_EQ(jit_stack, interp_stack) << "trial " << trial << " stack: " << hex_dump(bytes);
+  }
 }
 
 // Every lane above generates straight-line code, so none of them has ever produced a branch. That
