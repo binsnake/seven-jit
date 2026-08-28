@@ -426,6 +426,88 @@ TEST(KuberaJitFuzz, RandomStraightLineChainsMatchInterpreter) {
   }
 }
 
+// Same random straight-line chains, but with a no-op access hook installed on both engines. A hook
+// sets Memory::jit_fast_path_blocked, which forces every compiled memory access down the slow-path
+// trampoline (seven_jit_mem_read/write -> Memory::read/write -> access_allowed) instead of the inline
+// jit_tlb fast path the lane above exercises. No existing fuzz lane installs a hook, passthrough or
+// MMIO region at all, so the slow path's agreement with the interpreter under a config had no
+// randomized coverage -- which is the same blind spot the write-only-passthrough SMC bug lived in.
+// The hook allows every access (returns true) and only counts, so semantics are unchanged and any
+// divergence is a genuine slow-path bug; the count assertion proves the slow path was actually taken
+// rather than the whole thing silently no-opping.
+TEST(KuberaJitFuzz, RandomStraightLineChainsMatchInterpreterUnderAnAccessHook) {
+  Rng rng(kDefaultSeed);
+  std::uniform_int_distribution<int> length_dist(kMinChainLength, kMaxChainLength);
+
+  std::uint64_t total_hook_calls = 0;
+  for (int trial = 0; trial < kTrials / 4; ++trial) {
+    const int length = length_dist(rng);
+    const auto bytes = generate_chain_bytes(rng, length);
+    const auto instrs = decode_all(bytes);
+    ASSERT_EQ(instrs.size(), static_cast<std::size_t>(length))
+        << "trial " << trial << " failed to decode back to " << length << " instructions: " << hex_dump(bytes);
+
+    std::vector<const iced_x86::Instruction*> instr_ptrs;
+    std::vector<std::uint64_t> dead_masks;
+    liveness_for(instrs, instr_ptrs, dead_masks);
+
+    seven_jit::BlockCompiler compiler;
+    const auto compiled = compiler.compile(instr_ptrs, dead_masks);
+    ASSERT_TRUE(compiled.has_value()) << "trial " << trial << " declined entirely: " << hex_dump(bytes);
+    ASSERT_EQ(compiled->instructions_compiled(), instrs.size())
+        << "trial " << trial << " partial-prefix stop, expected full compile: " << hex_dump(bytes);
+
+    std::uint64_t jit_hook_calls = 0;
+    seven::CpuState jit_state = fuzz_seed_state();
+    seven::Memory jit_memory{};
+    map_fuzz_regions(jit_memory);
+    (void)jit_memory.add_access_hook([&](const seven::MemoryAccessEvent&) { ++jit_hook_calls; return true; },
+                               std::nullopt,
+                               static_cast<seven::MemoryAccessKindMask>(seven::bit(seven::MemoryAccessKind::data_read) | seven::bit(seven::MemoryAccessKind::data_write)));
+    const auto jit_result = compiled->run(jit_state, jit_memory);
+    ASSERT_EQ(jit_result.instructions_completed, instrs.size())
+        << "trial " << trial << " compiled block faulted unexpectedly: " << hex_dump(bytes);
+
+    std::uint64_t interp_hook_calls = 0;
+    seven::CpuState interp_state = fuzz_seed_state();
+    seven::Memory interp_memory{};
+    map_fuzz_regions(interp_memory);
+    ASSERT_TRUE(interp_memory.write(kBase, bytes.data(), bytes.size()));
+    (void)interp_memory.add_access_hook([&](const seven::MemoryAccessEvent&) { ++interp_hook_calls; return true; },
+                                  std::nullopt,
+                               static_cast<seven::MemoryAccessKindMask>(seven::bit(seven::MemoryAccessKind::data_read) | seven::bit(seven::MemoryAccessKind::data_write)));
+    seven::Executor executor{};
+    const auto interp_result = executor.run(interp_state, interp_memory, instrs.size());
+    ASSERT_EQ(interp_result.reason, seven::StopReason::execution_limit)
+        << "trial " << trial << " interpreter faulted unexpectedly: " << hex_dump(bytes);
+
+    for (std::size_t i = 0; i < 16; ++i) {
+      EXPECT_EQ(jit_state.gpr[i], interp_state.gpr[i])
+          << "trial " << trial << " gpr[" << i << "] under hook, seed 0x" << std::hex << kDefaultSeed
+          << ", bytes: " << hex_dump(bytes);
+    }
+    EXPECT_EQ(jit_state.rflags & kAluStatusFlagsMask, interp_state.rflags & kAluStatusFlagsMask)
+        << "trial " << trial << " rflags under hook, bytes: " << hex_dump(bytes);
+
+    std::array<std::uint8_t, 0x1000> jit_data{};
+    std::array<std::uint8_t, 0x1000> interp_data{};
+    ASSERT_TRUE(jit_memory.read_unchecked(kDataBase, jit_data.data(), jit_data.size()));
+    ASSERT_TRUE(interp_memory.read_unchecked(kDataBase, interp_data.data(), interp_data.size()));
+    EXPECT_EQ(jit_data, interp_data) << "trial " << trial << " data page mismatch under hook, bytes: " << hex_dump(bytes);
+
+    std::array<std::uint8_t, 0x2000> jit_stack{};
+    std::array<std::uint8_t, 0x2000> interp_stack{};
+    ASSERT_TRUE(jit_memory.read_unchecked(kStackMid - 0x1000, jit_stack.data(), jit_stack.size()));
+    ASSERT_TRUE(interp_memory.read_unchecked(kStackMid - 0x1000, interp_stack.data(), interp_stack.size()));
+    EXPECT_EQ(jit_stack, interp_stack) << "trial " << trial << " stack mismatch under hook, bytes: " << hex_dump(bytes);
+
+    EXPECT_EQ(jit_hook_calls, interp_hook_calls)
+        << "trial " << trial << " the hook saw a different number of accesses from each engine, bytes: " << hex_dump(bytes);
+    total_hook_calls += jit_hook_calls;
+  }
+  EXPECT_GT(total_hook_calls, 0u) << "the access hook never fired -- the slow path was not exercised at all";
+}
+
 // Self-modifying-code fuzzing: generalizes the hand-written SMC tests
 // (InvalidatesCacheOnSelfModifyingWrite, HintedSuccessorStillDetectsSelfModifyingWriteBeforeReuse in
 // kubera_jit_executor_tests.cpp) across many random block shapes instead of one or two fixed
