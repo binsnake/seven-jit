@@ -98,6 +98,13 @@ JitExecutor::CacheEntry JitExecutor::compile_at(std::uint64_t rip, seven::Memory
   }
 
   std::array<std::uint8_t, 256> buffer{};
+  // A block is decoded out of this one buffer, so its whole byte span is at most buffer.size(). That
+  // is what bounds how many pages stamp_pages/cache_entry_stale have to track: a span this size,
+  // starting anywhere in a page, straddles at most one page boundary. kMaxPages has to cover that or
+  // a block spanning an unstamped page would never see self-modifying code written to it. The two
+  // move together; this keeps them honest if the buffer ever grows.
+  static_assert((sizeof(buffer) - 1) / seven::Memory::kPageSize + 2 <= CacheEntry::kMaxPages,
+                "the instruction-fetch buffer can span more pages than kMaxPages tracks for staleness");
   std::size_t usable = 0;
   for (const std::size_t size : {std::size_t{256}, std::size_t{128}, std::size_t{64}, std::size_t{32}, std::size_t{16}, std::size_t{8}}) {
     if (memory.read(rip, buffer.data(), size, seven::MemoryAccessKind::instruction_fetch)) {
