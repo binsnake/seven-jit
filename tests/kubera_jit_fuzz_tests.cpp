@@ -1455,3 +1455,63 @@ TEST(KuberaJitFuzz, EveryCalloutFormTheGeneratorEmitsCompilesThroughTheBridge) {
     }
   }
 }
+
+// The random chains above always point their memory operands near kDataBase, so they never build
+// the two addresses an attacker would actually reach for: one that wraps past 2^64, and one that
+// crosses the canonical boundary. Both matter because the fast path derives its slot key and its
+// offset from the address by shifting and masking (rip >> 12, addr & 0xFFF), and either shape can
+// make those agree with a mapped page the guest was never given. Each case runs the same single
+// [rbp+disp] load compiled and interpreted and requires them to agree. Every address here is
+// unmapped, non-canonical, or wrapped, so agreeing means both refuse and rax is left alone.
+TEST(KuberaJitFuzz, AddressWrapAndNonCanonicalOperandsAreRefusedByBothEngines) {
+  struct Case {
+    std::uint64_t rbp;
+    std::int8_t disp;
+    const char* what;
+  };
+  const Case cases[] = {
+      {0xFFFF'FFFF'FFFF'FFF8ull, 0x00, "canonical but unmapped, right below 2^64"},
+      {0xFFFF'FFFF'FFFF'FFFCull, 0x00, "8-byte read straddling the 2^64 wrap"},
+      {0xFFFF'FFFF'FFFF'FFF0ull, 0x40, "base+disp wraps 2^64 down to a low address"},
+      {0x0000'8000'0000'0000ull, 0x00, "the first non-canonical address"},
+      {0x0000'7FFF'FFFF'FFF8ull, 0x10, "canonical base whose disp carries it over the boundary"},
+      {0xFFFF'8000'0000'0000ull, 0x00, "lowest high-half canonical, unmapped"},
+  };
+
+  for (const auto& c : cases) {
+    std::vector<std::uint8_t> bytes;
+    emit_alu_reg_mem(bytes, AluOp::kAdd, 8, 0 /*rax*/, c.disp, MemForm::kBaseDisp, 0);
+
+    const auto instrs = decode_all(bytes);
+    ASSERT_EQ(instrs.size(), 1u) << c.what;
+    std::vector<const iced_x86::Instruction*> instr_ptrs;
+    std::vector<std::uint64_t> dead_masks;
+    liveness_for(instrs, instr_ptrs, dead_masks);
+    seven_jit::BlockCompiler compiler{};
+    const auto compiled = compiler.compile(instr_ptrs, dead_masks);
+    ASSERT_TRUE(compiled.has_value()) << c.what;
+    ASSERT_EQ(compiled->instructions_compiled(), 1u)
+        << c.what << " was declined, so this case never reached the compiled bounds check";
+
+    seven::CpuState jit_state = fuzz_seed_state();
+    jit_state.gpr[5] = c.rbp;
+    seven::Memory jit_memory{};
+    map_fuzz_regions(jit_memory);
+    const auto jit_result = compiled->run(jit_state, jit_memory);
+
+    seven::CpuState interp_state = fuzz_seed_state();
+    interp_state.gpr[5] = c.rbp;
+    seven::Memory interp_memory{};
+    map_fuzz_regions(interp_memory);
+    ASSERT_TRUE(interp_memory.write(kBase, bytes.data(), bytes.size())) << c.what;
+    seven::Executor executor{};
+    const auto interp_result = executor.step(interp_state, interp_memory);
+
+    EXPECT_NE(interp_result.reason, seven::StopReason::none)
+        << c.what << ": the interpreter allowed this access, so the case is not hostile after all";
+    EXPECT_TRUE(jit_result.fault_address.has_value())
+        << c.what << ": the compiled block completed an access the interpreter refused";
+    EXPECT_EQ(jit_state.gpr[0], interp_state.gpr[0])
+        << c.what << ": rax diverged, so the compiled block read somewhere the interpreter did not";
+  }
+}

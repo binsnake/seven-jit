@@ -246,6 +246,16 @@ seven::ExecutionResult JitExecutor::run(seven::CpuState& state, seven::Memory& m
     std::size_t& depth;
     ~DepthGuard() { --depth; }
   } depth_guard{run_depth_};
+  // Nothing here bounded this on its own. It was safe only because every nested run() is forced
+  // onto interpreter_.step() below, and seven_core bounds that by how much host stack the re-entry
+  // has actually eaten. That is a true invariant today, but it lives in the other module and rests
+  // on there being no way to run guest code from a callout without going through step(), which is
+  // exactly the kind of gap that has turned up here before. Keep a local bound so a future callout
+  // path that skips step() still stops somewhere instead of running until the stack is gone.
+  // Deliberately the same number of levels seven_core allows, since the two nest in lockstep.
+  if (run_depth_ > seven::Executor::kMaxStepDepth) {
+    return seven::ExecutionResult{seven::StopReason::execution_limit, 0};
+  }
   // A compiled block can call out to a host callback -- an MMIO device model, a passthrough -- and
   // that callback is free to run guest code of its own by calling back in here. Neither of those is
   // an access hook, so jit_bypass_eligible (which only asks Memory::has_access_hooks) lets compiled
