@@ -9,10 +9,8 @@ set(CMAKE_MSVC_DEBUG_INFORMATION_FORMAT Embedded)
 
 option(SEVEN_ENABLE_LTO "Enable link time optimization" ON)
 option(SEVEN_ENABLE_WARNINGS_AS_ERRORS "Treat warnings as errors for new targets" OFF)
-# Places every guest page's bytes against an unmapped guard page, so an access running off the end
-# of a page faults in hardware instead of silently hitting the next allocation -- including one made
-# by JIT-emitted code, which no sanitizer instruments. Costs a page of address space per mapped
-# guest page; meant for tests and fuzzing rather than production.
+# Puts every guest page's bytes against an unmapped guard page, so an overrun faults in hardware
+# rather than hitting the next allocation. Costs a page of address space per guest page.
 option(SEVEN_GUARDED_PAGES "Guard-page the guest page allocations (Windows only)" OFF)
 set(SEVEN_SIMD_PROFILE "AVX512" CACHE STRING "SIMD profile: AVX512, AVX2, or AVX")
 set_property(CACHE SEVEN_SIMD_PROFILE PROPERTY STRINGS AVX512 AVX2 AVX)
@@ -53,14 +51,12 @@ if(NOT GTest_FOUND)
   FetchContent_MakeAvailable(googletest)
 endif()
 
-# Phase 2 native codegen backend -- asmjit only, per the Roadmap decision (Cranelift has no clean
-# C API, LLVM ORC is heavier with higher per-block compile latency; host and guest are both
-# x86-64 here so neither's cross-architecture retargeting buys anything).
+# asmjit only: host and guest are both x86-64, so the retargeting the heavier backends offer buys
+# nothing here.
 set(ASMJIT_STATIC ON CACHE BOOL "" FORCE)
 set(ASMJIT_TEST OFF CACHE BOOL "" FORCE)
-# Pinned instead of tracking master. asmjit is what actually emits the host machine code the JIT
-# runs, so a moving branch is both a reproducibility problem and the shortest route from an
-# upstream compromise straight into every fresh build. Bump it deliberately, with a test run.
+# Pinned rather than tracking master: asmjit emits the host machine code this JIT runs, so bump it
+# deliberately and with a test run.
 FetchContent_Declare(
   asmjit
   GIT_REPOSITORY https://github.com/asmjit/asmjit.git
@@ -103,16 +99,13 @@ if(NOT softfloat_POPULATED)
     "${softfloat_SOURCE_DIR}/source/8086"
   )
   target_include_directories(softfloat PRIVATE "${_sf_platform_dir}")
-  # LITTLEENDIAN has to reach consumers, not just softfloat's own sources. softfloat_types.h
-  # swaps the field order of extFloat80M on it, so a consumer compiling without it disagrees
-  # with the library about where signif and signExp live and reads both from the wrong offset.
+  # LITTLEENDIAN has to reach consumers, not just softfloat's own sources: softfloat_types.h swaps
+  # extFloat80M's field order on it, so a consumer without it reads signif and signExp at the
+  # wrong offsets.
   target_compile_definitions(softfloat PUBLIC SOFTFLOAT_FAST_INT64 LITTLEENDIAN=1)
-  # softfloat's headers fall back to an empty THREAD_LOCAL if nobody defines one, which makes
-  # softfloat_roundingMode, softfloat_exceptionFlags and extF80_roundingPrecision process-wide
-  # globals. The x87 handlers set the rounding mode around each operation and restore it after, so
-  # one Executor is safe on its own, but two on separate host threads can interleave a save and a
-  # restore and strand a guest's rounding mode in the host's library state for good. PUBLIC for the
-  # same reason LITTLEENDIAN is: the declaration consumers see has to match the definition.
+  # Without this softfloat's headers fall back to an empty THREAD_LOCAL, making its rounding mode and
+  # exception flags process-wide. Two Executors on separate host threads then interleave a save and a
+  # restore and strand a guest's rounding mode for good. PUBLIC for the same reason LITTLEENDIAN is.
   if(MSVC)
     target_compile_definitions(softfloat PUBLIC "THREAD_LOCAL=__declspec(thread)")
   else()
@@ -222,9 +215,7 @@ add_library(seven_jit STATIC
 target_include_directories(seven_jit PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/seven_jit/include")
 target_link_libraries(seven_jit PUBLIC seven_core asmjit::asmjit)
 if(WIN32)
-  # RtlAddGrowableFunctionTable/RtlGrowFunctionTable/RtlDeleteGrowableFunctionTable
-  # (jit_unwind.hpp's UnwindAwareJitRuntime) resolve against ntdll, not a
-  # normal SDK import lib.
+  # jit_unwind.hpp's growable-function-table calls resolve against ntdll, not an SDK import lib.
   target_link_libraries(seven_jit PUBLIC ntdll)
 endif()
 if(MSVC)
