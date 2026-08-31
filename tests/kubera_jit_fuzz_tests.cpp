@@ -16,34 +16,10 @@
 #include "seven_jit/block_compiler.hpp"
 #include "seven_jit/jit_executor.hpp"
 
-// Randomized differential fuzzing for BlockCompiler/JitExecutor, generating short random
-// straight-line instruction chains (and, separately, same-shape chain PAIRS for self-modifying-code
-// coverage) from the pool of forms BlockCompiler compiles natively or through the callout bridge,
-// then checking compiled output against the interpreter bit-for-bit. This is the systematic
-// complement to this project's hand-written differential tests -- per the Roadmap note's
-// "Validation" section, every correctness bug found so far was a hand-written test or a benchmark
-// tripping over it by accident, not something exhaustive/randomized coverage caught on purpose.
-//
-// A FIXED default seed keeps this reproducible in CI -- any failure prints the seed, trial index,
-// and hex bytes needed to reproduce it standalone, no separate corpus/finding-file machinery the
-// way seven-fuzzer's hardware-lane fuzzing needs (that project's TestCase/LaneOutcome contract is a
-// one-shot-in-one-shot-out model built around a three-way hardware-oracle comparison; it has no
-// notion of a multi-instruction span or of re-executing the same address after mutating it, and a
-// hardware oracle has nothing to say about "did the JIT's own cache invalidation fire correctly"
-// regardless -- that question only has meaning relative to this project's own interpreter, which is
-// exactly what these tests already have on hand).
-//
-// Instructions are hand-encoded directly to raw bytes rather than built via
-// iced_x86::InstructionFactory + Encoder: the vendored port's InstructionFactory picks an
-// immediate operand's OpKind (IMMEDIATE8 vs IMMEDIATE32 vs IMMEDIATE32TO64 etc.) through
-// get_immediate_op_kind() in instruction_create.cpp, which is an unconditional stub always
-// returning UNKNOWN_OP_KIND (see the comment block there) -- the encoder then validates the
-// resulting instruction against Code's real expected operand shape and rejects it. Same "iced_x86's
-// non-decoder tables are unreliable, don't trust them" finding this project has already hit for
-// rflags/flow_control (see [[iced-x86-rflags-stub]]), just in a third table. Every other
-// instruction-generating test in this codebase (ImmediateFormsMatchInterpreter,
-// ShiftRotateChainMatchInterpreter, the RCL/RCR chain tests, etc.) already sidesteps this the same
-// way -- hand-encoded bytes, not the factory -- for exactly this reason.
+// Randomized differential fuzzing for BlockCompiler/JitExecutor: random instruction chains drawn
+// from the forms the compiler accepts, checked against the interpreter bit for bit. The seed is
+// fixed, and a failure prints what is needed to reproduce it standalone. Instructions are
+// hand-encoded because iced_x86's get_immediate_op_kind() is a stub the encoder then rejects.
 
 namespace {
 
@@ -60,16 +36,10 @@ constexpr std::uint64_t kStackMid = 0x0000'7FF8'0000'5000;
 constexpr std::uint64_t kAluStatusFlagsMask =
     seven::kFlagCF | seven::kFlagPF | seven::kFlagAF | seven::kFlagZF | seven::kFlagSF | seven::kFlagOF;
 
-// Register index pool excludes RSP (4) -- reserved for genuine stack semantics via PUSH/POP -- and
-// RBP (5) and RBX (3), reserved as the fixed memory-operand base and SIB index below, so a generated
-// instruction can never clobber the address later memory operands in the same chain depend on (a
-// pop/alu writing rbp would otherwise send later [rbp+disp] operands to an unmapped, effectively
-// random address, which is a bug in the generator's addressing scheme, not a real
-// JIT-vs-interpreter divergence to catch).
-// Indices double directly as both seven::CpuState::gpr[] indices and x86 ModRM/opcode register
-// field values -- rax=0,rcx=1,rdx=2,rbx=3,rsp=4,rbp=5,rsi=6,rdi=7 is both conventions at once, so no
-// translation table is needed anywhere below. Staying within 0-7 also means no REX.R/X/B extension
-// bit is ever needed, only REX.W for 64-bit width.
+// Excludes RSP (stack semantics) and RBP/RBX (the fixed memory-operand base and SIB index), so a
+// generated instruction can never clobber the address later operands in the same chain depend on --
+// that would be a generator bug, not a divergence worth catching. Indices double as both gpr[]
+// indices and ModRM register fields, and staying under 8 means no REX extension bit is needed.
 constexpr std::array<int, 5> kGprPool = {0, 1, 2, 6, 7};
 constexpr int kMemBaseIndex = 5;  // rbp, fixed -- never a member of kGprPool
 // rbx, held out of the pool for the same reason rbp is: it is the SIB index, and an instruction
@@ -281,19 +251,10 @@ void emit_pop_mem(std::vector<std::uint8_t>& out, std::int8_t disp, MemForm form
   emit_mem_operand(out, 0, form, disp, scale_log2, 0);
 }
 
-// Register-operand forms BlockCompiler has no native codegen for, so it inlines each through the
-// callout bridge (seven_jit_callout -> the interpreter's own handler) instead. INC/DEC are FF /0 and
-// /1, NOT/NEG are F7 /2 and /3, TEST reg,reg is 85 /r. Every other form the generator emits is
-// codegen'd directly, so before these were added the callout path had no differential coverage at
-// all -- and it is exactly the path that has historically inlined instructions it should have
-// terminated the block on (IRET, string ops), so a compiled-vs-interpreter check over it is the one
-// worth having. All five are register-only, non-faulting, non-branching and interpreter-handled, so
-// they keep both the always-fully-compiles and the never-faults invariants the lanes below depend on.
-// INC/DEC/NOT/NEG and TEST write or ignore flags. The CMOVcc forms are here for the opposite
-// direction: their result READS the flags a preceding native op left in state->rflags, so they are
-// what exercises "a native flag write hands off correctly to a callout that consumes it" (CMOVE and
-// CMOVNE read ZF, CMOVB reads CF). Both engines run the same interpreter handler for a callout, so
-// CMOV can never diverge on its own semantics here -- it isolates the callout flag-input handoff.
+// Forms with no native codegen, so each inlines through the callout bridge -- the path that has
+// historically inlined instructions it should have ended the block on. All are register-only,
+// non-faulting and non-branching, keeping the invariants the lanes below depend on. The CMOVcc forms
+// go the other way: they read flags a preceding native op wrote, isolating that handoff.
 enum class CalloutOp { kInc, kDec, kNot, kNeg, kTest, kCmovE, kCmovNE, kCmovB };
 constexpr int kCalloutOpCount = 8;
 
@@ -527,15 +488,10 @@ TEST(KuberaJitFuzz, RandomStraightLineChainsMatchInterpreter) {
   }
 }
 
-// Same random straight-line chains, but with a no-op access hook installed on both engines. A hook
-// sets Memory::jit_fast_path_blocked, which forces every compiled memory access down the slow-path
-// trampoline (seven_jit_mem_read/write -> Memory::read/write -> access_allowed) instead of the inline
-// jit_tlb fast path the lane above exercises. No existing fuzz lane installs a hook, passthrough or
-// MMIO region at all, so the slow path's agreement with the interpreter under a config had no
-// randomized coverage -- which is the same blind spot the write-only-passthrough SMC bug lived in.
-// The hook allows every access (returns true) and only counts, so semantics are unchanged and any
-// divergence is a genuine slow-path bug; the count assertion proves the slow path was actually taken
-// rather than the whole thing silently no-opping.
+// The same chains with a no-op access hook installed, which blocks the jit_tlb fast path and forces
+// every compiled access down the slow-path trampoline -- the blind spot the write-only-passthrough
+// SMC bug lived in. The hook only counts and allows everything, so any divergence is a genuine
+// slow-path bug, and the count assertion proves the slow path was actually taken.
 TEST(KuberaJitFuzz, RandomStraightLineChainsMatchInterpreterUnderAnAccessHook) {
   Rng rng(kDefaultSeed);
   std::uniform_int_distribution<int> length_dist(kMinChainLength, kMaxChainLength);
@@ -609,19 +565,10 @@ TEST(KuberaJitFuzz, RandomStraightLineChainsMatchInterpreterUnderAnAccessHook) {
   EXPECT_GT(total_hook_calls, 0u) << "the access hook never fired -- the slow path was not exercised at all";
 }
 
-// Self-modifying-code fuzzing: generalizes the hand-written SMC tests
-// (InvalidatesCacheOnSelfModifyingWrite, HintedSuccessorStillDetectsSelfModifyingWriteBeforeReuse in
-// kubera_jit_executor_tests.cpp) across many random block shapes instead of one or two fixed
-// chains. Each trial builds TWO same-length-per-position ALU chains (chain A and chain B) -- for
-// each position, a random width/register pair is picked once, then a DIFFERENT random op for A vs
-// B at that same width/registers, which guarantees identical encoded length per instruction (same
-// ModRM, same REX-or-not) without needing a general byte-length search. Runs chain A through
-// JitExecutor (populating the cache), overwrites the SAME code address with chain B's bytes, runs
-// again from the same rip on the SAME evolving CpuState, and compares the result against an
-// interpreter that simply keeps interpreting: first chain A, then (after the same overwrite) chain
-// B, on its own separately-evolving state. If JitExecutor failed to notice the code changed and
-// replayed the stale compiled block for chain A instead of picking up chain B, this comparison
-// would diverge.
+// SMC fuzzing over random block shapes. Each trial builds two chains that encode to identical
+// lengths (same width and registers per position, different op), runs chain A to populate the cache,
+// overwrites the code with chain B and runs again. A stale compiled block replayed instead of chain
+// B shows up as a divergence from the interpreter.
 TEST(KuberaJitFuzz, RandomSelfModifyingChainsMatchInterpreter) {
   Rng rng(kDefaultSeed ^ 0x5EED'0000ull);
   std::uniform_int_distribution<int> length_dist(kMinChainLength, kMaxChainLength);
@@ -766,17 +713,11 @@ TEST(KuberaJitFuzz, RandomChainsFaultAtTheSamePlaceAsTheInterpreter) {
   EXPECT_GT(refused, 0) << "no generated chain was ever refused, so this lane tested nothing new";
 }
 
-// The lane above refuses stores on a mapped-but-read-only page, which exercises the permission gate.
-// It never generates an address OUTSIDE the mapped region, so the OTHER half of the bounds check --
-// an operand landing on an unmapped page, or a wide access straddling the mapped boundary into one --
-// went unrandomized for data operands (only hostile-rsp hand-tests reached it, and only on the
-// stack). Those hit different fast-path gates than a permission refusal: the jit_tlb slot-mismatch
-// for an unmapped page and the single-page range check for a straddle, both routing to the slow path.
-// Here rbp sits 0x40 bytes short of the data page's end, so a [rbp+disp] operand with a large enough
-// displacement, or a wide access crossing the boundary, reaches the unmapped page past the data
-// region. In-bounds operands still succeed, so it is a mix -- and the compiled block is obligated to
-// fault on exactly the accesses the interpreter refuses, never one instruction later (which would
-// mean it read or wrote memory the guest was never entitled to) and never one earlier.
+// The lane above only covers permission refusals inside the mapped region. Here rbp sits 0x40 bytes
+// short of the data page's end, so displacements reach an unmapped page or straddle into one, which
+// hit different fast-path gates. The compiled block must fault on exactly the accesses the
+// interpreter refuses, never one instruction later, which would mean it already touched memory the
+// guest was not entitled to.
 TEST(KuberaJitFuzz, RandomChainsFaultTogetherWhenOperandsRunOutOfBounds) {
   Rng rng(kDefaultSeed ^ 0x00B0'0B00ull);
   std::uniform_int_distribution<int> length_dist(kMinChainLength, kMaxChainLength);
@@ -1006,19 +947,11 @@ TEST(KuberaJitFuzz, JitExecutorAgreesWithInterpreterAcrossADeclinedInstruction) 
   }
 }
 
-// A passthrough is the embedder's whole memory backend: Memory::read/write route EVERY access
-// through it, so it forces the compiled slow path (jit_fast_path_blocked) AND, being neither an MMIO
-// region nor an access hook, still leaves compiled blocks eligible to run (jit_bypass_eligible only
-// asks about hooks, not passthrough). Every passthrough access bumps device_dispatch_count, which a
-// compiled block reads as kAccessDeviceRan and stops on -- so this is the only config that drives
-// run()'s device-ran clean-stop-and-re-resolve path with a data operand hitting a device MID a
-// compiled block. No other lane reaches it: the access-hook lane forces interpret-only, everything
-// else runs plain RAM. A passthrough write also bumps the global code epoch, so under one every write
-// invalidates every cached block (page_code_epoch reports the global counter while a passthrough is
-// installed) -- which means this also exercises that invalidation across random chains, not just the
-// two hand-written self-modifying-passthrough cases. The functor is the whole address space backed by
-// one byte vector per engine, seeded identically, so both engines see the same memory and any
-// divergence is a real bug in how the JIT hands the slow path and the re-resolve off to run().
+// A passthrough backs the whole address space, which forces the compiled slow path while still
+// leaving blocks eligible to run. That makes it the only config reaching run()'s device-ran
+// stop-and-re-resolve path from a data operand mid-block, and its writes bump the global code epoch,
+// so it exercises cache invalidation across random chains too. Both engines share an identically
+// seeded byte vector, so any divergence is a real bug.
 TEST(KuberaJitFuzz, JitExecutorAgreesWithInterpreterUnderAMemoryPassthrough) {
   Rng rng(kDefaultSeed ^ 0x9A55'7409ull);
   std::uniform_int_distribution<int> length_dist(kMinChainLength, kMaxChainLength);
@@ -1090,15 +1023,11 @@ TEST(KuberaJitFuzz, JitExecutorAgreesWithInterpreterUnderAMemoryPassthrough) {
       << "no compiled block ran under the passthrough, so this lane only compared the interpreter to itself";
 }
 
-// Every lane above generates straight-line code, so none of them has ever produced a branch. That
-// leaves the branch codegen -- the conditional path in particular, which restores guest rflags into
-// the host's own flags with a popfq before testing the condition -- covered only by hand-written
-// cases. The one real bug found in that code (guest DF surviving the popfq and reversing the host's
-// own string copies) came from precisely there.
-//
-// Chains here get a conditional jump appended, aimed at a recorded instruction boundary so both
-// engines decode the same bytes whichever way it goes. A backward target makes a loop, which the
-// instruction budget bounds and which exercises block reuse and successor hints as a side effect.
+// Every lane above is straight-line, leaving branch codegen -- and its popfq of guest rflags into
+// the host's own flags -- covered only by hand-written cases. The one real bug there (guest DF
+// surviving the popfq and reversing the host's string copies) came from exactly that. Chains get a
+// conditional jump aimed at a recorded instruction boundary, so both engines decode the same bytes
+// either way; a backward target makes a bounded loop that exercises block reuse too.
 TEST(KuberaJitFuzz, RandomChainsWithConditionalBranchesMatchInterpreter) {
   Rng rng(kDefaultSeed ^ 0xB2A0'C40Dull);
   std::uniform_int_distribution<int> length_dist(kMinChainLength, kMaxChainLength);
@@ -1202,15 +1131,10 @@ TEST(KuberaJitFuzz, RandomChainsWithConditionalBranchesMatchInterpreter) {
   EXPECT_GT(refused_data_page, 0) << "no trial ran against a read-only data page";
 }
 
-// The remaining compiled-but-unfuzzed shapes, and the ones where the guest picks the destination:
-// JMP/CALL through a register, JMP through memory, and RET, which takes its target off the guest
-// stack. The conditional lane above only ever produces a target the compiler baked in itself.
-//
-// r8 is the indirect register because the chain generator draws from {rax,rcx,rdx,rbx,rsi,rdi} and
-// uses rbp as its memory base, so nothing it emits can disturb r8. Both engines are seeded with the
-// same value, and one trial in eight gets a deliberately wild one: an indirect branch to an
-// unmapped address has to fail the same way in both, which is the property that says the target is
-// being treated as a guest address rather than something the host acts on.
+// The shapes where the guest picks the destination, which the conditional lane never produces.
+// r8 holds the target because nothing the chain generator emits can disturb it. One trial in eight
+// gets a deliberately wild value: an indirect branch to an unmapped address must fail identically in
+// both engines, which is what says the target is treated as a guest address, not a host one.
 TEST(KuberaJitFuzz, RandomIndirectBranchesMatchInterpreter) {
   Rng rng(kDefaultSeed ^ 0x1D1E'C701ull);
   std::uniform_int_distribution<int> length_dist(kMinChainLength, kMaxChainLength);
@@ -1326,16 +1250,10 @@ TEST(KuberaJitFuzz, RandomIndirectBranchesMatchInterpreter) {
   EXPECT_GT(wild_targets, 0) << "no unmapped target was ever tried";
 }
 
-// Self-modifying code, driven by the guest rather than by the harness. The existing SMC lane
-// rewrites the code page from the outside, between two runs, which is not the shape this project
-// exists for: a self-decrypting loop rewrites its own bytes with its own stores, from inside a block
-// that is already executing and already compiled.
-//
-// Pointing the generator's memory base at the code page is enough to produce that. The stores land
-// wherever the random displacements say, so the instruction stream rewrites itself mid-flight, and
-// the two engines have to stay in step through every re-decode. A stale compiled block surviving a
-// store that changed the bytes under it is the whole failure mode, and it shows up here as the JIT
-// retiring different instructions from the interpreter.
+// SMC driven by the guest rather than the harness: pointing the generator's memory base at the code
+// page makes a block rewrite its own bytes while already executing and already compiled. A stale
+// block surviving a store that changed the bytes under it shows up as the two engines retiring
+// different instructions.
 TEST(KuberaJitFuzz, GuestDrivenSelfModifyingChainsMatchInterpreter) {
   Rng rng(kDefaultSeed ^ 0x5E1F'0DEDull);
   std::uniform_int_distribution<int> length_dist(kMinChainLength, kMaxChainLength);

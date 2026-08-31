@@ -185,17 +185,9 @@ JitExecutor::CacheEntry JitExecutor::compile_at(std::uint64_t rip, seven::Memory
     return entry;
   }
 
-  // Full span compiled -- safe to elide, but not for the reason this comment used to give. It said
-  // the span runs as one atomic native call with no memory operands and no faults, which stopped
-  // being true once memory operands were compiled: a block can now fault partway and return with
-  // some of its instructions never run, which is exactly the case the partial-coverage branch above
-  // refuses to elide across.
-  //
-  // What makes it safe is compute_flag_liveness itself. It treats a fault-capable instruction as
-  // reading every flag, so no write before a possible fault is ever masked across it, and it keeps
-  // the faulting instruction's own write when the fault could land after the flags are set. The
-  // guarantee needed here is that a masked write's covering instruction really runs, and liveness
-  // only masks writes where that holds.
+  // Full span compiled, so eliding is safe -- not because the block is atomic (it can fault partway
+  // once memory operands are compiled) but because compute_flag_liveness treats fault-capable
+  // instructions as reading every flag, so no masked write can lose its cover to a fault.
   std::vector<seven::FlagLivenessInstr> liveness_instrs;
   liveness_instrs.reserve(instrs.size());
   for (const auto& instr : instrs) liveness_instrs.push_back({&instr, 0});
@@ -256,21 +248,9 @@ seven::ExecutionResult JitExecutor::run(seven::CpuState& state, seven::Memory& m
   if (run_depth_ > seven::Executor::kMaxStepDepth) {
     return seven::ExecutionResult{seven::StopReason::execution_limit, 0};
   }
-  // A compiled block can call out to a host callback -- an MMIO device model, a passthrough -- and
-  // that callback is free to run guest code of its own by calling back in here. Neither of those is
-  // an access hook, so jit_bypass_eligible (which only asks Memory::has_access_hooks) lets compiled
-  // blocks run in exactly the configurations where it can happen.
-  //
-  // Everything this loop does to cache_ assumes it is the only frame doing so. recycle() is the
-  // sharp one: it frees the JitRuntime that every compiled block's executable memory lives in, and
-  // is only safe because it fires at the top of this loop where no block is executing. Re-entered,
-  // that stops being true, and the nested call happily freed the memory the outer frame was about
-  // to return into -- an access violation, reproduced in kubera_jit_executor_tests.cpp. The
-  // memory-instance clear below and the raw CacheEntry pointers this loop holds have the same
-  // problem in milder form.
-  //
-  // A nested call therefore stays out of the cache entirely and interprets. It is only reachable
-  // through a host callback re-entering the guest, so there is nothing hot about it.
+  // A host callback (MMIO, passthrough) can re-enter run(), and this loop assumes it is the only
+  // frame touching cache_. recycle() is the sharp one: re-entered, it frees the executable memory
+  // the outer frame is about to return into. Nested calls therefore skip the cache and interpret.
   const bool nested = run_depth_ > 1;
   if (!nested && cache_memory_instance_ != memory.instance_id()) {
     // Every block in the cache is judged fresh by comparing its recorded page epochs against this
@@ -287,16 +267,9 @@ seven::ExecutionResult JitExecutor::run(seven::CpuState& state, seven::Memory& m
   CacheEntry* hint_source = nullptr;
 
   while (retired < max_instructions) {
-    // interpreter_.stop_requested() has to be checked here too, not just relied on inside
-    // interpreter_.step() below -- jit_bypass_eligible() deliberately doesn't consider it (it's an
-    // external cooperative-cancellation signal, not an instruction-fidelity concern the way TF/DR7/
-    // hooks are), so a fully-compiled, block-chained hot loop -- the exact self-modifying/self-
-    // decrypting-loop shape this whole project targets -- could otherwise re-run cached native
-    // blocks for the rest of max_instructions without ever routing back through step(), silently
-    // breaking the cooperative-stop contract callers (e.g. a cross-thread timeslice yield) depend
-    // on. Falling through to interpreter_.step() here reuses its existing stop_requested_ handling
-    // (correct StopReason, stop-hook notification, retired=0 for this call) instead of duplicating
-    // it.
+    // Checked here and not just inside step(), because eligibility deliberately ignores it: a
+    // fully-compiled chained loop would otherwise never route back through step() and would run out
+    // the whole budget ignoring a cooperative stop. Falling through reuses step()'s own handling.
     if (nested || interpreter_.stop_requested() || !interpreter_.jit_bypass_eligible(state, memory)) {
       hint_source = nullptr;
       const auto result = interpreter_.step(state, memory);

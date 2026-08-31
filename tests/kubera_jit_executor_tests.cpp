@@ -211,24 +211,13 @@ TEST(KuberaJitExecutor, InvalidatesCacheOnSelfModifyingWrite) {
 }
 
 TEST(KuberaJitExecutor, SelfModifyingWriteViaCompiledCodeInvalidatesCache) {
-  // Same invalidation contract as InvalidatesCacheOnSelfModifyingWrite above, but the modifying
-  // write is itself executed as JIT-compiled guest code (through BlockCompiler's emit_mem_call),
-  // not injected via the test harness's own memory.write(). emit_mem_call has a fast path that
-  // stores straight into the cached jit_tlb host_data pointer once a page's slot is warm, entirely
-  // bypassing Memory::write() -- which is the only place code_epoch_ gets bumped for a write
-  // through an executable page. The first JIT write to a page always misses jit_tlb and takes the
-  // slow path (through Memory::write()), so a second JIT write to the SAME page is needed to reach
-  // the fast path and actually exercise this.
+  // Like InvalidatesCacheOnSelfModifyingWrite, but the write runs as compiled guest code. Its fast
+  // path stores through the cached jit_tlb pointer and bypasses Memory::write(), the only place
+  // code_epoch_ moves, so it takes a SECOND write to the same page to reach that path.
   //
-  // Each interesting instruction lives alone at the start of its own page. With nothing else
-  // mapped nearby, the lifter fills the rest of its natural block with that page's zero bytes
-  // (decoded as "add [rax],al"), which reliably faults on whatever unmapped address happens to be
-  // in rax right after. A large max_instructions is passed so JitExecutor actually dispatches to
-  // the real compiled block (entry.block.run()) instead of falling back to the interpreter for
-  // being "too big for this call's budget" -- interpreter fallback would decode straight from
-  // memory itself and could never show a stale cached block being replayed. That immediate fault
-  // then cleanly caps every call at exactly one retired instruction, the same shape as
-  // MemoryFaultMidBlockMatchesInterpreterAddressRetiredCountAndRip above.
+  // Each instruction sits alone at the start of a page; the surrounding zero bytes decode as
+  // "add [rax],al" and fault immediately, capping every call at one retired instruction. The large
+  // budget is needed or JitExecutor falls back to the interpreter and never replays the block.
   constexpr std::size_t kAmpleLimit = 64;
   constexpr std::uint64_t kWarmupPage = kBase + 0x10000;
   constexpr std::uint64_t kPatchPage = kBase + 0x20000;
@@ -621,15 +610,11 @@ TEST(KuberaJitExecutor, IndirectCallThroughRegisterJumpsToCalleeAndRetReturnsToC
 }
 
 TEST(KuberaJitExecutor, HltReachedViaCalloutEligiblePathReportsHaltedNotUnsupported) {
-  // add eax, ecx (native codegen) then hlt. HLT has no memory operand and flow_control() reports
-  // NEXT for it, so without terminates_outside_memory_fault() excluding it, classify_callout would
-  // accept it -- and the callout trampoline has no way to tell HLT's legitimate StopReason::halted
-  // apart from a failed callout, so it used to silently report unsupported_instruction instead.
-  // With the exclusion in place, HLT can't join a compiled block or a callout at all: "add" compiles
-  // as its own one-instruction block, and hlt becomes a second cache entry whose compile_at() finds
-  // nothing compilable (instructions_covered == 0), so JitExecutor falls straight through to a plain
-  // interpreter step for it -- which is exactly what lets the real handler's StopReason surface
-  // untranslated.
+  // HLT has no memory operand and flow_control() reports NEXT, so without the explicit exclusion
+  // the bridge accepts it -- and the trampoline cannot tell StopReason::halted from a failed
+  // callout, so it reported unsupported_instruction. Excluded, the add compiles alone and hlt
+  // becomes an uncompilable entry that falls through to a plain interpreter step, which is what
+  // lets the real StopReason surface.
   const std::vector<std::uint8_t> bytes = {
       0x01, 0xC8,  // add eax, ecx
       0xF4,        // hlt
@@ -790,15 +775,10 @@ TEST(KuberaJitExecutor, HintCacheEngagesAcrossHotCallReturnLoop) {
 }
 
 TEST(KuberaJitExecutor, HintedSuccessorStillDetectsSelfModifyingWriteBeforeReuse) {
-  // Two blocks chained by a successor hint -- block1 (jmp) into block2 (sub ecx,1 ; jne block1) --
-  // on different pages so invalidation is provably scoped to the one that actually changed, the
-  // same page-granularity SelfModifyingWriteOnUnrelatedPageDoesNotEvictCachedBlock proves for the
-  // plain cache_.find() path. After a warmup lap records and USES block1's hint for block2, block2
-  // gets self-modified in place (sub becomes add -- observably different, not just a stray byte).
-  // A second run() reaches block2 via that same hint; if the hint path skipped its own
-  // cache_entry_stale() check, this would silently keep running the stale sub. It doesn't: ecx
-  // proves the new add ran, and compile_count() proves it was a genuine recompile, not a lucky
-  // coincidence -- the load-bearing property CacheEntry::SuccessorHint's doc comment claims.
+  // Two blocks chained by a successor hint, on different pages so invalidation is provably scoped
+  // to the one that changed. After a warmup lap uses the hint, block2 is self-modified in place
+  // (sub becomes add). If the hint path skipped its own staleness check it would keep running the
+  // stale sub; ecx proves the add ran and compile_count() proves it was a real recompile.
   constexpr std::uint64_t kBlock2 = kBase + 0x2000;
   const std::vector<std::uint8_t> block1_bytes = {
       0xE9, 0xFB, 0x1F, 0x00, 0x00,  // jmp kBlock2 (disp32 = kBlock2 - (kBase+5))
@@ -981,15 +961,10 @@ TEST(KuberaJitExecutor, FastPathReadIsBlockedAfterUnmap) {
 }
 
 TEST(KuberaJitExecutor, CompiledConditionalJumpDoesNotLeakGuestDirectionFlagIntoHost) {
-  // BlockCompiler's Jcc codegen restores the WHOLE guest rflags word into native EFLAGS via
-  // push+popfq so real hardware can evaluate the branch condition. That's fine for the
-  // condition-code bits it actually needs, but DF (unlike TF/IF/reserved bits, which are either
-  // forced or ignored at ring 3) is fully guest-controlled and is NOT restored afterward. Left set,
-  // the real CPU's direction flag stays 1 for every rep movs/stos-based operation the host runs
-  // next on this thread -- including CRT/STL internals -- silently running them backwards. This
-  // reproduced as genuine heap corruption in seven-fuzzer's --jit lane: a guest with rflags.DF=1
-  // executing nothing more exotic than a short conditional jump would corrupt an unrelated heap
-  // allocation the next time the host happened to free one nearby.
+  // Jcc codegen popfq'd the whole guest rflags word into native EFLAGS so hardware could evaluate
+  // the condition, but never cleared DF afterwards. Left set, every rep movs/stos the host runs next
+  // on this thread runs backwards, CRT internals included. It reproduced as real heap corruption in
+  // the --jit lane from a guest doing nothing more exotic than a conditional jump.
   const std::vector<std::uint8_t> bytes = {0x74, 0x02};  // jz +2 (not taken here; ZF is clear)
   seven::Memory memory{};
   memory.map(kBase, 0x1000);
@@ -1442,17 +1417,10 @@ TEST(JitExecutor, ReusingOneJitAcrossTwoMemoriesDoesNotReuseTheirBlocks) {
 }
 
 TEST(KuberaJitExecutor, AnMmioCallbackReenteringRunCannotRecycleTheBlockItIsInside) {
-  // recycle() frees the JitRuntime every compiled block's executable memory lives in, and its
-  // documented precondition is that no block from this executor is anywhere on the call stack.
-  // run()'s automatic recycle satisfies that by only firing at the top of its own dispatch loop --
-  // which holds for one level and breaks the moment run() is re-entered.
-  //
-  // It is re-entrant here because jit_bypass_eligible gates on Memory::has_access_hooks(), and that
-  // flag counts access hooks only. MMIO regions and passthroughs are not access hooks, so the JIT
-  // runs compiled blocks in exactly the configurations where a host callback fires mid-block. A
-  // compiled memory operand aimed at an MMIO address reaches on_read from inside the block, and if
-  // that callback calls back into run(), the nested dispatch loop frees the executable memory the
-  // outer frame is going to return into.
+  // run()'s automatic recycle satisfies recycle()'s precondition by firing only at the top of its
+  // dispatch loop, which holds for one level and breaks the moment run() is re-entered. MMIO regions
+  // are not access hooks, so blocks still run where a host callback fires mid-block: if that
+  // callback re-enters run(), the nested loop frees the memory the outer frame returns into.
   constexpr std::uint64_t kMmio = 0x9000;
 
   seven::Memory memory{};
@@ -1603,15 +1571,11 @@ TEST(KuberaJitExecutor, AnExplicitRecycleFromInsideABlockIsDeferredNotHonouredIm
   EXPECT_GE(jit.auto_recycle_count(), 1u) << "the deferred recycle still has to happen, just later";
 }
 
-// run() compiles a block before it checks whether the block fits the caller's remaining budget, so
-// a caller asking for one instruction at a time gets a compiled block built and then declined every
-// single time: instructions_covered is almost always greater than 1, because the lifter keeps going
-// past the instruction the caller cared about. compile_count() cannot see this, which is what makes
-// it worth a test -- it counts the compile that happened, not the execution that did not.
-//
-// This is exactly the shape the differential fuzzer's JIT lane uses (one generated instruction,
-// budget of 1, rest of the code page zeroed, which decodes as a run of add [rax],al), so if this
-// ever regresses that lane silently stops testing the JIT and starts re-testing the interpreter.
+// run() compiles before checking the block fits the caller's budget, so a caller stepping one
+// instruction at a time builds a block and declines it every time. compile_count() counts the
+// compile that happened, not the execution that did not, which is why this needs its own test: it is
+// the exact shape the differential fuzzer's JIT lane uses, and a regression there silently turns
+// that lane back into an interpreter test.
 TEST(KuberaJitExecutor, ASingleInstructionBudgetStillEntersACompiledBlock) {
   struct Case { const char* name; std::vector<std::uint8_t> bytes; };
   const Case cases[] = {
@@ -1958,17 +1922,11 @@ TEST(KuberaJitExecutor, StackAndBranchFormsMatchTheInterpreterUnderHostileRspAnd
   EXPECT_GT(blocks_run_total, 0u) << "the interpreter took every case -- this measured nothing";
 }
 
-// A compiled block carries no unwind info (jit_unwind.hpp's registration is off), so a C++
-// exception thrown by an embedder device callback used to propagate straight through the JIT frame
-// and desynchronise the OS unwinder, which reads a frame with no function-table entry as a leaf and
-// walks a return address that isn't there. The result was an unrecoverable process terminate the
-// embedder could not catch with try/catch or __except around run() -- proven with a standalone
-// probe that died with 0xE06D7363 (the C++ throw SEH code) before this fix. The trampolines catch
-// at the C ABI boundary now, so the exception only ever travels across ordinary C++ frames and
-// reaches the embedder exactly as raised.
-//
-// gtest cannot trap the pre-fix behaviour, since it terminates the whole test process rather than
-// failing an assertion; the A/B evidence for this one is the standalone probe.
+// An exception thrown by an embedder callback used to propagate through the compiled frame and
+// desynchronise the OS unwinder, terminating the process past any try/catch or __except around
+// run(). The trampolines catch at the C ABI boundary now so it only crosses ordinary C++ frames.
+// gtest cannot trap the pre-fix behaviour, which kills the test process; a standalone probe was the
+// A/B evidence.
 struct DeviceThrew : std::runtime_error {
   DeviceThrew() : std::runtime_error("device model failure") {}
 };
@@ -2101,16 +2059,11 @@ TEST(KuberaJitExecutor, AThrowingDeviceLeavesRipWhereTheInterpreterLeavesIt) {
          "that resumes after handling the device error executes the mov a second time";
 }
 
-// A compiled block is entered on one look at Memory and then runs up to 32 instructions without
-// looking again. An MMIO callback reached from inside it is host code, free to remap, reprotect,
-// install a hook or recycle the executor before the trampoline returns -- and everything the block
-// does after that point was decided before any of it happened. jit_bypass_eligible() is checked once
-// per dispatch-loop iteration, never mid-block; the only thing that closes the gap is the device-ran
-// bit the trampolines return, which has to make the block stop at the end of the instruction that
-// triggered it.
-//
-// Differential rather than absolute: the interpreter runs the same device callback at the same point
-// and has no block to be stale, so whatever it does is the answer.
+// A block is entered on one look at Memory and then runs up to 32 instructions without looking
+// again, while an MMIO callback reached from inside it can remap, reprotect, install a hook or
+// recycle the executor. Eligibility is only checked per dispatch-loop iteration, so the device-ran
+// bit is the only thing that stops the block at the instruction that triggered it. Differential,
+// since the interpreter runs the same callback with no block to go stale.
 namespace {
 
 constexpr std::uint64_t kReentryData = 0x9000;

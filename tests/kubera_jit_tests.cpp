@@ -856,15 +856,10 @@ TEST(KuberaJit, DeadFlagWriteIsElidedButLiveOneIsNotObservablyWrong) {
 }
 
 TEST(KuberaJit, AllSixteenJccConditionsMatchInterpreter) {
-  // Every Jcc rel8 form encodes as 0x70+cc, disp8 (a well-known, regular x86 encoding) -- looping
-  // over the opcode byte directly, rather than hand-assembling all 16 mnemonics, gets full
-  // coverage without needing 16 separately-verified byte sequences. For each condition, tries a
-  // handful of rflags patterns chosen to exercise both taken and not-taken outcomes, including
-  // SF!=OF and SF==OF for the signed conditions (L/GE/LE/G) specifically -- the pure "any flag
-  // present" patterns alone would never distinguish those two states. Every case is checked
-  // against the interpreter's own handle_code_Jxx_* behavior, not a hand-derived truth table --
-  // this is really testing the popfq-then-native-Jcc mapping in classify_branch, not the x86
-  // condition semantics themselves.
+  // Jcc rel8 is 0x70+cc, so looping over the opcode byte covers all 16 without hand-assembling
+  // each. Flag patterns include SF!=OF and SF==OF, which the "any flag set" patterns alone would
+  // never separate for the signed conditions. Checked against the interpreter rather than a derived
+  // truth table, since what is under test is the popfq-then-native-Jcc mapping.
   const std::vector<std::uint64_t> flag_patterns = {
       0,
       kAluStatusFlagsMask,
@@ -2439,15 +2434,10 @@ TEST(KuberaJit, ClFormMaskedCountZeroStillCompilesAndMatchesInterpreter) {
 }
 
 TEST(KuberaJit, ControlFlowRedirectingInstructionsAreNotInlinedAsCallouts) {
-  // classify_callout gates control flow on InstructionExtensions::flow_control(), a hand-rolled
-  // stub that only knows Jcc/JMP/CALL/RET/INT3. LOOP and JCXZ/JECXZ/JRCXZ also report NEXT through
-  // it, but classify_branch claims those first, so they end a block correctly. IRET and the
-  // fast-syscall returns have no branch codegen at all, so they fell through to the callout bridge:
-  // not trap-kind (only SYSCALL is), no OpKind::MEMORY operand so can_fault said false, and not in
-  // terminates_outside_memory_fault either. Their handlers set ctx.control_flow_taken and rewrite
-  // rip, and seven_jit_callout honours that and still reports success -- so the compiled block went
-  // on executing the instructions after them with rip already pointing somewhere else, at a target
-  // the guest controls (IRET pops it off the stack).
+  // flow_control() is a stub knowing only Jcc/JMP/CALL/RET/INT3, so IRET and the fast-syscall
+  // returns reported NEXT and passed every callout gate. Their handlers rewrite rip and set
+  // control_flow_taken while the callout still reports success, so the block kept executing the
+  // instructions after them with rip pointing at a guest-controlled target.
   struct Case { const char* name; std::vector<std::uint8_t> tail; };
   const Case cases[] = {
       {"iretq", {0x48, 0xCF}},
@@ -2557,15 +2547,11 @@ TEST(KuberaJit, CompiledCodeIsNotWritableThroughTheMappingItRunsFrom) {
       << "the block still has to be executable, protect=0x" << std::hex << info.Protect;
 }
 
-// Compiled code reads Memory::jit_tlb directly, through offsetof-computed addressing, and then
-// stores straight through the host pointer it finds there. No sanitizer instruments that store:
-// AddressSanitizer does not see JIT-generated code at all. So the only thing standing between a
-// stale slot and a write through a dangling or wrong-page host pointer is that every mutator of
-// the mapping state clears the cache.
-//
-// That has been checked by reading the mutators. This checks the state itself: after each one, a
-// populated slot must still name the live page it claims to, with the permissions that page
-// actually has now. A mutator that forgets to invalidate fails here rather than in the field.
+// Compiled code reads jit_tlb directly and stores through the host pointer it finds, which no
+// sanitizer instruments, so the only thing between a stale slot and a write through a dangling
+// pointer is every mapping mutator clearing the cache. This checks the state rather than the
+// mutators: after each one a populated slot must still name the live page with its current
+// permissions.
 namespace {
 
 void expect_jit_tlb_coherent(const seven::Memory& memory, const char* after) {
@@ -2810,15 +2796,10 @@ TEST(KuberaJit, AWarmFastPathStillHonoursALaterReprotect) {
       << "the store should have faulted rather than completed";
 }
 
-// The emitted fast path decides a load is permitted with `test permissions, 7`, i.e. any one of
-// read/write/execute will do. That looks too permissive next to a plain reading of the permission
-// bits, but it is exactly what Memory::has_permission grants a data_read, where write and execute
-// each imply read. The two are equivalent today and have to stay that way: tightening the JIT
-// alone would make it fault where the interpreter does not, and loosening the interpreter alone
-// would hand the JIT a page it should have refused.
-//
-// Write-only is the case that separates the two rules, and PUSH is how a slot for such a page gets
-// warmed in the first place, being a write with no accompanying read.
+// The fast path permits a load on any of read/write/execute, which looks loose but matches
+// has_permission, where write and execute each imply read. The two must stay equivalent: tightening
+// only the JIT faults where the interpreter does not, loosening only the interpreter hands the JIT
+// a page it should have refused. Write-only separates the rules, and PUSH is how such a slot warms.
 TEST(KuberaJit, AWarmWriteOnlyPageReadsTheSameWayItDoesInTheInterpreter) {
   constexpr std::uint64_t kDataBase = 0x2000;
   constexpr auto kWriteOnly = static_cast<seven::MemoryPermissionMask>(seven::MemoryPermission::write);
@@ -3020,17 +3001,11 @@ TEST(KuberaJit, AFaultingStoreStillLeavesItsFlagsBehind) {
       << "compiled code and the interpreter disagree about the flags a faulting store leaves";
 }
 
-// An invalid opcode is not an ordinary unsupported instruction. The interpreter routes it through
-// the trap hooks first, with TrapKind::invalid_opcode, and a hook is allowed to answer "handled" --
-// which is how an embedder emulates an instruction the core does not implement, and how it polices
-// the ones it does not want run.
-//
-// Trap hooks deliberately do NOT disable the JIT. block_liveness_eligible says so outright, and
-// justifies it by saying trap-kind instructions are always block-terminal. That holds for the
-// instructions in trap_kind_for_code, which classify_callout declines through is_trap_instruction.
-// It does not hold for Code::INVALID, whose trap is dispatched from its own branch in step_impl and
-// which is not in that table -- so the callout bridge inlined it, called the handler directly, and
-// the embedder's hook never ran.
+// An invalid opcode goes through the trap hooks first, which an embedder can answer "handled" to.
+// Trap hooks deliberately do not disable the JIT, on the grounds that trap-kind instructions are
+// always block-terminal -- true for everything in trap_kind_for_code, but not for Code::INVALID,
+// which is dispatched from its own branch and is not in that table. The bridge inlined it and the
+// embedder's hook never ran.
 TEST(KuberaJit, AnInvalidOpcodeStillReachesTheTrapHook) {
   // add eax, ecx ; (48 8F EF = pop with an invalid /5 extension) ; add eax, ecx
   const std::vector<std::uint8_t> bytes = {0x01, 0xC8, 0x48, 0x8F, 0xEF, 0x01, 0xC8};
@@ -3079,25 +3054,11 @@ TEST(KuberaJit, AnInvalidOpcodeStillReachesTheTrapHook) {
   EXPECT_EQ(state.gpr, interp_state.gpr);
 }
 
-// Everything the compiler accepts, checked against the interpreter one instruction at a time, under
-// several different machine states.
-//
-// The random lanes generate from a fixed pool of forms, so they can only ever cover what that pool
-// contains. This walks the encoding space instead: for each candidate it asks the compiler whether
-// it takes the instruction, and if so requires a one-instruction compiled block to leave the same
-// registers, flags, vector state and memory behind as a single interpreter step. That is the whole
-// contract the callout bridge rests on, and it is where an instruction that should never have been
-// bridged shows up. Code::INVALID reached the bridge for exactly that reason.
-//
-// The state is varied because one seeding is not a test of much. The first version of this ran
-// everything with rflags at 0x202, which leaves CF clear, so every carry-consuming form (ADC, SBB,
-// the rotates through carry, CMOVc, SETc) only ever saw one of its two inputs. The seeds below also
-// vary DF and OF, the vector registers, the opmask registers, and MXCSR's flush-to-zero and
-// rounding bits.
-//
-// All three counters are assertions rather than commentary. A version of this that quietly stopped
-// accepting instructions, stopped reaching vector forms, or whose seeds all produced identical
-// results would otherwise keep passing while covering nothing.
+// Walks the encoding space rather than a fixed pool: every instruction the compiler accepts has to
+// leave the same state behind as one interpreter step. This is where an instruction that should
+// never have been bridged shows up. Seeds vary CF/DF/OF, vectors, opmasks and MXCSR, since a single
+// seeding misses every carry-consuming form. The counters are assertions so a version that quietly
+// stopped accepting anything cannot keep passing.
 TEST(KuberaJit, EveryAcceptedInstructionMatchesOneInterpreterStep) {
   constexpr std::uint64_t kCode = 0x1000;
   constexpr std::uint64_t kData = 0x40000;
@@ -3250,16 +3211,11 @@ TEST(KuberaJit, StringInstructionsAreNeverCompiled) {
   }
 }
 
-// The sweep above compiles one instruction at a time, and a one-instruction block has every flag
-// live on the way out -- so every dead-flags mask it ever handed the compiler was zero, and the
-// elision path it exists to enable went completely unexercised.
-//
-// Elision needs a second instruction to do the covering. This pairs every distinct Code the
-// compiler accepts with a few that overwrite all the ALU flags without reading one, which is the
-// shape that lets liveness call the first instruction's flag write dead, and runs each pair against
-// both a writable and a read-only data page. The read-only half is the interesting one: a covered
-// write whose instruction faults is a write the guest still sees, because the covering instruction
-// never runs. Reverting the fix for that in seven_core makes this fail across hundreds of forms.
+// A one-instruction block has every flag live on the way out, so the sweep above never produced a
+// non-zero dead-flags mask and left elision unexercised. This pairs every accepted Code with one
+// that overwrites the ALU flags without reading them, against both a writable and a read-only data
+// page. The read-only half is the point: a covered write whose instruction faults is still visible
+// to the guest, because the cover never runs.
 TEST(KuberaJit, AcceptedInstructionPairsMatchTheInterpreterWithFlagsElided) {
   constexpr std::uint64_t kCode = 0x1000;
   constexpr std::uint64_t kData = 0x40000;
@@ -3375,20 +3331,10 @@ TEST(KuberaJit, AcceptedInstructionPairsMatchTheInterpreterWithFlagsElided) {
       << "no pair ever had a flag write elided, so the path this test exists for went unexercised";
 }
 
-// Memory operands placed hard against a page boundary.
-//
-// This is the one place in the compiler where guest-controlled arithmetic turns into a host
-// pointer. The emitted fast path takes the low twelve bits of the address and requires them to
-// leave room for the whole access before the page ends; anything else has to fall through to the
-// trampoline, which knows how to split an access across two pages. If that reservation is ever
-// wrong, the emitted store writes past the end of PageEntry::data and into whatever the allocator
-// put next to it.
-//
-// Every accepted memory-operand form is run with its operand starting 1, 2, 3 ... 64 bytes before
-// the end of a page, against a next page that is unmapped, writable, or read-only. Widening the
-// check to stop reserving room for the width makes POP [rbp+disp8] complete in compiled code while
-// the interpreter faults, which is that write past the end of the page happening and being reported
-// as success.
+// The one place guest-controlled arithmetic becomes a host pointer: the fast path must reserve room
+// for the whole access before the page ends, or an emitted store writes past PageEntry::data. Every
+// accepted form runs 1..64 bytes before a page end against an unmapped, writable and read-only next
+// page. Dropping the width reservation makes POP [rbp+disp8] succeed where the interpreter faults.
 TEST(KuberaJit, MemoryOperandsAtAPageBoundaryMatchTheInterpreter) {
   constexpr std::uint64_t kCode = 0x1000;
   constexpr std::uint64_t kData = 0x40000;
@@ -3523,18 +3469,10 @@ TEST(KuberaJit, MemoryOperandsAtAPageBoundaryMatchTheInterpreter) {
       << "nothing ever ran off the end of the page, so the reservation went unexercised";
 }
 
-// A device must not be able to tell whether the JIT is switched on.
-//
-// compile_at fetches up to 256 bytes at rip so it has something to decode a whole block from, which
-// is fine against ordinary memory and not fine against a device. The interpreter fetches what the
-// next instruction needs, fifteen bytes at a time. With rip pointing into an mmio region the JIT
-// issued a single 256-byte read where the interpreter issued fifteen, and asked for 813 bytes over
-// the same three instructions where the interpreter asked for 45.
-//
-// Nothing about that is speculative from the device side. A status register that clears when read,
-// or a FIFO that pops, sees a real read; the guest gets to perform it by pointing rip at the device
-// and nothing else. block_liveness_eligible gates the JIT on access hooks but not on mmio regions,
-// so an embedder with a device model could not opt out either.
+// A device must not be able to tell whether the JIT is on. compile_at prefetches 256 bytes at rip
+// where the interpreter fetches fifteen, so with rip in an mmio region a status register that clears
+// on read, or a FIFO that pops, sees reads the interpreter never issues. The guest triggers it just
+// by pointing rip at the device, and the JIT gate never checked mmio regions.
 TEST(KuberaJit, TheJitDoesNotReadADeviceTheInterpreterWouldNotHaveRead) {
   constexpr std::uint64_t kMmio = 0x50000;
   const std::vector<std::uint8_t> code = {0x48, 0x01, 0xC8, 0x48, 0x01, 0xC8, 0x48, 0x01, 0xC8};
@@ -3585,16 +3523,10 @@ TEST(KuberaJit, TheJitDoesNotReadADeviceTheInterpreterWouldNotHaveRead) {
   EXPECT_EQ(jit_state.rip, interp_state.rip);
 }
 
-// Every embedder hook has to see the same thing whether or not the JIT is on. The way that is
-// arranged is not by making compiled code call hooks -- it is by refusing to compile at all while
-// any of them are installed, which block_liveness_eligible decides.
-//
-// That gate is worth a test rather than a reading, because it is exactly the kind of list that goes
-// stale: it already turned out to say nothing about mmio regions, which is how a device ended up
-// being read 256 bytes at a time by the block compiler's prefetch. This pins each hook type by
-// behaviour -- nothing compiles, and the hook fires exactly as often as it does under the plain
-// interpreter -- and pins the negative case too, since a gate that refused everything would satisfy
-// the first half while making the JIT pointless.
+// Hooks see the same thing with the JIT on or off, arranged by refusing to compile while any are
+// installed rather than by making compiled code call them. That gate is the kind of list that goes
+// stale -- it already said nothing about mmio regions -- so each hook type is pinned by behaviour,
+// including the negative case, since a gate that refused everything would pass the first half.
 TEST(KuberaJit, EveryEmbedderHookSeesTheSameRunWithTheJitOn) {
   const std::vector<std::uint8_t> code = {0x48, 0x01, 0xC8, 0x48, 0x01, 0xC8, 0x48, 0x01, 0xC8};
   enum Kind { kNone, kInstruction, kCode, kExecution, kExecutionAddress, kAccess, kCount };
@@ -3668,15 +3600,10 @@ TEST(KuberaJit, EveryEmbedderHookSeesTheSameRunWithTheJitOn) {
   }
 }
 
-// An embedder rebuilding guest memory from inside a device callback, while a compiled block that
-// made that very access is still on the stack.
-//
-// restore_pages frees every PageEntry and builds new ones, so any cached host pointer into the old
-// ones dies with them. The compiled block is mid-instruction at that moment: it called the
-// trampoline, the trampoline called Memory::read, and the device callback is running underneath
-// both. What has to hold afterwards is that the block finishes on the rebuilt memory rather than
-// through a pointer to the freed original, and that the second instruction reads the restored
-// value rather than a stale one.
+// An embedder rebuilding guest memory from inside a device callback, with the compiled block that
+// made the access still on the stack. restore_pages frees every PageEntry, so any cached host
+// pointer into the old ones dies mid-instruction. The block has to finish on the rebuilt memory and
+// read the restored value, not the freed original.
 TEST(KuberaJit, RebuildingMemoryFromInsideADeviceCallbackLeavesNothingStale) {
   constexpr std::uint64_t kMmio = 0x50000;
   constexpr std::uint64_t kData = 0x2000;
@@ -3716,16 +3643,10 @@ TEST(KuberaJit, RebuildingMemoryFromInsideADeviceCallbackLeavesNothingStale) {
   EXPECT_EQ(result.retired, 2u) << "the block did not finish after memory was rebuilt under it";
   EXPECT_EQ(state.gpr[0], kMarker) << "the read after the rebuild did not see the restored page";
 
-  // Why this is safe is worth stating, because it is not "the cache was invalidated in time".
-  // Registering any mmio region takes the whole jit_tlb out of service: refresh_jit_tlb_slot
-  // declines to populate anything while jit_fast_path_blocked is set, and the emitted fast path
-  // re-checks that flag on every access. So in this configuration there is no cached host pointer
-  // for the restore to invalidate in the first place.
-  //
-  // That is asserted rather than described, because checking slot coherence here would pass no
-  // matter what -- there are never any slots to be stale, so removing restore_pages own
-  // invalidation does not fail this test. The coherence of populated slots across restore_pages is
-  // covered by EveryMappingMutatorLeavesTheJitTlbCoherent, where the cache is actually warm.
+  // Safe not because the cache was invalidated in time, but because registering any mmio region
+  // takes the whole jit_tlb out of service, so there is no cached pointer to invalidate. That is
+  // asserted rather than described, since a slot-coherence check here would pass no matter what.
+  // Warm-cache coherence is covered by EveryMappingMutatorLeavesTheJitTlbCoherent.
   EXPECT_TRUE(memory.jit_fast_path_blocked)
       << "an mmio region must keep the fast path out of service for the whole run";
   for (const auto& slot : memory.jit_tlb) {
@@ -4282,16 +4203,10 @@ TEST(KuberaJit, X87RegisterFormsDoReachTheCalloutBridge) {
   }
 }
 
-// The bridge decides what to inline from an allowlist, so an instruction nobody has considered
-// interprets rather than running its handler in the middle of a compiled block. This pins the other
-// direction of that: instructions whose handlers reach past the register files a block models must
-// stay out. They are not hypothetical -- when the gate was still a denylist, measuring what got
-// through it found 1414 distinct codes reaching the bridge during this suite alone, these among
-// them, alongside the whole of x87 and SSE.
-//
-// Refusal is what is being asserted, not which gate does the refusing: several of these are also
-// caught by can_fault() or the trap check, and that redundancy is the point of keeping those behind
-// the allowlist rather than replacing them with it.
+// Pins the other direction of the allowlist: instructions whose handlers reach past the register
+// files a block models must stay out. Not hypothetical -- while the gate was a denylist, 1414
+// distinct codes reached the bridge during this suite alone. What is asserted is the refusal, not
+// which gate refuses, since the redundancy is the point of keeping the old gates.
 TEST(KuberaJit, SystemAndPortInstructionsAreNeverInlinedByTheBridge) {
   const std::vector<std::pair<const char*, std::vector<std::uint8_t>>> refused = {
       {"in al, 0x60", {0xE4, 0x60}},
@@ -4446,18 +4361,13 @@ TEST(KuberaJit, BoundLesAndLdsHaveNoLongModeEncodingToReach) {
   }
 }
 
-// The mutator sweep above only covers the operations Memory names. Assignment is a mutator too, and
-// the guard that is supposed to catch one -- cache_owner_ -- is an ADDRESS. The header's own
-// argument for why instance_id() exists ("a destroyed Memory's address gets handed straight back out
-// for the next one") applies to that pointer word for word and was never applied to it: a Memory
-// assigned from a copy of ITSELF is handed its own address back as the tag, so the guard matches,
-// the inherited jit_tlb survives, and every host_data in it names storage that belongs to some other
-// object now. Compiled code reads that table directly, without ever asking Memory anything.
+// Assignment is a mutator too, and its guard (cache_owner_) is an address, which the header's own
+// argument for instance_id() says is not safe to identify an object by. A Memory assigned from a
+// copy of itself gets its own address back, so the guard matches and the inherited jit_tlb survives
+// pointing at another object's storage, which compiled code then reads directly.
 //
-// `keeper` takes the original pages by move first so every byte this touches is still live and the
-// store that gets through is observable rather than undefined -- an unordered_map move relocates the
-// map, not its nodes, so their addresses survive. Without it the same sequence is a plain
-// use-after-free on the assignment's own freed nodes.
+// `keeper` moves the original pages out first so the store is observable rather than a plain
+// use-after-free; a map move relocates the map, not its nodes.
 TEST(KuberaJit, AJitStoreCannotReachAMemoryItsOwnerWasCopiedFrom) {
   constexpr std::uint64_t kDataBase = 0x2000;
   constexpr std::uint64_t kDataPage = kDataBase / seven::Memory::kPageSize;

@@ -24,78 +24,16 @@ NTSYSAPI VOID NTAPI RtlGrowFunctionTable(PVOID dynamic_table, DWORD new_entry_co
 NTSYSAPI VOID NTAPI RtlDeleteGrowableFunctionTable(PVOID dynamic_table);
 }
 
-// Windows x64 SEH unwind info for BlockCompiler's compiled functions. Every compiled function emits
-// the exact same fixed prologue/epilogue (push rbx; push rsi; push rdi; push r12; sub rsp,56 ...
-// add rsp,56; pop r12; pop rdi; pop rsi; pop rbx; ret -- see the prologue/epilogue emission just
-// below this namespace), so one 16-byte UNWIND_INFO blob describes every one of them; only each
-// function's own RUNTIME_FUNCTION entry (BeginAddress/EndAddress/UnwindInfoAddress, all RVAs) is
-// specific to that function.
-//
-// Registered via RtlAddGrowableFunctionTable/RtlGrowFunctionTable (Win8+) rather than one
-// RtlAddFunctionTable call per compiled function. Both AddFunctionTable and its Delete counterpart
-// take a process-wide EXCLUSIVE lock, and every stack walk takes it shared -- calling that per
-// function would mean taking it on every single fuzzer iteration, which lands directly on top of
-// this project's own watchdog thread (run_watchdog in seven-fuzzer's main.cpp), which suspends a
-// hung worker and walks its stack to write a minidump. A thread suspended while holding that lock,
-// with another thread blocked on it via a stack walk, is a real, previously-reported deadlock shape
-// (Mozilla bug 1263595), not a hypothetical one. RtlGrowFunctionTable takes no such lock per call in
-// practice (measured at a small fraction of a microsecond), so growing an existing table's entry
-// count on every compile is cheap; only opening a NEW table takes the expensive, lock-holding path,
-// and that only happens once per chunk (see below), not once per function.
-//
-// asmjit's JitAllocator doesn't expose its own underlying block boundaries (VirtualAlloc'd regions),
-// so this deliberately doesn't try to track them. Instead each "chunk" is an address-space window
-// THIS class picks for itself the first time a compiled function doesn't fit in the current chunk
-// (out of range, or the entry-count cap reached), sized generously relative to how small a compiled
-// function actually is. Every RUNTIME_FUNCTION entry only ever describes an address range asmjit
-// itself returned from add() -- a chunk window ending up larger than what's actually used, or a real
-// asmjit block spanning more than one chunk, is harmless; it just means more chunks than strictly
-// necessary, never an incorrectly-described one.
-//
-// Verified end to end before landing this (not just reasoned about): a standalone repro matching
-// this exact prologue/epilogue, with no unwind info registered, reliably crashes the WHOLE PROCESS
-// past every layer of exception handling -- including an outer SEH __except that should catch
-// almost anything -- when a real hardware fault occurs three frames under the compiled code, with
-// the same _set_se_translator + try/catch shape seven-fuzzer's workers use. With this exact
-// registration scheme in place, the same repro catches cleanly and runs the intervening frame's own
-// destructor every time, deterministically, across repeated runs.
-//
-// kRegistrationEnabled is true.
-//
-// It shipped false for a while. Registering it had measurably made seven-fuzzer's --jit lane WORSE
-// on a 300-seed sweep (5000 iterations/seed, seed 0xC0FFEE): crash rate rose from a ~69-71%
-// baseline to ~75-77%, and the watchdog-hang rate from ~0.3% to 2% then 3.7%. That was isolated
-// carefully at the time -- the wrapper in place with register_unwind() never called returned to
-// baseline -- so it was not the extra call layer, it was the OS registration itself.
-//
-// That measurement is no longer valid, because the baseline it was taken against was a bug. It
-// predates the fix for compiled Jcc leaking guest DF into the host's real EFLAGS, which reversed
-// every rep movs/stos the host ran afterwards and was the dominant source of that ~70% crash rate.
-// With that fixed the lane sits at zero crashes, and a 6-point delta measured on top of a 70%
-// noise floor says nothing about a floor of 0.
-//
-// Re-measured as a controlled A/B on the same machine, back to back, identical base seed 0xC0FFEE
-// and identical seed set, 20 seeds x 30000 iterations, --jit, hw oracle on:
-//   registration off: clean=20 crashed=0 watchdog_killed=0 supervisor_killed=0
-//   registration on:  clean=20 crashed=0 watchdog_killed=0 supervisor_killed=0
-// The regression does not reproduce. Note what that does and does not establish: 0 vs 0 cannot
-// resolve a small regression, and this is 600k iterations against the original's 1.5M. It rules
-// out the large one that justified disabling this, nothing finer.
-//
-// What registration buys is the thing the standalone probe demonstrated above: a hardware fault
-// underneath a compiled block stops taking the whole process with it, past every layer of exception
-// handling. That is also the blocker seven-fuzzer's --jit thread clamp names.
+// SEH unwind info for compiled blocks; without it a fault under one kills the process past every
+// __except. One UNWIND_INFO covers all of them because the prologue is fixed, so changing the
+// prologue means changing this blob. Growable table rather than per-function RtlAddFunctionTable,
+// whose process-wide lock deadlocks against seven-fuzzer's watchdog stack walk (Mozilla 1263595).
 class UnwindAwareJitRuntime {
  public:
-  // asmjit maps its JIT pool RWX by default and only switches to dual mapping where the OS
-  // forbids RWX outright, which Windows does not. That leaves one permanently writable and
-  // executable region for the life of the process, holding code whose shape (and baked-in
-  // immediates) the guest chose. Dual mapping puts the writable alias at a different address from
-  // the executable one, so nothing that manages to write can reach what runs.
-  //
-  // Probed rather than assumed: some hardening policies and endpoint products refuse an executable
-  // section mapping while still allowing RWX. Falling through to a failed add() would silently cost
-  // the JIT for the whole run, so ask once, here, before any block exists to be invalidated.
+  // asmjit would otherwise leave one permanently RWX region holding code the guest shaped; dual
+  // mapping puts the writable alias somewhere the executable one cannot be reached from. Probed
+  // rather than assumed, since some hardening policies refuse it, and a failed add() would silently
+  // cost the JIT for the whole run.
   UnwindAwareJitRuntime() {
     asmjit::JitAllocator::CreateParams dual{};
     dual.options = asmjit::JitAllocatorOptions::kUseDualMapping;
@@ -139,24 +77,13 @@ class UnwindAwareJitRuntime {
   [[nodiscard]] const asmjit::Environment& environment() const noexcept { return rt_->environment(); }
 
  private:
-  // See the class comment above -- correct in isolation, measurably worse for seven-fuzzer's --jit
-  // lane in aggregate. Flip to true only alongside a fresh before/after sweep, not on faith that the
-  // isolated proof generalizes.
+  // Shipped false for a while over a crash-rate regression that turned out to be a different bug;
+  // re-measured as a controlled A/B afterwards at 0 crashes either way. See the class comment.
   static constexpr bool kRegistrationEnabled = true;
 
-  // Verified against block_compiler's exact prologue by an independent research pass and
-  // cross-checked against a real MSVC-emitted .xdata blob for an equivalent push/sub sequence:
-  //   offset 0x00: 01 09 05 00              Version=1 Flags=0 | SizeOfProlog=9 | CountOfCodes=5 | no frame reg
-  //   offset 0x04: 09 62                    [0] CodeOffset=0x09 UWOP_ALLOC_SMALL   info=6 -> 6*8+8=56 (sub rsp,56)
-  //   offset 0x06: 05 C0                    [1] CodeOffset=0x05 UWOP_PUSH_NONVOL   info=12 (R12)
-  //   offset 0x08: 03 70                    [2] CodeOffset=0x03 UWOP_PUSH_NONVOL   info=7  (RDI)
-  //   offset 0x0A: 02 60                    [3] CodeOffset=0x02 UWOP_PUSH_NONVOL   info=6  (RSI)
-  //   offset 0x0C: 01 30                    [4] CodeOffset=0x01 UWOP_PUSH_NONVOL   info=3  (RBX)
-  //   offset 0x0E: 00 00                    unused padding slot -- array must have an even count
-  // The unwind-code array is stored in DECREASING CodeOffset order (Microsoft's own documented
-  // rule): index 0 describes the LAST prologue instruction, pushes come last in reverse push order.
-  // If BlockCompiler's prologue/epilogue shape ever changes, this blob (and SizeOfProlog above) must
-  // change with it -- nothing here derives it from the actual emitted bytes.
+  // Describes sub rsp,56 then the R12/RDI/RSI/RBX pushes, stored in decreasing CodeOffset order as
+  // Microsoft documents. Nothing derives this from the emitted bytes, so a change to the prologue
+  // means changing this blob and SizeOfProlog by hand.
   static constexpr std::uint8_t kUnwindInfoBytes[16] = {0x01, 0x09, 0x05, 0x00, 0x09, 0x62, 0x05, 0xC0,
                                                          0x03, 0x70, 0x02, 0x60, 0x01, 0x30, 0x00, 0x00};
 

@@ -17,46 +17,14 @@
 
 namespace seven_jit {
 
-// Wraps a seven::Executor and adds a native-codegen fast path on top: for spans of instructions
-// BlockCompiler can cover, lifts+compiles once per rip and reruns the compiled native code
-// directly on later visits, instead of going back through the interpreter every time. A write to
-// any page the compiled span covers (Memory::page_code_epoch(), not the whole-cache-global
-// code_epoch()) invalidates just that entry -- a self-modifying write elsewhere in the program
-// doesn't recompile blocks it never touched. Everything BlockCompiler can't cover -- unsupported
-// instructions, hooks registered,
-// the trap flag set, an active hardware breakpoint -- falls back to seven::Executor::step() one
-// instruction at a time, so hook/trap fidelity and correctness always match the plain interpreter;
-// only throughput on the covered subset changes.
+// Wraps a seven::Executor with a native-codegen fast path, compiling once per rip and reusing the
+// result. Anything not covered, plus hooks, the trap flag or an active breakpoint, falls back to
+// step(), so only throughput changes. Flag elision needs an entry to compile its ENTIRE span, since
+// a prefix's cover could be a fallback instruction the budget never reaches.
 //
-// Flag-write elision (reusing Phase 1's compute_flag_liveness, see BlockCompiler) is only ever
-// used for a cache entry that compiles its ENTIRE decoded/lifted span, never a partial one. A
-// masked write is only sound if the later instruction that "covers" it is guaranteed to actually
-// run before anything external observes rflags -- when the whole span compiles, that guarantee
-// holds for anything that can't fault (register/immediate ALU and shift/rotate ops), because the
-// compiled function runs those to completion atomically. A memory-operand instruction CAN fault
-// partway through, but compute_flag_liveness already treats any fault-capable instruction as
-// reading every flag (see its can_fault() classifier) -- that forces every earlier write in the
-// same span to stay live across it, so a fault can never strand an elided write whose cover never
-// ran. When only a PREFIX compiles (something later in the span isn't supported at all), the
-// compiler is asked to compile that prefix again with no elision at all -- otherwise a masked
-// write's cover could be an interpreter-fallback instruction that never gets a chance to run if
-// the caller's instruction budget happens to run out right after the compiled prefix, the same
-// soundness gap Phase 1 hit for the plain interpreter.
-//
-// A compiled block that ends in a direct near JMP/Jcc/CALL/RET (see BlockCompiler) writes the
-// correct next state.rip itself as its last action -- run() trusts that directly instead of
-// summing instruction lengths (CompiledBlock::ends_in_branch()) whenever the block fully
-// completes. This is what lets a hot loop's back edge land back on an already-cached compiled
-// block on the very next cache lookup, staying in native code across iterations instead of
-// dropping to the interpreter for the branch every single pass.
-// THREADING: one JitExecutor, one thread at a time, and the same goes for the CpuState and Memory
-// handed to run(). Nothing here is synchronised and nothing checks -- run_depth_, recycle_pending_,
-// cache_ and the compiler are plain members, and Memory's own lookup caches are mutable and written
-// even on a const read. Two threads in run() on one executor is not a slow path, it is a torn
-// unordered_map and a recycle() whose "is a block executing?" guard fails open, freeing the
-// executable memory the other thread is running out of. Handing an executor between threads
-// sequentially is fine as long as the handoff itself is synchronised; there is deliberately no
-// owning-thread assertion, because that is a legitimate pattern.
+// THREADING: one JitExecutor, CpuState and Memory per thread; nothing is synchronised and nothing
+// checks. Two threads in run() tears the cache and lets recycle() free memory the other is running
+// out of. Sequential handoff is fine if the handoff itself is synchronised.
 class JitExecutor {
  public:
   JitExecutor();
@@ -85,20 +53,10 @@ class JitExecutor {
   // caller that wants to be sure it is exercising the JIT and not the interpreter has to watch this.
   [[nodiscard]] std::size_t blocks_run_count() const noexcept { return blocks_run_; }
 
-  // Bulk-reclaims every previously compiled block's executable memory at once, by dropping every
-  // cache entry (and therefore every CompiledBlock's reference to the current BlockCompiler's
-  // JitRuntime) and replacing that JitRuntime with a fresh one in the same call -- once both drop
-  // their references together, the old runtime is destroyed via ordinary C++ destruction and frees
-  // all its memory in one shot. This exists as a safe alternative to releasing individual compiled
-  // functions one at a time (see block_compiler.cpp's RuntimeKeepalive comment for why that path is
-  // currently disabled): freeing a whole allocator between calls, when nothing from it is
-  // executing, never risks a fault occurring while a frame from that allocator is on the call
-  // stack, so it doesn't depend on JIT-generated code having proper unwind info at all. Only safe
-  // to call between run() calls -- never while this JitExecutor might have a compiled block from it
-  // still executing. The precise precondition is "no compiled block from this executor is anywhere
-  // on the call stack"; being outside a run() call is the easy way to satisfy that, but so is the
-  // top of run()'s own dispatch loop, where the previous iteration's block has already returned and
-  // the next has not been entered. run()'s automatic recycle relies on exactly that.
+  // Frees every compiled block at once by dropping the cache and the JitRuntime together, which is
+  // the safe alternative to releasing individual functions (see RuntimeKeepalive). Precondition is
+  // that no compiled block from this executor is on the call stack -- being outside run() satisfies
+  // it, and so does the top of run()'s own loop, which is where the automatic recycle fires.
   void recycle() {
     // Deferred rather than refused when a run() frame is live: the precondition below is real, and
     // a host device model that calls this from an MMIO callback would otherwise free the executable
@@ -112,17 +70,10 @@ class JitExecutor {
     recycle_now();
   }
 
-  // How many emitted blocks run() may accumulate before recycling on its own. A guest that rewrites
-  // its own code in a loop recompiles the same address forever, and every one of those compiles
-  // keeps its executable memory for the JitRuntime's whole lifetime (releasing them individually is
-  // disabled -- see block_compiler.cpp's RuntimeKeepalive comment), so without a policy here that
-  // growth is unbounded and entirely guest-driven. Recycling costs recompilation, never
-  // correctness. 0 disables it, which only makes sense if the caller bounds the leak another way.
-  // Counted against BlockCompiler::blocks_emitted rather than against compile_at() calls: compiling
-  // a fully covered span runs the compiler twice (a probe with no flags elided, then the real one),
-  // so counting requests let through twice the executable memory the threshold names.
-  // Also caps how many cache entries run() may hold, since compile_at caches a verdict even when
-  // it compiled nothing.
+  // How many emitted blocks run() accumulates before recycling itself, since a guest rewriting its
+  // own code in a loop would otherwise leak without bound. Costs recompilation, never correctness;
+  // 0 disables. Counted against blocks_emitted, not compile_at() calls, because a fully covered
+  // span compiles twice.
   void set_recycle_threshold(std::size_t compiles) noexcept { recycle_threshold_ = compiles; }
   [[nodiscard]] std::size_t recycle_threshold() const noexcept { return recycle_threshold_; }
   // Number of automatic recycles run() has performed -- diagnostics/tests only.
@@ -157,22 +108,12 @@ class JitExecutor {
     std::vector<std::uint32_t> instr_lengths;
     std::vector<iced_x86::Code> instr_codes;
 
-    // Block chaining: a small direct-mapped cache of "the last rip(s) this entry transitioned to,
-    // and which cache_ entry that resolved to" -- lets run()'s loop skip cache_.find() entirely on
-    // a repeat transition (a hot loop's back edge, a hot call/return pair) instead of hashing rip
-    // again every single pass. 2 slots covers the two shapes that matter: a straight-line/JMP/CALL
-    // block always has exactly one deterministic successor (only ever fills one slot); a Jcc block
-    // has exactly two (taken and not-taken). RET/indirect branches can have more than 2 distinct
-    // targets over time -- this just thrashes gracefully back to the slow path for those, never
-    // incorrectly.
+    // Block chaining: remembers this entry's recent successors so the loop can skip cache_.find()
+    // on a repeat transition. 2 slots covers a deterministic successor and a Jcc's two; anything
+    // with more targets just thrashes back to the slow path.
     //
-    // `entry` is a raw pointer into `cache_` itself. This is safe for the entry's full lifetime: a
-    // std::unordered_map only invalidates pointers/references to an element on ERASURE (never on
-    // insertion, rehashing, or reassigning an existing key's value), and JitExecutor never erases
-    // from cache_ -- a recompile just reassigns the SAME object in place via insert_or_assign. So
-    // `entry` always still points at "whatever is currently cached for that rip," and calling
-    // cache_entry_stale() on it after following the hint is exactly as sound as looking it up fresh
-    // -- the staleness check is identical either way, only the lookup itself is skipped.
+    // `entry` points into cache_, which is safe because unordered_map only invalidates on erasure
+    // and this never erases -- a recompile reassigns the same object in place.
     struct SuccessorHint {
       std::uint64_t rip = 0;
       CacheEntry* entry = nullptr;

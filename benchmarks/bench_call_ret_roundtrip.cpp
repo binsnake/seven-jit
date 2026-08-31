@@ -23,13 +23,8 @@ constexpr std::size_t kMaxInstructions = kDesiredPasses * kInstructionsPerPass;
 
 // caller: call callee ; sub ecx, 1 ; jne caller (back to the call)
 // callee: add eax, ebx ; ret
-// disp32 for the call and rel8 for the jne were both cross-checked against
-// KuberaJitExecutor.CallJumpsToCalleeAndRetReturnsToCallerAcrossSeparateCacheEntries and
-// KuberaJitExecutor.TightLoopStaysInCompiledCodeAcrossIterations in
-// tests/kubera_jit_executor_tests.cpp: call's disp32 = kCallee - (kBase+5) = 0xFB, matching that
-// test exactly since call is likewise the first instruction at kBase there; jne's rel8 here is
-// -10 (0xF6) instead of that test's -5 (0xFB) only because the call instruction now sits between
-// the jne and its target -- same "jump to the start of the loop body" shape, just a wider gap.
+// Displacements cross-checked against the equivalent tests in kubera_jit_executor_tests.cpp; jne's
+// rel8 is wider here only because the call now sits between it and its target.
 const std::vector<std::uint8_t> kCallerBytes = {
     0xE8, 0xFB, 0x00, 0x00, 0x00,  // call kCallee
     0x83, 0xE9, 0x01,              // sub ecx, 1

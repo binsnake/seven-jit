@@ -37,17 +37,12 @@ void refresh_jit_tlb_slot(seven::Memory* memory, std::uint64_t address, std::siz
   slot.permissions = memory->page_permissions(page);
 }
 
-// Thin trampolines around seven::Memory::read/write, called from compiled code. Their entire
-// purpose is presenting a plain 4-argument C-style ABI (memory, address, buffer, size) that raw
-// asmjit codegen can call directly -- Memory::read/write are non-static member functions with a
-// defaulted 5th (MemoryAccessKind) parameter, neither of which is something compiled code can call
-// through cleanly. Resolving that default here (data_read/data_write, matching what an ALU
-// operand's memory access always means) happens once, at C++ compile time. Both also refresh the
-// jit_tlb slot for this address on success -- see refresh_jit_tlb_slot and emit_mem_call's fast
-// path in BlockCompiler::compile below.
-// 0 is failure; on success kAccessOk plus whichever reason the block must not just carry on.
-// Separate bits because they filter differently: an epoch move only matters on this block's own
-// pages, a device dispatch matters wherever it happened.
+// Trampolines giving Memory::read/write a plain C ABI compiled code can call, with the defaulted
+// MemoryAccessKind resolved here. Both refresh this address's jit_tlb slot on success.
+//
+// 0 is failure; on success kAccessOk plus whichever reason the block must not carry on. The bits are
+// separate because an epoch move only matters on this block's own pages while a device dispatch
+// matters wherever it happened.
 
 // A device callback can install an embedder hook mid-block, and run() only checks
 // jit_bypass_eligible on the way in, so the rest of the block would never fire it.

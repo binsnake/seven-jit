@@ -492,18 +492,9 @@ bool classify_branch(const iced_x86::Instruction& instr, DescribedBranch& out) {
       out.kind = BranchKind::kRet;
       out.ret_imm16 = instr.immediate16();
       return true;
-    // JMP_RM32/CALL_RM32 are included deliberately, not just RM64: iced labels the Code by the
-    // ENCODED operand size, and near indirect JMP/CALL has no way to encode a 32-bit operand size
-    // in long mode at all -- a plain `jmp rax`/`call [rbx]` with no REX.W (the overwhelmingly
-    // common case; REX.W is redundant here so real compilers don't emit it) decodes as the RM32
-    // Code even though it's architecturally a full 64-bit indirect branch. The interpreter's own
-    // handle_code_{JMP,CALL}_RM32 already special-cases exactly this for long64 mode (see
-    // control_flow_internal.hpp's read_near_target_width, which promotes a register operand to
-    // its 64-bit form and always reads 8 bytes for a memory operand). This compiler is long64-mode
-    // only throughout, so there's no runtime mode check to make -- both RM32 and RM64 forms always
-    // mean "read a 64-bit target," they just differ in how iced happened to label the register
-    // operand's width, which resolve_gpr already looks past (it only cares about the register
-    // INDEX here, not the label).
+    // RM32 is included on purpose: a plain `jmp rax` carries no REX.W, so iced labels it RM32 even
+    // though long mode makes it a 64-bit indirect branch. Both forms mean the same thing here, and
+    // the interpreter special-cases it identically.
     case Code::JMP_RM64:
     case Code::JMP_RM32:
     case Code::CALL_RM64:
@@ -624,20 +615,11 @@ bool touches_mmx_register(const iced_x86::Instruction& instr) {
   return false;
 }
 
-// Instructions whose handler can return a non-none StopReason for a reason OTHER than a checked
-// memory access failing. can_fault() doesn't cover these -- no memory operand is involved -- but
-// seven_jit_callout below has no way to tell "the handler legitimately wants to stop" apart from
-// "this instruction isn't really supported": CompiledBlock's ABI only has room for full success or
-// a stop-with-address that always gets reported as unsupported_instruction. Routing HLT through
-// the callout bridge without this exclusion was a real bug, found by a benchmark whose loop body
-// ended in HLT: HLT's own StopReason::halted got silently replaced with unsupported_instruction.
-// UD0/UD1/UD2 have the exact same shape (unconditionally raise #UD -- and UD2 specifically is a
-// pattern real compilers emit as a deliberate "unreachable" marker, not just a theoretical case).
-// RSM and XSETBV are the same shape too, hand-verified against their handler source alongside the
-// others, though both are privileged instructions unlikely to appear in normal user-mode code.
-// This is not a claim that every handler in seven_core has been audited for this -- most of the
-// rest that can return a non-none result do so only through a memory-fault path can_fault()
-// already excludes -- just that these specific ones are confirmed and closed.
+// Instructions whose handler can stop for a reason other than a failed memory access. can_fault()
+// misses them since no memory operand is involved, and CompiledBlock's ABI has no way to carry a
+// legitimate stop, so the real StopReason gets reported as unsupported_instruction instead. That was
+// a real bug for HLT, caught by a benchmark whose loop body ended in one. These are the codes
+// confirmed by hand, not an audit of every handler in seven_core.
 bool terminates_outside_memory_fault(iced_x86::Code code) {
   using Code = iced_x86::Code;
   switch (code) {
@@ -658,33 +640,14 @@ bool terminates_outside_memory_fault(iced_x86::Code code) {
   }
 }
 
-// Eligible for the callout bridge below: no control-flow change (rules out CALL/RET/JMP/Jcc/LOOP/
-// JECXZ/INT/IRET -- all their next-rip semantics, which this bridge doesn't replicate), not a
-// trap-kind instruction (SYSCALL/CPUID/RDTSC/RDTSCP/INT* -- those need trap-hook dispatch, not
-// this), no legacy MMX register operand (see touches_mmx_register), allowed under the compiled-in
-// AVX/AVX-512/max-vector-width profile (seven::Executor::simd_profile_allows -- the exact gate
-// step_impl() applies before calling dispatch_handler() for a SIMD instruction; a no-op true for
-// any non-SIMD instruction, so it's safe to call unconditionally here), can't fault, and can't
-// terminate through some other, non-fault path either (see terminates_outside_memory_fault). The
-// can't-fault check is what actually matters for flag-liveness soundness: can_fault() is the same
-// classifier compute_flag_liveness uses to force an earlier flag write to stay live across
-// anything that might fault before its "cover" runs -- an instruction this bridge routes through
-// dispatch_handler() is no different from one BlockCompiler compiles directly, so it needs the
-// exact same treatment, not a separately-maintained guess.
-// flow_control() above is a hand-rolled stub (see instruction_info.cpp) that only recognizes
-// Jcc/JMP/CALL/RET/INT3. LOOP and JCXZ/JECXZ/JRCXZ report NEXT through it too, but classify_branch
-// runs first and claims those, so they end a block correctly. IRET and the fast-syscall returns
-// have no branch codegen here at all, so they reached the callout bridge instead: none is
-// trap-kind (only SYSCALL is), none carries an OpKind::MEMORY operand so can_fault() is false, and
-// none is in terminates_outside_memory_fault. Their handlers set ctx.control_flow_taken and rewrite
-// rip, which seven_jit_callout stores while still reporting success -- so the block would carry on
-// executing the instructions that followed, with rip already redirected to a target the guest
-// controls (IRET pops it straight off the guest stack). A block has to end at any of these.
-// The 16- and 32-bit LOOP/JECXZ/JRCXZ forms are here for the same reason. classify_branch claims
-// only the 64-bit ones, on the assumption that nothing else decodes in this compiler -- but the
-// guest picks the bitness itself with a far jmp/call/retf or sysexit/sysret, and compile_at is
-// long64-only now precisely so that assumption holds. Listing them anyway means the bridge can
-// never inline one even if some other path ever reaches this compiler at another bitness.
+// Instructions that rewrite rip through ctx.control_flow_taken rather than through branch codegen.
+// flow_control() is a hand-rolled stub recognizing only Jcc/JMP/CALL/RET/INT3, so IRET and the
+// fast-syscall returns reported NEXT, passed every callout gate, and got inlined -- the block then
+// kept executing the instructions after them with rip already redirected to a guest-controlled
+// target (IRET pops it straight off the guest stack). A block has to end at any of these.
+//
+// The 16- and 32-bit LOOP/JECXZ forms are listed even though classify_branch claims the 64-bit ones
+// first, so the bridge still refuses them if this compiler is ever reached at another bitness.
 [[nodiscard]] bool redirects_control_flow(iced_x86::Code code) noexcept {
   switch (code) {
     case iced_x86::Code::IRETW: case iced_x86::Code::IRETD: case iced_x86::Code::IRETQ:
@@ -708,26 +671,18 @@ bool terminates_outside_memory_fault(iced_x86::Code code) {
   }
 }
 
-// Which instructions the bridge is allowed to inline, named positively.
+// The bridge's allowlist, named positively. The gates in classify_callout only answer "is this one
+// of the things we know is dangerous", so anything nobody considered was inlined by default -- that
+// is how IRET, the string ops and SYSENTER each got inlined in turn, and 1414 distinct codes reached
+// the bridge during the test suite alone, VMREAD and IN/OUT among them.
 //
-// The gates in classify_callout below all answer "is this one of the things we know is dangerous",
-// so anything nobody has thought about is inlined by default. That is how IRET, the string ops and
-// SYSENTER each ended up inlined in turn, and measuring it showed how wide the default really is:
-// 1414 distinct codes reached the bridge during the JIT test suite alone, including VMCALL, VMREAD,
-// VMWRITE, GETSEC, ENCLV, LLDT, SLDT, VERW, LAR, LSL, WRPKRU, IN, OUT, RDPMC, all of x87 and all of
-// SSE. None of those belong in the middle of a compiled block.
-//
-// So name what IS allowed and let everything else interpret. The cost of being wrong in this
-// direction is a shorter block and nothing more -- classify_callout returning false just ends the
-// block early, and JitExecutor runs the instruction through the interpreter. The cost of being
-// wrong in the other direction is a handler running mid-block with effects the block never modelled.
-//
-// Same shape as the popfq mask in block_compiler.cpp: an explicit allowlist, with the existing
-// gates kept behind it as belt and braces rather than as the only line of defence.
-// x87 register-form instructions. Enumerated rather than inferred from operands because most of
-// them take none at all (FLD1, FSQRT, FCHS), so there is nothing to look at. Every one of these
-// touches only the x87 register file and status word in CpuState, which is state the block does not
-// cache in host registers, so a handler running mid-block cannot surprise it.
+// Being wrong here costs a shorter block and nothing else, since a refusal just ends the block and
+// the interpreter runs the instruction. Being wrong the other way runs a handler mid-block with
+// effects the block never modelled. The old gates stay behind this as belt and braces.
+
+// x87 register forms, enumerated rather than inferred because most take no operands at all (FLD1,
+// FSQRT, FCHS). These touch only the x87 register file and status word, which the block never caches
+// in host registers, so a handler running mid-block cannot surprise it.
 bool x87_register_form_mnemonic(iced_x86::Mnemonic m) {
   switch (m) {
     case iced_x86::Mnemonic::F2XM1: case iced_x86::Mnemonic::FABS: case iced_x86::Mnemonic::FADD:

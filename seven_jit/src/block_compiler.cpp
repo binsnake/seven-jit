@@ -28,33 +28,9 @@ namespace {
 // does -- bundled into one keepalive object rather than adding a second shared_ptr field to
 // CompiledBlock.
 //
-// This still does NOT call rt->release() on the compiled function when the keepalive is destroyed
-// (a cache eviction, or a discarded compile_at() probe), even though every compile() call --
-// including the throwaway zero-mask probe compile_at() does before every full-span real compile --
-// otherwise permanently leaks its executable memory for the JitRuntime's whole lifetime. That
-// release() call WAS added and verified correct in isolation once already (seven-jit's own 104+14
-// test suite and benchmark suite both pass with it enabled, and a 100k-iteration standalone stress
-// diagnostic hammering compile+release never reproduced any corruption), then reverted after
-// seven-fuzzer's --jit lane hit fatal heap corruption that only appeared with release() enabled.
-//
-// Root cause: asmjit does not call RtlAddFunctionTable (or any equivalent) for the executable memory
-// it hands out, so none of BlockCompiler's compiled functions had Windows SEH unwind info registered
-// -- a hardware fault while compiled code was on the call stack made Windows treat it as a leaf
-// function (the wrong assumption for a function with a real prologue), corrupting the unwind and
-// surfacing as heap corruption somewhere downstream, unrelated-looking and much later. UnwindAwareJitRuntime
-// above closes that specific gap -- verified via the standalone repro described on its own comment,
-// not just reasoned about. What ISN'T yet re-verified is release() specifically: whether re-enabling
-// it now that the unwind gap is closed is actually safe needs its own dedicated stress run under the
-// exact conditions that caused the original corruption (seven-fuzzer's --jit lane, sustained random
-// guest state, recompiling the same address repeatedly) before flipping it back on -- fixing the
-// unwind gap removes the one confirmed root cause, but "confirmed root cause of the one crash we
-// caught" is not the same claim as "the only thing release() could ever expose." Leaving release()
-// disabled costs nothing beyond the leak JitExecutor::recycle() already bounds; re-enabling it
-// prematurely costs a repeat of the exact fatal corruption this whole investigation was chasing. A
-// caller that needs to bound the leak should keep using JitExecutor::recycle() (drops every cache
-// entry and replaces the whole JitRuntime in one call, so the old runtime frees via ordinary C++
-// destruction once its last CompiledBlock reference goes away, never via releasing memory a
-// still-executing frame might be using) rather than waiting on this.
+// Deliberately never calls rt->release(), so compiled code leaks for the runtime's lifetime.
+// Enabling it once caused fatal heap corruption in seven-fuzzer's --jit lane; use recycle() to bound
+// the leak instead, which replaces the whole runtime rather than freeing memory a live frame is in.
 struct RuntimeKeepalive {
   std::shared_ptr<UnwindAwareJitRuntime> rt;
   std::vector<iced_x86::Instruction> callout_instrs;
@@ -119,25 +95,10 @@ std::optional<CompiledBlock> BlockCompiler::compile(std::span<const iced_x86::In
   const auto scratch_of = asmjit::x86::r10;  // shift/rotate OF staging only; unused by the ALU path.
   const auto call_target = asmjit::x86::r11;
 
-  // [rsp+0, rsp+32) is shadow space for any call this function makes (required by the Windows x64
-  // ABI regardless of whether the callee uses it); [rsp+32, rsp+40) is this function's own 8-byte
-  // scratch slot for marshalling a memory operand's value across a read/write call; [rsp+40,
-  // rsp+48) is a second slot, used only by indirect CALL to hold its already-resolved target
-  // across the return-address push's own call (which reuses the first slot) -- the target can't
-  // just be reloaded from its source register/memory after the push, since the push may have just
-  // changed rsp itself (a target operand that reads through rsp, e.g. `call qword ptr [rsp]`,
-  // would otherwise read the wrong address). [rsp+48, rsp+56) is unused padding, needed purely for
-  // alignment: entry rsp is 8 mod 16 (the standard convention right after a `call` has pushed its
-  // 8-byte return address), the 4 pushes above are 32 bytes (a multiple of 16, so they don't change
-  // that remainder), and only a `sub rsp,N` with N itself 8 mod 16 brings rsp back to a real 16
-  // boundary -- 48 is 0 mod 16 and silently leaves rsp still 8 mod 16 at every call site this
-  // function makes, which is exactly wrong for `call`. This was a real, previously-unnoticed bug:
-  // found via seven-fuzzer's seven-jit lane hitting a genuine misaligned-stack crash several frames
-  // deep inside the callout bridge's interpreter call chain (a `movaps` local store in
-  // math::wide_integer::operator<<, itself several calls under seven_jit_callout ->
-  // handle_code_ORPD_XMM_XMMM128), not caught by this project's own tests because none of their
-  // memory-operand/callout call sites happened to route into code sensitive enough to visibly crash
-  // on a misaligned stack.
+  // [rsp+0,32) ABI shadow space, [rsp+32,40) memory-operand marshalling, [rsp+40,48) an indirect
+  // CALL's resolved target held across the return-address push (which reuses the first slot and may
+  // have moved rsp). [rsp+48,56) is alignment padding: entry rsp is 8 mod 16 and the four pushes
+  // keep that, so N must be 8 mod 16 too. 48 misaligns every call this makes.
   constexpr std::int32_t kScratchSlotOffset = 32;
   constexpr std::int32_t kTargetSlotOffset = 40;
   // Sticky flag, set by the write path below whenever a store lands on an executable page. The
@@ -245,22 +206,11 @@ std::optional<CompiledBlock> BlockCompiler::compile(std::span<const iced_x86::In
   static_assert((seven::Memory::kJitTlbSize & (seven::Memory::kJitTlbSize - 1)) == 0,
                 "the jit_tlb index is masked, so the table size has to be a power of two");
 
-  // Calls seven_jit_mem_read/write(memory_reg, mem_addr, &scratch_slot, width) on a miss. On
-  // failure (AL==0), records `fault_index` and mem_addr as this call's return value /
-  // *fault_address_out and jumps straight to the shared epilogue -- every earlier instruction's
-  // effects (including this one's own flag write, if the fault is on a destination write-back) are
-  // already committed by that point, matching how seven_core's own handlers set flags before
-  // attempting the write-back (see add.cpp's handle_code_ADD_RM8_R8 -- set_add_flags runs before
-  // write_operand's fault check).
+  // A fault leaves every earlier effect committed, including this instruction's own flag write,
+  // matching how seven_core's handlers set flags before the write-back can fault.
   //
-  // Before ever making that call, tries a fast path: a single-page access whose page has a valid
-  // entry in Memory::jit_tlb, with the right permission bit set for this access's direction, is
-  // read/written directly against the cached host pointer -- no call, no argument marshalling, no
-  // callee prologue/epilogue. Falls through to the exact same slow path on ANY doubt at all
-  // (globally blocked by a hook/MMIO/passthrough, crosses a page boundary, this page isn't cached,
-  // or the cached permission bit doesn't allow this access) -- correctness never depends on the
-  // fast path firing, only throughput does. The slow-path trampolines populate/refresh the
-  // relevant slot on every call, so a miss now warms the cache for next time.
+  // The jit_tlb fast path falls through to the same slow path on any doubt at all, so correctness
+  // never depends on it firing.
   // The guest page range this block's own bytes occupy. instrs may be longer than what ends up
   // compiling, which only makes the range wider than it needs to be -- erring towards stopping the
   // block one time too many is free, erring the other way is the bug this guards.
@@ -369,22 +319,11 @@ std::optional<CompiledBlock> BlockCompiler::compile(std::span<const iced_x86::In
     a.jmp(epilogue);
     a.bind(ok);
     if (is_write) {
-      // The write moved the code epoch, i.e. it landed on an executable page and may have
-      // invalidated some compiled block. Only this block's own pages matter here -- a store that
-      // rewrites some other block is caught when that one is next resolved -- and both bounds are
-      // compile-time constants. r10 and call_target are both dead at this point and this is the
-      // slow path only; a write to an executable page never takes the fast path (see the
-      // execute-bit test above).
-      //
-      // The bounds go through call_target rather than being compared as immediates: cmp has no
-      // 64-bit immediate form, and a page index stops fitting a 32-bit one above 8TB, which is
-      // where an ordinary image gets loaded. asmjit refuses that encoding and emits nothing at all,
-      // which left both jumps below reading whatever flags the shr had set.
-      //
-      // Both ends of the store are tested, not just its first byte. A store beginning on the page
-      // below this block and running across the boundary into it rewrites the block's own bytes
-      // while its start page sits outside the range -- Memory::write happily spans two pages, and
-      // the jit_tlb fast path refuses a straddling access, so this is the path such a store takes.
+      // Only this block's own pages matter; a store rewriting another block is caught when that one
+      // is next resolved. Bounds go through call_target rather than immediates because cmp has no
+      // 64-bit immediate form and asmjit silently emits nothing when it refuses the encoding,
+      // leaving the jumps below reading the shr's flags. Both ends of the store are tested, since
+      // one starting on the page below can still straddle into this block.
       const auto unchanged = a.new_label();
       a.test(asmjit::x86::al, asmjit::imm(kAccessCodeEpochMoved));
       a.j(asmjit::x86::CondCode::kZ, unchanged);
@@ -415,15 +354,12 @@ std::optional<CompiledBlock> BlockCompiler::compile(std::span<const iced_x86::In
     a.bind(fast_done);
   };
 
-  // Emitted at the end of any instruction that stored to memory: if that store landed on an
-  // executable page, the instructions after it in this block may no longer be the ones it was
-  // compiled from, so stop here and let the caller re-resolve rip from scratch. The high bit marks
-  // this as a clean stop rather than the fault an early return normally means.
-  // A guest-supplied branch target that is not canonical is a #GP at the branch itself, with rip
-  // and rsp both left alone -- branch_target_fault in the interpreter's control_flow_internal.hpp.
-  // Reporting it down emit_mem_call's fault channel gets the right reason for free, since
-  // JitExecutor derives general_protection from a non-canonical fault address. sar by 47 leaves
-  // bits 63:47 sign-replicated, so a canonical target lands on 0 or -1 and nothing else does.
+  // Emitted after any store: if it landed on an executable page the rest of this block may no
+  // longer be what it was compiled from, so stop and let the caller re-resolve. The high bit marks
+  // it a clean stop rather than a fault.
+  // A non-canonical branch target is a #GP at the branch, rip and rsp untouched. Reporting it down
+  // emit_mem_call's fault channel gets the right reason for free. sar by 47 sign-replicates bits
+  // 63:47, so only a canonical target lands on 0 or -1.
   const auto emit_canonical_target_check = [&](std::size_t fault_index) {
     const auto ok = a.new_label();
     a.mov(call_target, scratch_dst);
@@ -714,16 +650,9 @@ std::optional<CompiledBlock> BlockCompiler::compile(std::span<const iced_x86::In
 
       const std::uint64_t dead = dead_flags_masks[i] & kAluStatusFlagsMask;
       const std::uint64_t live = shift.writable_flags_mask & ~dead;
-      // CF/PF/ZF/SF are architecturally well-defined for every masked count this compiler ever
-      // emits (masked count is always in [1, width*8-1], so shift_rm/rotate_left/rotate_right's
-      // "count < bits" branch is the only one that can ever apply) and match native hardware
-      // exactly -- safe to trust from the real pushfq. Same reasoning covers RCL/RCR's CF (which is
-      // all `hw_trusted` ever picks up for those two, since writable_flags_mask excludes PF/ZF/SF
-      // for them already) -- rotate_carry_left/right's own carry-out is architecturally well-defined
-      // and matches a real native rcl/rcr bit for bit. AF is deliberately excluded even though
-      // it's part of writable_flags_mask for SHL/SHR/SAR: seven always writes it false, but real
-      // hardware leaves it as whatever it already was, so it's handled the same way as OF -- never
-      // read off native EFLAGS, and simply left as 0 by omission (see below).
+      // CF/PF/ZF/SF are well-defined at every masked count this emits, so they can be trusted from
+      // the real pushfq. AF is excluded even though shifts write it: seven always writes false while
+      // hardware leaves it alone, so like OF it is never read off native EFLAGS.
       const std::uint64_t hw_trusted = live & (seven::kFlagCF | seven::kFlagPF | seven::kFlagZF | seven::kFlagSF);
       const bool of_live = shift.writes_of && (live & seven::kFlagOF) != 0;
 
@@ -1002,25 +931,9 @@ std::optional<CompiledBlock> BlockCompiler::compile(std::span<const iced_x86::In
           break;
         }
         case BranchKind::kJcc: {
-          // Same "hardware is the reference" trick this compiler already leans on for ALU flag
-          // WRITES, applied here to a branch DECISION instead: restore guest rflags into native
-          // EFLAGS and let the real hardware Jcc evaluate the SAME condition the interpreter's
-          // handle_code_Jxx_* functions test directly against ctx.state.rflags. Popping guest
-          // rflags into native EFLAGS means every bit of it is guest-controlled for the duration,
-          // so only the bits the condition actually reads get popped: CF/PF/AF/ZF/SF/OF, plus the
-          // reserved bit 1 that is architecturally always set. Everything else is masked off.
-          //
-          // This used to push guest rflags bit-for-bit, on the argument that TF cannot be set while
-          // compiled code runs because JitExecutor checks jit_bypass_eligible() first. That check is
-          // made once at block ENTRY and never re-evaluated, and POPFQ turned out to be eligible for
-          // the callout bridge -- so `popfq` inlined mid-block could set guest TF, and this popfq
-          // then loaded it into the REAL host EFLAGS, raising #DB inside generated code that has no
-          // unwind information registered. Three guest instructions killed the host process. POPFQ
-          // is no longer callout-eligible (it is in can_fault now), but an invariant this codegen
-          // cannot check for itself is the wrong thing to depend on, so the mask stands on its own.
-          // DF is masked out for the reason the cld below was added: left set it reverses every
-          // rep movs/stos the host runs afterward, CRT internals included. The cld stays as belt and
-          // braces now that the mask already clears it.
+          // Guest rflags goes into real EFLAGS so hardware evaluates the branch, so only the bits
+          // the condition reads are popped. Everything else is masked: guest TF would raise #DB
+          // inside generated code, and guest DF reverses every rep movs/stos the host runs next.
           constexpr std::uint32_t kBranchReadableFlags =
               0x001u /*CF*/ | 0x002u /*reserved, always 1*/ | 0x004u /*PF*/ | 0x010u /*AF*/ |
               0x040u /*ZF*/ | 0x080u /*SF*/ | 0x800u /*OF*/;

@@ -80,18 +80,11 @@ struct DescribedInstr {
 // any width it could not hold.
 constexpr int kScratchSlotBytes = 8;
 
-// Shift/rotate-by-1 and shift/rotate-by-imm8, register operand only -- memory forms of
-// shift/rotate stay out of scope (a separate extension, not added here). RCL/RCR join this same
-// compile-time-count path for their by-1/imm8 forms: like ROL/ROR, the count is masked by
-// shift_count_mask (0x1F/0x3F) at compile time, so "masked to zero -> decline, let the
-// interpreter take it" applies identically (see describe_shift below). RCL/RCR's own further
-// `% (bits+1)` reduction (rotate_carry_left/right in shift.cpp) is a no-op for every width this
-// compiler ever sees -- masked is always < bits+1 (31 < 33, 63 < 65) -- so masked_count is already
-// the exact rotation amount, same field DescribedShift already carries for ROL/ROR.
-// CL-form (all seven ops) is handled by a separate DescribedShiftCl/describe_shift_cl path below:
-// the count isn't known until runtime, so unlike this compile-time path it always compiles and
-// branches internally on whether the masked count is zero, and ROL/ROR's OF-write rule for
-// CL-form (always written when masked != 0) differs from the immediate-form rule just below.
+// Shift/rotate by 1 or imm8, register operand only. The count is masked at compile time, so a
+// masked-to-zero count declines and the interpreter takes it. RCL/RCR's extra % (bits+1) reduction
+// is a no-op at every width this sees. The CL form is separate (describe_shift_cl): its count is
+// only known at runtime, so it always compiles and branches internally, and ROL/ROR's OF rule
+// differs between the two.
 enum class ShiftRotateOp { kShl, kShr, kSar, kRol, kRor, kRcl, kRcr };
 
 struct DescribedShift {
@@ -99,16 +92,10 @@ struct DescribedShift {
   int width = 0;
   unsigned dst_index = 0;
   unsigned masked_count = 0;
-  // The subset of kAluStatusFlagsMask this SPECIFIC instruction can ever write, independent of
-  // liveness -- SHL/SHR/SAR always write all six (once the degenerate masked-count-0 case is
-  // rejected below); ROL/ROR only ever touch CF, plus OF but ONLY when the masked count is
-  // exactly 1 (ZF/SF/PF/AF are architecturally untouched by rotates -- not zeroed, not
-  // recomputed, genuinely left alone -- see rotate_left/rotate_right in shift.cpp, which never
-  // call set_flag for those four at all); RCL/RCR only ever touch CF and OF (unconditionally, same
-  // never-touched-ZF/SF/PF/AF shape as ROL/ROR -- see rotate_carry_left/right). Getting this wrong
-  // in either direction is a real correctness bug, not a style choice: excluding a flag this
-  // instruction DOES write would leave a stale value in place; including one it DOESN'T write
-  // would stomp a value some other instruction (or the caller) still needs.
+  // Which flags this instruction can write, independent of liveness. Shifts write all six; rotates
+  // leave ZF/SF/PF/AF genuinely untouched and only write CF, plus OF at a masked count of 1 for
+  // ROL/ROR or unconditionally for RCL/RCR. Wrong either way is a correctness bug: too few leaves a
+  // stale flag, too many stomps a live one.
   std::uint64_t writable_flags_mask = 0;
   bool writes_of = false;
 };
@@ -123,17 +110,10 @@ struct DescribedShiftCl {
   unsigned dst_index = 0;
 };
 
-// PUSH/POP, register, immediate, and now memory-operand forms (`push qword ptr [rax]`,
-// `pop qword ptr [rax]`) -- same addressing rules as every other memory operand in this file
-// (base+disp32, SIB, RIP-relative; no FS/GS, no 32-bit address size -- see
-// resolve_memory_operand). Long64 mode only, matching everything else here: PUSH/POP's default
-// operand size in 64-bit mode is always 64-bit (no 32-bit form is even encodable without a
-// REX.W-less override landing on the 16-bit form instead), so only the R64/RM64/IMM8/IMM32 Codes
-// are relevant. PUSH_RM64/POP_RM64 (the FF /6 and 8F /0 long-form encodings) carry EITHER a
-// register or a memory ModRM operand -- both handled below, distinguished by op0_kind(). Neither
-// instruction ever touches a flag (confirmed against push.cpp/pop.cpp -- neither handler calls
-// set_flag anywhere), so there's no flag-liveness interaction to reason about here at all, unlike
-// every ALU-shaped instruction above.
+// PUSH/POP in register, immediate and memory-operand forms, same addressing rules as everything
+// else here. Long64 only, so only the R64/RM64/IMM8/IMM32 codes matter, and PUSH_RM64/POP_RM64
+// carry either a register or a memory operand (distinguished by op0_kind()). Neither touches a
+// flag, so there is no liveness interaction at all.
 enum class PushPopKind { kPushReg, kPushImm, kPushMem, kPop, kPopMem };
 
 struct DescribedPushPop {
@@ -146,21 +126,11 @@ struct DescribedPushPop {
   MemOperand mem;         // valid for kPushMem/kPopMem
 };
 
-// Near control flow, direct and now indirect too, plus the JECXZ/LOOP family -- no far forms, no
-// RETF/IRET (mode-switching). Indirect JMP/CALL cover both the RM64 and RM32-labeled encodings
-// (register or base/SIB/RIP-relative memory target) -- see the comment on the JMP_RM64/CALL_RM64
-// case below for why RM32 has to be included too, not just RM64. Always compiled as the LAST
-// instruction of a span: unlike every other instruction this compiler supports, a branch changes
-// where execution continues, and this compiler has no notion of stitching two compiled blocks
-// together directly -- it relies on JitExecutor's existing rip-keyed cache to pick up whatever
-// runs next, the same way it already picks up an interpreter-fallback tail. That's also exactly
-// why compute_flag_liveness needs no changes for this: the interpreter's own block-lifting logic
-// already stops lifting at any non-`FlowControl::NEXT` instruction (see executor.cpp), so a branch
-// is already the last instruction in any liveness-computed span, and it never writes a flag itself
-// -- there is no way for it to sit between an elided write and its covering instruction. (LOOPE/
-// LOOPNE READ a flag -- ZF -- but flag_liveness.cpp already accounts for that read like any other,
-// and being the span's last instruction means there's no elided write downstream of it to worry
-// about either way.)
+// Near control flow plus the JECXZ/LOOP family; no far forms, no RETF/IRET. Always compiled as the
+// LAST instruction of a span, since nothing stitches two compiled blocks together -- JitExecutor's
+// rip-keyed cache picks up whatever runs next. That is also why flag liveness needs no changes: the
+// lifter already stops at any non-NEXT instruction, so a branch can never sit between an elided
+// write and its cover.
 enum class BranchKind { kJmp, kJcc, kCall, kRet, kJmpIndirect, kCallIndirect, kLoopFamily };
 
 // LOOP decrements the counter and branches iff it's still nonzero; LOOPE/LOOPNE additionally
