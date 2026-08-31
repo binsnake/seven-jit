@@ -23,12 +23,10 @@
 #define NOMINMAX
 #include <windows.h>
 
-// Differential tests for Phase 2's BlockCompiler: the compiled native path and the interpreter
-// must land on bit-identical CpuState for the same instructions and starting register values.
-// Correctness here rests on seven's ALU status flag bits matching real x86-64 EFLAGS bit
-// positions -- the compiler runs the actual native instruction and copies live flag bits straight
-// out of hardware, so this is really checking that assumption plus the operand/width decoding,
-// not re-deriving flag semantics independently.
+// Differential tests for BlockCompiler: the compiled path and the interpreter must land on
+// bit-identical CpuState. This rests on seven's flag bits matching real EFLAGS positions, since the
+// compiler runs the native instruction and copies live flag bits out of hardware, so what is really
+// checked is that assumption plus the operand and width decoding.
 
 namespace {
 
@@ -300,13 +298,10 @@ TEST(KuberaJit, ShiftRotateChainMatchesInterpreter) {
 }
 
 TEST(KuberaJit, ShiftMaskedCountZeroFallsBackToCalloutAndMatchesInterpreter) {
-  // shl eax, 32 masks to a count of 0 for a 32-bit destination (mask is 0x1F, not width-1) --
-  // architecturally the value and flags are unaffected, but the write-back still has to happen for
-  // 32-bit zero-extension (see shift_rm's comment in shift.cpp). BlockCompiler's own shift codegen
-  // doesn't special-case that no-op path and declines it, same as any other instruction it doesn't
-  // know how to compile -- but it's register-only and can't fault, so the callout bridge picks it
-  // up and routes it through the interpreter's own (already-correct) handler instead of dropping
-  // it to the interpreter and stopping native compilation there.
+  // shl eax, 32 masks to a count of 0, which leaves the value and flags alone but still performs the
+  // write-back for 32-bit zero-extension. The shift codegen declines that path, but it is
+  // register-only and cannot fault, so the callout bridge routes it through the interpreter's own
+  // handler rather than ending the block.
   const std::vector<std::uint8_t> bytes = {
       0x01, 0xC8,        // add eax, ecx
       0xC1, 0xE0, 0x20,  // shl eax, 32  (32 & 31 == 0)
@@ -532,12 +527,9 @@ TEST(KuberaJit, RclPreservesOtherFlagsAndAlwaysWritesOf) {
 }
 
 TEST(KuberaJit, MemoryOperandsMatchInterpreter) {
-  // Covers all four memory-operand shapes BlockCompiler now describes: memory source (add
-  // eax,[rbx+8]), memory destination with a register source (add [rbx+8],eax), memory source with
-  // no write-back (cmp eax,[rbx+8]), and memory destination with an immediate source
-  // (add dword [rbx+8],5) -- then the same register-vs-memory pair again at 64-bit width. rbx holds
-  // the base address throughout; base+disp8 addressing only (no SIB, no RIP-relative -- out of
-  // scope).
+  // All four memory-operand shapes: memory source, memory destination with a register source,
+  // memory source with no write-back, and memory destination with an immediate. Then the same pair
+  // at 64-bit width. base+disp8 addressing only.
   constexpr std::uint64_t kDataBase = 0x2000;
   const std::vector<std::uint8_t> bytes = {
       0x03, 0x43, 0x08,        // add eax, [rbx+8]
@@ -633,13 +625,10 @@ TEST(KuberaJit, MemoryFastPathTlbEngagesOnRepeatedAccessToSameAddress) {
 }
 
 TEST(KuberaJit, MemoryFastPathTlbDeclinesPageStraddlingAccessAndStaysCorrect) {
-  // add rax, [rbx+0xFFC] with rbx pointing 4 bytes from the end of a page -- an 8-byte access here
-  // covers offsets 0xFFC..0x1003, genuinely spanning into the NEXT page (0xFFC + 8 == 0x1004 >
-  // 0x1000; note 0xFF8 would NOT straddle -- 0xFF8 + 8 == 0x1000 exactly, still fully the last 8
-  // bytes of THIS page, which is why this test deliberately doesn't use that boundary value). The
-  // fast path's single-page check must decline this on every run (never populate or hit a slot for
-  // it), always falling through to the ordinary trampoline/Memory::read path, which already knows
-  // how to walk a multi-page access.
+  // add rax, [rbx+0xFFC] with rbx four bytes from the end of a page, so an 8-byte access covers
+  // 0xFFC..0x1003 and genuinely spans into the next page. 0xFF8 would not straddle, which is why it
+  // is avoided here. The fast path's single-page check must decline this every time and fall through
+  // to Memory::read, which knows how to walk a multi-page access.
   const std::vector<std::uint8_t> bytes = {0x48, 0x03, 0x83, 0xFC, 0x0F, 0x00, 0x00};  // add rax, [rbx+0xFFC]
   const auto instrs = decode_all(bytes);
   ASSERT_EQ(instrs.size(), 1u);
@@ -672,14 +661,10 @@ TEST(KuberaJit, MemoryFastPathTlbDeclinesPageStraddlingAccessAndStaysCorrect) {
 }
 
 TEST(KuberaJit, MemoryFastPathTlbStaysBlockedWhileAccessHookRegisteredThenResumes) {
-  // The fast path is a BlockCompiler-level shortcut, entirely below JitExecutor's own
-  // jit_bypass_eligible() gate (which never even reaches compiled code at all once any access hook
-  // is registered) -- CompiledBlock::run() can be, and in this file routinely is, called directly
-  // without going through JitExecutor. So emit_mem_call's own jit_fast_path_blocked check is the
-  // ONLY thing standing between a compiled memory access and silently bypassing a hook Memory
-  // itself has no other way to know matters here -- the load-bearing safety property for this
-  // feature, the same role HintedSuccessorStillDetectsSelfModifyingWriteBeforeReuse plays for
-  // block chaining.
+  // The fast path sits below JitExecutor's jit_bypass_eligible() gate, and CompiledBlock::run() is
+  // routinely called directly without going through JitExecutor at all. emit_mem_call's own
+  // jit_fast_path_blocked check is therefore the only thing between a compiled access and silently
+  // bypassing a hook, which makes it the load-bearing safety property for this feature.
   const std::vector<std::uint8_t> bytes = {0x03, 0x43, 0x08};  // add eax, [rbx+8]
   const auto instrs = decode_all(bytes);
   ASSERT_EQ(instrs.size(), 1u);
@@ -729,12 +714,9 @@ TEST(KuberaJit, MemoryFastPathTlbStaysBlockedWhileAccessHookRegisteredThenResume
 }
 
 TEST(KuberaJit, MidBlockMemoryFaultPreservesEarlierEffectsAndReportsFaultingAddress) {
-  // add eax, ecx ; add eax, [rbx+0x7F] -- rbx points at an address that's never mapped, so the
-  // second instruction faults. The point: the FIRST instruction's flag write must already be
-  // committed when the block stops (compute_flag_liveness's can_fault() classifier is what keeps
-  // it live instead of eliding it as "covered" by the second instruction -- see the dead_masks
-  // assertion below), and run() must report exactly 1 instruction completed plus the faulting
-  // guest address, not silently succeed or corrupt state.
+  // The second instruction faults on an unmapped address, so the first one's flag write must already
+  // be committed when the block stops. can_fault() is what keeps it live instead of eliding it as
+  // covered, and run() must report exactly one instruction completed plus the faulting address.
   const std::vector<std::uint8_t> bytes = {
       0x01, 0xC8,        // add eax, ecx
       0x03, 0x43, 0x7F,  // add eax, [rbx+0x7F]
@@ -2317,13 +2299,10 @@ TEST(KuberaJit, RclMaskedCountZeroFallsBackToCalloutAndMatchesInterpreter) {
 }
 
 TEST(KuberaJit, ClFormShiftRotateChainMatchesInterpreter) {
-  // All seven CL-form ops (SHL/SHR/SAR/ROL/ROR/RCL/RCR), both widths -- `mov cl, imm8` sets a
-  // fresh count before each op so they don't entangle. Two of the counts (0x43, 0x49, 0x23, 0xC8)
-  // are deliberately > the operand's own mask, to exercise trusting native hardware's own CL
-  // masking rather than pre-masking it in codegen. ROL/ROR specifically use masked counts > 1
-  // (3, 3, 8) -- CL-form writes OF unconditionally whenever masked != 0, unlike the imm8/by-1
-  // path's masked-count-== 1-only gate, so this is the one place that difference would surface as
-  // a mismatch against the interpreter if codegen ever reused the wrong rule.
+  // All seven CL-form ops at both widths, with a fresh count before each so they do not entangle.
+  // Some counts deliberately exceed the operand's mask, to exercise trusting hardware's own CL
+  // masking. ROL/ROR use masked counts above 1, where CL-form writes OF unconditionally unlike the
+  // imm8 path, so this is where reusing the wrong rule would show up.
   const std::vector<std::uint8_t> bytes = {
       0xB1, 0x03,              // mov cl, 3
       0xD3, 0xE0,              // shl eax, cl
@@ -2384,14 +2363,10 @@ TEST(KuberaJit, ClFormShiftRotateChainMatchesInterpreter) {
 }
 
 TEST(KuberaJit, ClFormMaskedCountZeroStillCompilesAndMatchesInterpreter) {
-  // Unlike the imm8/by-1 path (which decides masked-to-zero at compile time and simply declines,
-  // see ShiftMaskedCountZeroFallsBackToCalloutAndMatchesInterpreter/
-  // RclMaskedCountZeroFallsBackToCalloutAndMatchesInterpreter above), CL-form can't know the count
-  // until runtime -- so a masked-to-zero count here has to be a real compiled branch, not a
-  // decline. All three ops below hit that branch; the block must still compile every instruction
-  // natively (instructions_compiled() == instrs.size(), no callout fallback) while producing the
-  // same unaffected-value/unaffected-flags result as the interpreter, including the
-  // architecturally-required write-back (32-bit zero-extension for the first two).
+  // The imm8 path decides masked-to-zero at compile time and declines; CL-form cannot know the count
+  // until runtime, so it has to be a real compiled branch. All three ops hit it, and the block must
+  // still compile everything natively while matching the interpreter, including the required
+  // write-back.
   const std::vector<std::uint8_t> bytes = {
       0x01, 0xC8,        // add eax, ecx
       0xB1, 0x20,        // mov cl, 32        (masked for 32-bit: 32 & 0x1F == 0)
@@ -2468,13 +2443,11 @@ TEST(KuberaJit, ControlFlowRedirectingInstructionsAreNotInlinedAsCallouts) {
   }
 }
 
-// POPFQ writes guest rflags wholesale, and TF is not among the bits its handler forces. It also has
-// no explicit memory operand and op_count() == 0, so it slipped past can_fault and was therefore
-// eligible for the callout bridge -- inlined into a compiled block. The Jcc codegen right after it
-// pops guest rflags into the REAL host EFLAGS to evaluate the branch, so three guest instructions
-// (push imm; popfq; jcc) set the host's own trap flag and raised #DB inside generated code that has
-// no unwind information registered. Keeping POPFQ out of a compiled block is the root fix; the mask
-// on the Jcc's popfq is the independent one.
+// POPFQ writes guest rflags wholesale and TF is not among the bits its handler forces. With no
+// memory operand and op_count() == 0 it slipped past can_fault and reached the callout bridge, and
+// the Jcc codegen after it pops guest rflags into the real host EFLAGS, so three guest instructions
+// set the host's own trap flag inside code with no unwind information. Keeping POPFQ out of a block
+// is the root fix; the mask on the Jcc's popfq is independent.
 TEST(KuberaJit, PopfqIsNeverInlinedIntoACompiledBlock) {
   const std::vector<std::uint8_t> bytes = {
       0x48, 0xFF, 0xC0,  // inc rax        -- compiles natively
@@ -2860,14 +2833,10 @@ TEST(KuberaJit, AWarmWriteOnlyPageReadsTheSameWayItDoesInTheInterpreter) {
       << "one of them faulted and the other did not";
 }
 
-// The mirror image, and the one that actually bites. A read-only page gets its slot warmed by a
-// load, which caches permissions that do not include write. Every later store to that page has to
-// keep failing the fast path's write gate and fall through to the slow path that refuses it.
-//
-// Unlike the read gate, this one cannot be checked by tightening it: a fast path that declines an
-// access simply defers to the slow path, which reaches the same answer. It is the loosening
-// direction that matters, and a loosened write gate here is a direct write through a cached host
-// pointer to a page the guest was told it may not write.
+// The mirror image, and the one that bites. A load warms a read-only page's slot with permissions
+// that exclude write, so every later store must keep failing the fast path's write gate. Only the
+// loosening direction matters here, since a declined access just defers to the slow path, and a
+// loosened write gate is a direct write to a page the guest was told it may not write.
 TEST(KuberaJit, AWarmReadOnlyPageStillRefusesAStore) {
   constexpr std::uint64_t kDataBase = 0x2000;
   constexpr auto kReadOnly = static_cast<seven::MemoryPermissionMask>(seven::MemoryPermission::read);
@@ -2916,13 +2885,10 @@ TEST(KuberaJit, AWarmReadOnlyPageStillRefusesAStore) {
   EXPECT_EQ(stored(), kOriginal) << "compiled code stored into a read-only page";
 }
 
-// The emitted store is only eligible on a page that is not executable: a write to an executable
-// page has to go down the slow path, because that is where Memory::write moves the code epoch and
-// so where a self-modifying store gets a chance to invalidate a cached block.
-//
-// PUSH is the instruction that can tell this apart. It writes and reads nothing, so the change in
-// jit_fast_path_hits across one is attributable to the store alone -- an ordinary read-modify-write
-// would have its load counted too and prove nothing about which half engaged.
+// The emitted store is only eligible on a non-executable page, since Memory::write is where the code
+// epoch moves and a self-modifying store gets its chance to invalidate a cached block. PUSH tells
+// this apart because it reads nothing, so the change in jit_fast_path_hits belongs to the store
+// alone.
 TEST(KuberaJit, TheEmittedStoreIsUsedOnDataPagesAndNeverOnExecutableOnes) {
   const std::vector<std::uint8_t> bytes = {0x50};  // push rax
   const auto instrs = decode_all(bytes);
@@ -2953,14 +2919,10 @@ TEST(KuberaJit, TheEmittedStoreIsUsedOnDataPagesAndNeverOnExecutableOnes) {
       << "a store to an executable page took the fast path, so it could not have moved the code epoch";
 }
 
-// seven_core's handlers commit flags before attempting a write-back, so an instruction that faults
-// on its store still leaves its flags behind. The instruction that would have overwritten them
-// never runs, which makes that write observable and therefore live -- but flag liveness used to
-// decide it was dead, because the fault-capable case only protected writes made EARLIER in the
-// block, not the faulting instruction's own.
-//
-// Found by the fault-agreement fuzz lane. xor writes the flags, sar would overwrite them, and the
-// xor's store into a read-only page means it never gets there.
+// Handlers commit flags before the write-back, so an instruction that faults on its store still
+// leaves its flags behind and its cover never runs. Liveness called that write dead, because the
+// fault-capable case only protected earlier writes. Found by the fault-agreement fuzz lane: the xor
+// writes the flags, the sar would overwrite them, and the xor's store never lands.
 TEST(KuberaJit, AFaultingStoreStillLeavesItsFlagsBehind) {
   const std::vector<std::uint8_t> bytes = {0x31, 0x55, 0x26, 0x48, 0xD1, 0xFF};  // xor [rbp+0x26],edx; sar rdi,1
   constexpr std::uint64_t kReadOnlyBase = 0x2000;
@@ -4027,12 +3989,10 @@ TEST(KuberaJit, DR7WithNoBreakpointsArmedDoesNotDisableTheJit) {
   EXPECT_EQ(std::get<2>(armed), 0u) << "an armed breakpoint must not run compiled blocks";
 }
 
-// The block's own page range reaches the emitted code as the two operands of a `cmp r64, imm`, and
-// cmp has no 64-bit immediate form. A page index stops fitting one as soon as the guest runs above
-// 8TB, which is exactly where a Windows image is ordinarily loaded -- asmjit refuses the encoding,
-// nothing here checks what it returned, and the two conditional jumps that follow are left reading
-// whatever flags the `shr` before them happened to set. The store then never marks the block as
-// having rewritten itself, and the rest of the block runs the bytes it was compiled from.
+// The block's page range reaches the emitted code as `cmp r64, imm`, which has no 64-bit immediate
+// form. A page index stops fitting one above 8TB, exactly where a Windows image loads: asmjit refuses
+// the encoding, nothing checks the return, and the jumps after it read whatever the preceding shr
+// set. The store then never marks the block as self-rewritten.
 TEST(KuberaJit, AStoreOntoItsOwnPageStopsTheBlockAtAHighGuestAddress) {
   constexpr std::uint64_t kHighBase = 0x0000'7FF8'0000'0000ull;
   static_assert(kHighBase / seven::Memory::kPageSize > 0x7FFF'FFFFull,
@@ -4081,11 +4041,9 @@ TEST(KuberaJit, AStoreOntoItsOwnPageStopsTheBlockAtAHighGuestAddress) {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Re-derives, by actually compiling, which instructions the callout bridge will inline today.
-// classify_callout's gates are spread across four different predicates in three repositories
-// (iced's flow_control stub, Executor::is_trap_instruction, seven::can_fault, and this compiler's
-// own redirects_control_flow), and every one of them has been wrong at least once. Reading them is
-// not the same as asking the compiler.
+// Re-derives, by compiling, which instructions the callout bridge inlines today. classify_callout's
+// gates live in four predicates across three repositories and every one has been wrong at least
+// once, so reading them is not the same as asking the compiler.
 namespace {
 
 struct BridgeProbe {
@@ -4234,12 +4192,10 @@ TEST(KuberaJit, SystemAndPortInstructionsAreNeverInlinedByTheBridge) {
 }
 
 // ---------------------------------------------------------------------------------------------
-// x87 register forms are the largest block of newly-reachable callout-bridge traffic, and their
-// handlers now save and restore two softfloat globals around every operation. Host state that
-// survives a guest instruction is the bug class that produced the DF/popfq leak, so this runs the
-// same random x87 chains through JitExecutor and the plain interpreter and compares the whole
-// architectural x87 file, not just the registers an ALU test would look at -- plus the two globals
-// themselves, which no state comparison would ever notice.
+// x87 register forms are the largest block of newly-reachable bridge traffic, and their handlers
+// save and restore two softfloat globals around every operation. Host state surviving a guest
+// instruction is the bug class behind the DF/popfq leak, so this compares the whole architectural
+// x87 file plus the globals themselves, which no state comparison would notice.
 TEST(KuberaJit, X87ChainsThroughTheBridgeMatchTheInterpreter) {
   constexpr std::uint64_t kX87Base = 0x1000;
   std::mt19937_64 rng(0xF00D'1234'5678'9ABCull);
@@ -4337,12 +4293,10 @@ TEST(KuberaJit, X87ChainsThroughTheBridgeMatchTheInterpreter) {
 }
 
 // The decoder now produces LES, LDS and BOUND where it used to report a decode error, and BOUND
-// dispatches #BR through the guest stack. The expectation is that this is invisible to a long-mode
-// compiler, which is worth confirming rather than assuming: 0xC4/0xC5/0x62 are the VEX and EVEX
-// prefixes at bitness 64, so the three opcodes have no long-mode encoding at all, and everything
-// they could decode to instead either declines or carries a memory operand that can_fault() already
-// keeps off the callout bridge. compile_at refusing every mode but long64 is the second layer, and
-// is covered separately by the compat32 tests in kubera_jit_executor_tests.cpp.
+// dispatches #BR through the guest stack. That should be invisible to a long-mode compiler, since
+// those opcodes are the VEX and EVEX prefixes at bitness 64 and anything they decode to instead
+// either declines or carries a memory operand can_fault() keeps off the bridge. compile_at refusing
+// every mode but long64 is the second layer, covered in kubera_jit_executor_tests.cpp.
 TEST(KuberaJit, BoundLesAndLdsHaveNoLongModeEncodingToReach) {
   const std::vector<std::vector<std::uint8_t>> leads = {
       {0x62, 0x00, 0x00, 0x00}, {0x62, 0x01, 0x02, 0x03}, {0xC4, 0x00, 0x00, 0x00},
@@ -4361,13 +4315,10 @@ TEST(KuberaJit, BoundLesAndLdsHaveNoLongModeEncodingToReach) {
   }
 }
 
-// Assignment is a mutator too, and its guard (cache_owner_) is an address, which the header's own
-// argument for instance_id() says is not safe to identify an object by. A Memory assigned from a
-// copy of itself gets its own address back, so the guard matches and the inherited jit_tlb survives
-// pointing at another object's storage, which compiled code then reads directly.
-//
-// `keeper` moves the original pages out first so the store is observable rather than a plain
-// use-after-free; a map move relocates the map, not its nodes.
+// Assignment is a mutator too, and its guard is an address, which the header's own argument for
+// instance_id() says cannot identify an object. A Memory assigned from a copy of itself gets its own
+// address back, so the guard matches and the inherited jit_tlb survives naming another object's
+// storage. `keeper` moves the original pages out first so the store is observable.
 TEST(KuberaJit, AJitStoreCannotReachAMemoryItsOwnerWasCopiedFrom) {
   constexpr std::uint64_t kDataBase = 0x2000;
   constexpr std::uint64_t kDataPage = kDataBase / seven::Memory::kPageSize;

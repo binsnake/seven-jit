@@ -23,13 +23,10 @@
 
 namespace {
 
-// Deliberately up where a real image gets loaded rather than at a token low address. A guest RIP
-// below 2^43 keeps its page index inside a 32-bit immediate, and codegen that only breaks past
-// that point is invisible to a corpus that never leaves page 1 -- which is exactly how the
-// self-modification guard came to be emitted as an unencodable cmp r64, imm64 and silently
-// dropped by the assembler. The three move together: RIP-relative operands encode
-// kDataBase - next_rip as a disp32, so the distances between them have to stay small even though
-// the region itself does not.
+// Deliberately up where a real image loads. A guest RIP below 2^43 keeps its page index inside a
+// 32-bit immediate, so codegen that only breaks past that is invisible to a corpus never leaving
+// page 1, which is how the self-modification guard came to be an unencodable cmp silently dropped by
+// the assembler. The three move together, since RIP-relative operands encode a disp32.
 constexpr std::uint64_t kBase = 0x0000'7FF8'0000'1000;
 constexpr std::uint64_t kDataBase = 0x0000'7FF8'0000'2000;
 constexpr std::uint64_t kStackMid = 0x0000'7FF8'0000'5000;
@@ -299,12 +296,9 @@ void emit_callout_op(std::vector<std::uint8_t>& out, CalloutOp op, int width, in
   }
 }
 
-// One random instruction from the pool BlockCompiler is expected to ALWAYS compile (natively or
-// via the callout bridge, never a decline) -- see the category list in BlockCompiler's class doc
-// comment. Memory-operand shifts/rotates are deliberately excluded: they're the one category still
-// in scope elsewhere that BlockCompiler declines (register operand only), so generating one here
-// would violate the always-fully-compiles invariant these tests rely on rather than exercise a real
-// gap.
+// One random instruction from the pool BlockCompiler always compiles, natively or via the bridge.
+// Memory-operand shifts and rotates are excluded: they are the one in-scope category it declines, so
+// generating one would break the invariant these tests rely on rather than exercise a gap.
 void emit_random_instruction(std::vector<std::uint8_t>& out, Rng& rng) {
   std::uniform_int_distribution<int> category(0, 14);
   std::uniform_int_distribution<int> op_dist(0, kAluOpCount - 1);
@@ -632,13 +626,10 @@ TEST(KuberaJitFuzz, RandomSelfModifyingChainsMatchInterpreter) {
   }
 }
 
-// Both lanes above require that nothing faults, so neither says anything about the case an
-// embedder's isolation actually rests on: when an access is refused, is it refused the same way in
-// both engines? A compiled block that faults one instruction later than the interpreter has run an
-// access the guest was not entitled to.
-//
-// Same chains, but rbp's page is read-only, so a large share of the generated stores are refused.
-// The interesting comparison is no longer the final state alone but where each engine stopped.
+// Both lanes above require that nothing faults, so neither covers the case isolation actually rests
+// on: a compiled block that faults one instruction later than the interpreter has run an access the
+// guest was not entitled to. Same chains with rbp's page read-only, so the comparison is no longer
+// the final state alone but where each engine stopped.
 TEST(KuberaJitFuzz, RandomChainsFaultAtTheSamePlaceAsTheInterpreter) {
   Rng rng(kDefaultSeed ^ 0x0DD0'FACEull);
   std::uniform_int_distribution<int> length_dist(kMinChainLength, kMaxChainLength);
@@ -792,14 +783,10 @@ TEST(KuberaJitFuzz, RandomChainsFaultTogetherWhenOperandsRunOutOfBounds) {
   EXPECT_GT(faulted, 0) << "no chain ever ran out of bounds, so the bounds-check fault path went untested";
 }
 
-// The lane above drives BlockCompiler directly, which leaves rip alone -- JitExecutor is what
-// advances it, by summing the lengths of however many instructions actually retired. On the fault
-// path that sum is the only thing deciding which guest bytes run next, and until now it was covered
-// only by a handful of hand-written cases. A rip that comes out one instruction off after a refused
-// store puts the guest somewhere it never asked to be.
-//
-// So: same chains, same read-only data page, but through the full JitExecutor (cache, block
-// chaining, fault path) against the interpreter, and this time rip is part of the comparison.
+// The lane above drives BlockCompiler directly, which leaves rip alone; JitExecutor advances it by
+// summing the retired lengths, and on the fault path that sum is the only thing deciding which bytes
+// run next. Same chains and same read-only page, but through the full executor, with rip part of the
+// comparison.
 TEST(KuberaJitFuzz, JitExecutorAndInterpreterAgreeAcrossRefusedStores) {
   Rng rng(kDefaultSeed ^ 0x1CE0'BEEFull);
   std::uniform_int_distribution<int> length_dist(kMinChainLength, kMaxChainLength);
@@ -880,14 +867,11 @@ TEST(KuberaJitFuzz, AMemoryOperandShiftIsDeclinedSoTheFallbackLaneHasSomethingTo
          "tests nothing new";
 }
 
-// Every lane so far generates only forms BlockCompiler fully compiles, so JitExecutor's interpreter
-// fallback -- end the block early on a declined instruction, run that one through the interpreter,
-// resume compiling after it -- had no randomized coverage. That boundary is where state has to be
-// handed off intact in both directions: the compiled prefix's register/flag/memory writes have to be
-// visible to the interpreter step, and the interpreter step's writes have to be visible to the
-// resumed block. generate_chain_with_a_decline splices exactly one declined memory-operand shift into
-// each chain to force it, and the data page is writable here (unlike the refused-stores lane) so the
-// declined instruction genuinely runs and its memory effect is part of what gets compared.
+// Every lane so far generates only forms BlockCompiler fully compiles, leaving the interpreter
+// fallback -- end the block, run the declined instruction, resume compiling -- without randomized
+// coverage. State has to hand off intact in both directions across that boundary.
+// generate_chain_with_a_decline splices exactly one declined shift into each chain, and the data page
+// is writable here so it genuinely runs and its memory effect is compared.
 TEST(KuberaJitFuzz, JitExecutorAgreesWithInterpreterAcrossADeclinedInstruction) {
   Rng rng(kDefaultSeed ^ 0xDEC1'11E5ull);
   std::uniform_int_distribution<int> length_dist(kMinChainLength, kMaxChainLength);
@@ -1343,12 +1327,10 @@ TEST(KuberaJitFuzz, EveryAddressingFormTheGeneratorEmitsIsCompiledNatively) {
   }
 }
 
-// The mirror of the check above for the callout-bridged forms: each of INC/DEC/NOT/NEG/TEST reg has
-// to compile to a full one-instruction block. BlockCompiler has no native codegen for any of them,
-// so a block that compiles is a block that inlined the callout -- which is the whole reason they are
-// in the generator. If a later change adds native codegen for one, this still passes but the callout
-// path quietly loses its only randomized coverage; this lane at least keeps the "does not decline"
-// half honest, the same way the native lane above does.
+// The mirror of the check above for the bridged forms: each has to compile to a full one-instruction
+// block, and since none has native codegen, a block that compiles is one that inlined the callout.
+// Adding native codegen for one would still pass while quietly costing the bridge its only
+// randomized coverage, so this at least keeps the does-not-decline half honest.
 TEST(KuberaJitFuzz, EveryCalloutFormTheGeneratorEmitsCompilesThroughTheBridge) {
   for (int o = 0; o < kCalloutOpCount; ++o) {
     const auto op = static_cast<CalloutOp>(o);
@@ -1374,13 +1356,11 @@ TEST(KuberaJitFuzz, EveryCalloutFormTheGeneratorEmitsCompilesThroughTheBridge) {
   }
 }
 
-// The random chains above always point their memory operands near kDataBase, so they never build
-// the two addresses an attacker would actually reach for: one that wraps past 2^64, and one that
-// crosses the canonical boundary. Both matter because the fast path derives its slot key and its
-// offset from the address by shifting and masking (rip >> 12, addr & 0xFFF), and either shape can
-// make those agree with a mapped page the guest was never given. Each case runs the same single
-// [rbp+disp] load compiled and interpreted and requires them to agree. Every address here is
-// unmapped, non-canonical, or wrapped, so agreeing means both refuse and rax is left alone.
+// The random chains always point near kDataBase, so they never build the two addresses worth
+// reaching for: one wrapping past 2^64 and one crossing the canonical boundary. Both matter because
+// the fast path derives its slot key and offset by shifting and masking, and either shape can make
+// those agree with a page the guest was never given. Every address here is unmapped, non-canonical
+// or wrapped, so agreeing means both refuse.
 TEST(KuberaJitFuzz, AddressWrapAndNonCanonicalOperandsAreRefusedByBothEngines) {
   struct Case {
     std::uint64_t rbp;

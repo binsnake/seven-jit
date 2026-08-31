@@ -17,33 +17,24 @@ class Memory;
 namespace seven_jit {
 
 namespace detail {
-// Where the callout bridge parks the stop reason of a handler that came back non-none, for
-// CompiledBlock::run() to pick up. Without it every early stop looked like a memory fault to the
-// caller, so a #DE out of a register-form DIV, or a genuinely unimplemented opcode, was reported
-// as a page fault. Thread-local because a compiled block runs on the calling thread.
+// Where the callout bridge parks a handler's non-none stop reason for CompiledBlock::run(). Without
+// it every early stop looked like a memory fault, so a register-form #DE reported a page fault.
 [[nodiscard]] seven::StopReason& callout_stop_reason() noexcept;
 
-// Where a trampoline parks an exception thrown by an embedder callback (an MMIO device model, a
-// passthrough) so JitExecutor::run() can rethrow it once no compiled block is on the stack any
-// more. A compiled block carries no unwind info -- jit_unwind.hpp's registration is off -- so a C++
-// exception propagating through its frame desynchronises the OS unwinder, which reads the frame as
-// a leaf and walks a return address that isn't there. The result is an unrecoverable terminate the
-// embedder cannot catch with try/catch or __except around run(). Catching at the C ABI boundary and
-// returning failure instead lets the block leave through its own ret, so the exception travels only
-// across ordinary C++ frames. Thread-local for the same reason callout_stop_reason() is.
+// Where a trampoline parks an exception thrown by an embedder callback, so run() can rethrow it once
+// no compiled block is on the stack. A compiled block carries no unwind info, so an exception
+// propagating through its frame desynchronises the OS unwinder into an uncatchable terminate.
+// Catching at the C ABI boundary lets the block leave through its own ret instead.
 [[nodiscard]] std::exception_ptr& pending_host_exception() noexcept;
 }  // namespace detail
 
-// A compiled prefix of a lifted block, run directly against the given CpuState and Memory. It can
-// stop early on a memory fault or an unimplemented callout, reporting how many instructions
-// completed plus an address to build an ExceptionInfo from. Earlier effects are already committed,
-// exactly as far as the interpreter would have got. rip and traps are left to the caller.
+// A compiled prefix of a lifted block, run against the given CpuState and Memory. It can stop early
+// on a fault or an unimplemented callout, reporting how many instructions completed and an address.
+// Earlier effects are committed exactly as far as the interpreter would have got.
 class CompiledBlock {
  public:
-  // Returns the number of instructions that fully completed (0..instructions_compiled()). If
-  // that's less than instructions_compiled(), the instruction at that index stopped early (a
-  // memory fault, or a callout that turned out unsupported) and *fault_address_out holds the
-  // address to report for it.
+  // How many instructions fully completed. Below instructions_compiled() the one at that index
+  // stopped early and *fault_address_out holds the address to report for it.
   using EntryFn = std::uint64_t (*)(seven::CpuState* state, seven::Memory* memory, std::uint64_t* fault_address_out);
 
   struct RunResult {
@@ -51,10 +42,8 @@ class CompiledBlock {
     std::optional<std::uint64_t> fault_address;
     // none for a memory fault in compiled code; otherwise the reason the callout'd handler gave.
     seven::StopReason stop_reason = seven::StopReason::none;
-    // Set when the block stopped short of its full span without anything going wrong: a store it
-    // performed landed on an executable page, so the instructions after it may no longer be the
-    // ones it was compiled from. Everything up to and including that store is committed; the caller
-    // just has to advance rip by what completed and resolve the next block afresh.
+    // Set when the block stopped short with nothing wrong: a store landed on an executable page, so
+    // what follows may no longer be what was compiled. Everything up to that store is committed.
     bool code_changed = false;
   };
 
@@ -76,11 +65,8 @@ class CompiledBlock {
   // lives somewhere else, and that is the sort of property worth checking rather than assuming.
   [[nodiscard]] const void* entry_address() const noexcept { return reinterpret_cast<const void*>(entry_); }
   [[nodiscard]] std::size_t instructions_compiled() const noexcept { return instructions_compiled_; }
-  // True if the last compiled instruction is a direct near JMP/Jcc/CALL/RET. When it is, and
-  // run()'s RunResult reports full completion (no fault), the compiled code has already written
-  // the correct next `state.rip` itself (the branch target, or the not-taken fallthrough) --
-  // the caller must NOT also advance rip by summed instruction lengths the way it would for a
-  // pure straight-line block.
+  // True if the last compiled instruction is a direct near JMP/Jcc/CALL/RET, in which case a fully
+  // completed run has already written the next rip itself and the caller must not advance it again.
   [[nodiscard]] bool ends_in_branch() const noexcept { return ends_in_branch_; }
 
   [[nodiscard]] RunResult run(seven::CpuState& state, seven::Memory& memory) const noexcept {
@@ -112,13 +98,10 @@ class CompiledBlock {
   std::shared_ptr<void> runtime_keepalive_;
 };
 
-// Compiles a supported prefix of a lifted block to native code; classify_* in jit_classify.cpp
-// decides what is accepted, and anything else either calls out to the interpreter's handler or ends
-// the block. A branch is always the last instruction emitted. Unsupported addressing declines rather
-// than computing a wrong address, since no segment base is ever applied.
-//
-// Flag elision relies on seven::kFlag* sharing real EFLAGS bit positions (types.hpp): compiled code
-// runs the real instruction and copies live flag bits out of hardware.
+// Compiles a supported prefix of a lifted block to native code, with classify_* deciding what is
+// accepted and anything else calling out or ending the block. A branch is always last, and
+// unsupported addressing declines rather than computing a wrong address since no segment base is
+// applied. Flag elision relies on seven::kFlag* sharing real EFLAGS bit positions.
 class BlockCompiler {
  public:
   BlockCompiler();
@@ -126,10 +109,8 @@ class BlockCompiler {
   BlockCompiler(const BlockCompiler&) = delete;
   BlockCompiler& operator=(const BlockCompiler&) = delete;
 
-  // Swaps in a fresh JitRuntime. Outstanding CompiledBlocks keep the old one alive through their
-  // own keepalive reference, so this is safe to call with blocks still around; it just means no new
-  // compile shares it. A caller reclaiming in bulk should drop its last references at the same time
-  // so the old runtime's refcount reaches zero and it frees by ordinary destruction.
+  // Swaps in a fresh JitRuntime. Outstanding blocks keep the old one alive through their keepalive,
+  // so a bulk reclaim should drop its last references at the same time to let it free.
   void reset();
 
   // instrs and dead_flags_masks must be the same length, in program order. Returns std::nullopt
@@ -138,10 +119,8 @@ class BlockCompiler {
   [[nodiscard]] std::optional<CompiledBlock> compile(std::span<const iced_x86::Instruction* const> instrs,
                                                        std::span<const std::uint64_t> dead_flags_masks);
 
-  // Blocks this compiler has emitted since the last reset(), which is the same thing as how many
-  // separate allocations the current JitRuntime is holding. A caller bounding executable-memory
-  // growth wants this rather than its own count of compile requests: one request can (and on the
-  // full-span path does) end up calling compile() more than once.
+  // Blocks emitted since the last reset(), which is how many allocations the current JitRuntime
+  // holds. A caller bounding memory growth wants this, since one request can compile twice.
   [[nodiscard]] std::size_t blocks_emitted() const noexcept;
 
  private:

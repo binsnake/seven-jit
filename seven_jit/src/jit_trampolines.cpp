@@ -19,12 +19,9 @@ std::exception_ptr& pending_host_exception() noexcept {
   return pending;
 }
 
-// After a successful slow-path access, refreshes this address's jit_tlb slot from Memory's own
-// page_data()/page_permissions() -- so a miss now warms the cache emit_mem_call's fast path checks
-// next time the same page is touched. Only bothers for a single-page access (the fast path never
-// caches or trusts anything else) and only when nothing could need to intercept this address
-// anyway (jit_fast_path_blocked) -- populating a slot the fast path would never be allowed to use
-// is just wasted work, not unsound, but there's no reason to do it.
+// After a successful slow-path access, refreshes this address's jit_tlb slot so a miss now warms the
+// fast path for next time. Only for a single-page access, and only when nothing could need to
+// intercept the address: filling a slot the fast path may not use is wasted work, not unsound.
 void refresh_jit_tlb_slot(seven::Memory* memory, std::uint64_t address, std::size_t size) {
   if (memory->jit_fast_path_blocked) return;
   if ((address % seven::Memory::kPageSize) + size > seven::Memory::kPageSize) return;
@@ -37,12 +34,9 @@ void refresh_jit_tlb_slot(seven::Memory* memory, std::uint64_t address, std::siz
   slot.permissions = memory->page_permissions(page);
 }
 
-// Trampolines giving Memory::read/write a plain C ABI compiled code can call, with the defaulted
-// MemoryAccessKind resolved here. Both refresh this address's jit_tlb slot on success.
-//
-// 0 is failure; on success kAccessOk plus whichever reason the block must not carry on. The bits are
-// separate because an epoch move only matters on this block's own pages while a device dispatch
-// matters wherever it happened.
+// Trampolines giving Memory::read/write a plain C ABI compiled code can call, both refreshing the
+// jit_tlb slot on success. 0 is failure; on success kAccessOk plus whichever reason the block must
+// stop. The bits are separate since an epoch move only matters on this block's own pages.
 
 // A device callback can install an embedder hook mid-block, and run() only checks
 // jit_bypass_eligible on the way in, so the rest of the block would never fire it.
@@ -81,14 +75,10 @@ std::uint8_t seven_jit_mem_write(seven::Memory* memory, std::uint64_t address, c
 }
 
 
-// Runs ONE instruction through the exact same per-opcode handler the interpreter uses
-// (Executor::dispatch_handler), for an instruction BlockCompiler doesn't compile natively itself.
-// `instr` points into CompiledBlock's own copy (see callout_instrs below), not the transient span
-// compile() was called with -- it has to stay valid for as long as the compiled block does, not
-// just for this compile() call.
-//
-// Reports a device dispatch like the memory trampolines do. Should be unreachable, since
-// classify_callout only takes instructions can_fault() calls false, but that list has been wrong before.
+// Runs one instruction through the same per-opcode handler the interpreter uses, for anything
+// BlockCompiler does not compile natively. `instr` points into CompiledBlock's own copy, not the
+// transient span, since it has to outlive the compile() call. Reports a device dispatch like the
+// memory trampolines: it should be unreachable, but that list has been wrong before.
 std::uint8_t seven_jit_callout(seven::CpuState* state, seven::Memory* memory, const iced_x86::Instruction* instr,
                                 std::uint64_t next_rip) noexcept {
   ::seven::detail::set_dead_flags_mask(0);
@@ -104,10 +94,8 @@ std::uint8_t seven_jit_callout(seven::CpuState* state, seven::Memory* memory, co
     return 0;
   }
   if (result.reason != seven::StopReason::none) {
-    // terminates_outside_memory_fault above is an allowlist of confirmed cases, not a proof that
-    // nothing else here can stop. A register-form DIV by zero is the obvious one it misses, and an
-    // opcode that simply isn't in handled_codes.def is another. Hand the real reason back rather
-    // than let the caller assume a memory fault.
+    // terminates_outside_memory_fault is an allowlist of confirmed cases, not a proof nothing else
+    // stops here: a register-form DIV by zero misses it. Hand the real reason back.
     detail::callout_stop_reason() = result.reason;
     return 0;
   }

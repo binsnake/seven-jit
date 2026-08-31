@@ -20,13 +20,9 @@ JitExecutor::JitExecutor() = default;
 
 namespace {
 
-// What the interpreter would have called this fault. seven_core decides between the two purely on
-// whether the address is canonical (handler_helpers.cpp's memory_fault), so the compiled path can
-// reach the same verdict from the address it already reports -- it used to call every memory fault
-// a page fault, which is the wrong exception for a guest handler to be handed and disagreed with
-// the interpreter on the same instruction.
-//
-// Canonical means bits 63:47 all equal bit 47, under the 48-bit virtual address space seven models.
+// What the interpreter would have called this fault. seven_core decides purely on whether the
+// address is canonical, so the compiled path reaches the same verdict from the address it already
+// reports rather than calling every fault a page fault. Canonical means bits 63:47 all equal bit 47.
 [[nodiscard]] seven::StopReason memory_fault_reason(std::uint64_t address) noexcept {
   constexpr int kShift = 16;  // 64 - 48
   const bool canonical =
@@ -71,38 +67,28 @@ JitExecutor::CacheEntry JitExecutor::compile_at(std::uint64_t rip, seven::Memory
     }
   };
 
-  // BlockCompiler's codegen is long-mode only from end to end: 64-bit register widths, _64 branch
-  // and push/pop Code values, no address-size prefix handling. It was never given a check for that,
-  // and decoding here at seven::decoder_bitness(mode) means the guest chooses the bitness itself --
-  // one far jmp/call/retf or sysexit/sysret sets state.mode. Most 32-bit forms decline on their own
-  // (a 32-bit memory base isn't a gpr64_index, PUSH/POP only claim the _64 forms), but the 16/32-bit
-  // LOOP/JECXZ/JRCXZ family passed every callout gate and got inlined, so a taken branch kept
-  // executing the instructions after it. Decline the whole span instead and let the interpreter,
-  // which handles every bitness, have it.
+  // BlockCompiler's codegen is long-mode only end to end, and the guest picks the bitness itself:
+  // one far jmp or sysret sets state.mode. Most 32-bit forms decline on their own, but the 16/32-bit
+  // LOOP/JECXZ family passed every callout gate and got inlined, so a taken branch kept executing
+  // what followed. Decline the whole span and let the interpreter, which handles every bitness.
   if (mode != seven::ExecutionMode::long64) {
     stamp_pages();
     return entry;
   }
 
-  // Never build a block out of device memory. The fetch below deliberately asks for far more bytes
-  // than the block will end up using, and against an mmio region that turns into a single 256-byte
-  // device read where the interpreter, fetching per instruction, asks for fifteen. A register that
-  // changes when it is read cannot tell the difference between a real fetch and a speculative one,
-  // so pointing rip at a device was enough to make the JIT perturb it in ways the guest's own
-  // instructions never would. Declining hands the span to the interpreter, whose device traffic is
-  // exactly what the executed instructions imply. The test is the whole fetch window rather than rip
-  // alone, since a region starting a few bytes in still shadows bytes this block would compile.
+  // Never build a block out of device memory. The fetch below asks for far more bytes than the block
+  // uses, which against an mmio region is one 256-byte device read where the interpreter asks for
+  // fifteen, and a clear-on-read register cannot tell a speculative fetch from a real one. The test
+  // covers the whole fetch window, since a region starting a few bytes in still shadows the span.
   if (memory.mmio_overlaps(rip, 256)) {
     stamp_pages();
     return entry;
   }
 
   std::array<std::uint8_t, 256> buffer{};
-  // A block is decoded out of this one buffer, so its whole byte span is at most buffer.size(). That
-  // is what bounds how many pages stamp_pages/cache_entry_stale have to track: a span this size,
-  // starting anywhere in a page, straddles at most one page boundary. kMaxPages has to cover that or
-  // a block spanning an unstamped page would never see self-modifying code written to it. The two
-  // move together; this keeps them honest if the buffer ever grows.
+  // A block decodes out of this one buffer, so its span is at most buffer.size() and straddles at
+  // most one page boundary. kMaxPages has to cover that or a block over an unstamped page never sees
+  // code written to it, so this keeps the two honest if the buffer grows.
   static_assert((sizeof(buffer) - 1) / seven::Memory::kPageSize + 2 <= CacheEntry::kMaxPages,
                 "the instruction-fetch buffer can span more pages than kMaxPages tracks for staleness");
   std::size_t usable = 0;
@@ -174,12 +160,9 @@ JitExecutor::CacheEntry JitExecutor::compile_at(std::uint64_t rip, seven::Memory
   };
 
   if (compiled_count < instrs.size()) {
-    // Partial coverage -- something past the compiled prefix falls back to the interpreter.
-    // Eliding a flag write inside the compiled part would only be sound if whatever "covers" it
-    // is guaranteed to run first, and an interpreter-fallback instruction past this prefix isn't
-    // guaranteed to get that chance (the caller's instruction budget could run out right after
-    // this compiled span returns). Keep the all-flags-live probe -- still real native-code speed
-    // for the covered instructions, just without the elision bonus.
+    // Partial coverage, so something past the compiled prefix falls back to the interpreter and is
+    // not guaranteed to run: the caller's budget could end right after this span returns. Keep the
+    // all-flags-live probe, which is still native speed without the elision bonus.
     adopt_probe();
     stamp_pages();
     return entry;
@@ -238,13 +221,10 @@ seven::ExecutionResult JitExecutor::run(seven::CpuState& state, seven::Memory& m
     std::size_t& depth;
     ~DepthGuard() { --depth; }
   } depth_guard{run_depth_};
-  // Nothing here bounded this on its own. It was safe only because every nested run() is forced
-  // onto interpreter_.step() below, and seven_core bounds that by how much host stack the re-entry
-  // has actually eaten. That is a true invariant today, but it lives in the other module and rests
-  // on there being no way to run guest code from a callout without going through step(), which is
-  // exactly the kind of gap that has turned up here before. Keep a local bound so a future callout
-  // path that skips step() still stops somewhere instead of running until the stack is gone.
-  // Deliberately the same number of levels seven_core allows, since the two nest in lockstep.
+  // Nothing here bounded this on its own; it was safe only because every nested run() is forced onto
+  // interpreter_.step(), which seven_core bounds by host stack used. That invariant lives in the
+  // other module, so keep a local bound in case a future callout path skips step(). Deliberately the
+  // same level count seven_core allows, since the two nest in lockstep.
   if (run_depth_ > seven::Executor::kMaxStepDepth) {
     return seven::ExecutionResult{seven::StopReason::execution_limit, 0};
   }
@@ -253,17 +233,14 @@ seven::ExecutionResult JitExecutor::run(seven::CpuState& state, seven::Memory& m
   // the outer frame is about to return into. Nested calls therefore skip the cache and interpret.
   const bool nested = run_depth_ > 1;
   if (!nested && cache_memory_instance_ != memory.instance_id()) {
-    // Every block in the cache is judged fresh by comparing its recorded page epochs against this
-    // Memory's, and those counters are per-Memory and all start near zero. Handed a different
-    // Memory -- a second guest, or one rebuilt in a loop -- an entry compiled from the first one's
-    // bytes matches on epoch and runs native code for instructions that are not there any more.
+    // Freshness compares recorded page epochs against this Memory's, and those counters are
+    // per-Memory starting near zero, so a different Memory matches on epoch and runs native code for
+    // instructions that are not there.
     cache_.clear();
     cache_memory_instance_ = memory.instance_id();
   }
-  // Block chaining: the entry that ran on the PREVIOUS iteration, whose successor_hints might
-  // already know where this iteration's rip leads -- see CacheEntry::successor_hints. Reset to
-  // nullptr on any path that doesn't run a compiled block (interpreter fallback), since there's no
-  // "block that just ran" for those to hang a prediction off of.
+  // The entry that ran on the previous iteration, whose successor_hints may already know where this
+  // rip leads. Reset to nullptr on any path that does not run a compiled block.
   CacheEntry* hint_source = nullptr;
 
   while (retired < max_instructions) {
@@ -274,11 +251,8 @@ seven::ExecutionResult JitExecutor::run(seven::CpuState& state, seven::Memory& m
       hint_source = nullptr;
       const auto result = interpreter_.step(state, memory);
       if (result.reason != seven::StopReason::none) {
-        // Executor::step()'s own retired count is 0/1 for this single call, same shape as
-        // seven::Executor::run()'s own step_impl loop -- patch it to the count of instructions
-        // that actually retired across this whole run() call before returning, the same way
-        // Executor::run() does (`last.retired += i`), so JitExecutor::run() genuinely has "the
-        // same contract as seven::Executor::run()" rather than just resembling it.
+        // step()'s retired count is 0/1 for this one call, so patch it to the whole run()'s total the
+        // same way Executor::run() does, to keep the two contracts genuinely identical.
         auto patched = result;
         patched.retired = static_cast<std::uint64_t>(retired);
         return patched;
@@ -287,13 +261,10 @@ seven::ExecutionResult JitExecutor::run(seven::CpuState& state, seven::Memory& m
       continue;
     }
 
-    // Safe recycle point: the previous iteration's compiled block has already returned and the next
-    // has not been entered, so nothing from the current JitRuntime is on the call stack. Doing this
-    // here rather than between run() calls is what makes the bound hold against a guest that never
-    // leaves a single run() -- a self-modifying loop recompiles forever without the cache ever
-    // growing, so cache_.size() never notices while executable memory keeps climbing.
-    // cache_.size() counts too: compile_at caches a verdict even when it compiled nothing, so a
-    // guest that keeps it declining grows the cache while blocks_emitted stands still.
+    // Safe recycle point: the previous block has returned and the next has not been entered, so
+    // nothing from the current JitRuntime is on the stack. Doing it here rather than between run()
+    // calls is what bounds a guest that never leaves one run(). cache_.size() counts too, since
+    // compile_at caches a verdict even when it compiled nothing.
     if (recycle_pending_ ||
         (recycle_threshold_ != 0 &&
          (compiler_.blocks_emitted() >= recycle_threshold_ || cache_.size() >= recycle_threshold_))) {
@@ -344,19 +315,16 @@ seven::ExecutionResult JitExecutor::run(seven::CpuState& state, seven::Memory& m
 
     ++blocks_run_;
     const auto run_result = entry.block.run(state, memory);
-    // The block has returned, so no compiled frame is on the stack any more. If an embedder callback
-    // reached from inside it threw, the trampoline parked the exception rather than let it unwind
-    // through the JIT frame; rethrow it now, from ordinary C++, so the embedder's try/catch around
-    // run() sees exactly the exception its callback raised. See detail::pending_host_exception.
+    // The block has returned, so no compiled frame is on the stack. An embedder callback that threw
+    // had its exception parked rather than unwound through the JIT frame; rethrow it from ordinary
+    // C++ so the embedder's try/catch sees what its callback raised.
     if (auto& pending = detail::pending_host_exception()) {
       auto to_rethrow = pending;
       pending = nullptr;
-      // A parked exception is fault-shaped: the trampoline reported failure, so the block stopped
-      // at that access with everything before it committed, exactly as a memory fault would. rip
-      // therefore owes the same advance the fault path below makes, and both of run()'s other
-      // rip writes sit past this rethrow. Without this the embedder catches with rip still at the
-      // block start while the registers are already past it, so handling the device error and
-      // resuming re-executes every instruction the block had already retired.
+      // A parked exception is fault-shaped: the block stopped at that access with everything before
+      // it committed, so rip owes the same advance the fault path below makes and both of run()'s
+      // other rip writes sit past this rethrow. Otherwise the embedder catches with rip at the block
+      // start and registers past it, and resuming re-executes everything already retired.
       std::uint64_t completed_bytes = 0;
       for (std::size_t i = 0; i < run_result.instructions_completed; ++i) completed_bytes += entry.instr_lengths[i];
       state.rip = rip + completed_bytes;
@@ -365,11 +333,9 @@ seven::ExecutionResult JitExecutor::run(seven::CpuState& state, seven::Memory& m
     retired += run_result.instructions_completed;
 
     if (run_result.code_changed) {
-      // A store this block made landed on an executable page, so whatever follows it here may not
-      // be the instructions it was compiled from any more. Everything through that store is
-      // committed; advance past it and let the next pass re-resolve the block, which is where the
-      // page epochs actually get rechecked. Dropping the hint matters -- it points at this entry,
-      // which is exactly the one that may now be stale.
+      // A store landed on an executable page, so what follows may not be what was compiled.
+      // Everything through that store is committed; advance past it and let the next pass re-resolve,
+      // which is where the epochs get rechecked. The hint has to go, since it names this entry.
       std::uint64_t completed_bytes = 0;
       for (std::size_t i = 0; i < run_result.instructions_completed; ++i) completed_bytes += entry.instr_lengths[i];
       state.rip = rip + completed_bytes;
@@ -378,19 +344,15 @@ seven::ExecutionResult JitExecutor::run(seven::CpuState& state, seven::Memory& m
     }
 
     if (run_result.instructions_completed < entry.instructions_covered) {
-      // A memory operand -- including a CALL's push or a RET's pop -- faulted partway through.
-      // rip is left at the faulting instruction (matches Executor::step_impl, which only advances
-      // rip on the success path), and every earlier instruction's effects, including any flag
-      // write, are already committed. True regardless of whether this block ends in a branch: a
-      // fault here means the branch itself never got far enough to touch state.rip.
+      // A memory operand, a CALL's push or a RET's pop faulted partway through. rip stays on the
+      // faulting instruction as step_impl leaves it, with every earlier effect committed. A branch
+      // at the end changes nothing: a fault means it never got far enough to touch state.rip.
       std::uint64_t completed_bytes = 0;
       for (std::size_t i = 0; i < run_result.instructions_completed; ++i) completed_bytes += entry.instr_lengths[i];
       state.rip = rip + completed_bytes;
       const auto fault_index = run_result.instructions_completed;
-      // Compiled code only ever stops on a memory fault, but a callout'd instruction stops with
-      // whatever its handler returned -- a #DE out of a register-form DIV, or an opcode that isn't
-      // implemented at all. Reporting all of those as a page fault would diverge from the
-      // interpreter on the same instruction.
+      // Compiled code only stops on a memory fault, but a callout stops with whatever its handler
+      // returned, and reporting those as a page fault diverges from the interpreter.
       const auto reason = run_result.stop_reason != seven::StopReason::none
                               ? run_result.stop_reason
                               : memory_fault_reason(run_result.fault_address.value_or(0));
@@ -398,9 +360,7 @@ seven::ExecutionResult JitExecutor::run(seven::CpuState& state, seven::Memory& m
       const seven::ExecutionResult fault{reason, static_cast<std::uint64_t>(retired), exception,
                                           entry.instr_codes[fault_index]};
       // The interpreter owns the fault path: its hooks are the embedder's chance to map a page in and
-      // ask for the instruction again, and a demand-paging host that recovers transparently under
-      // step() used to hard-fault the moment the same instruction ran compiled. It also records the
-      // violation and notifies the stop hooks, neither of which happened here before.
+      // retry, and it records the violation and notifies the stop hooks.
       if (!interpreter_.report_external_fault(state, memory, fault, exception.address)) {
         return fault;
       }
@@ -419,12 +379,9 @@ seven::ExecutionResult JitExecutor::run(seven::CpuState& state, seven::Memory& m
     }
 
     if (!entry.block.ends_in_branch()) {
-      // Pure straight-line completion -- next rip is exactly the sum of every completed
-      // instruction's length. A branch-terminated block instead already wrote the correct next rip
-      // itself (the taken target, the return address for CALL/RET, or a not-taken Jcc's
-      // fallthrough) as its very last action -- trusting that directly, rather than recomputing it
-      // here, is what lets a hot loop's back-edge stay inside compiled code across repeated cache
-      // hits instead of round-tripping through the interpreter every pass.
+      // Straight-line completion, so the next rip is the sum of the completed lengths. A
+      // branch-terminated block wrote the correct rip itself as its last action, and trusting that
+      // is what keeps a hot loop's back-edge inside compiled code across cache hits.
       std::uint64_t completed_bytes = 0;
       for (std::size_t i = 0; i < run_result.instructions_completed; ++i) completed_bytes += entry.instr_lengths[i];
       state.rip = rip + completed_bytes;

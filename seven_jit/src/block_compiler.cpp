@@ -23,25 +23,18 @@ using namespace seven_jit::detail;
 
 namespace {
 
-// A callout call bakes a pointer to its own Instruction copy directly into the compiled code as an
-// immediate, so that copy has to outlive the compile() call the same way the JitRuntime itself
-// does -- bundled into one keepalive object rather than adding a second shared_ptr field to
-// CompiledBlock.
-//
-// Deliberately never calls rt->release(), so compiled code leaks for the runtime's lifetime.
-// Enabling it once caused fatal heap corruption in seven-fuzzer's --jit lane; use recycle() to bound
-// the leak instead, which replaces the whole runtime rather than freeing memory a live frame is in.
+// A callout bakes a pointer to its own Instruction copy into the code as an immediate, so that copy
+// has to outlive compile() the way the JitRuntime does, bundled into one keepalive object.
+// Deliberately never calls rt->release(): enabling it once caused fatal heap corruption in the
+// fuzzer's --jit lane. recycle() bounds the leak by replacing the whole runtime instead.
 struct RuntimeKeepalive {
   std::shared_ptr<UnwindAwareJitRuntime> rt;
   std::vector<iced_x86::Instruction> callout_instrs;
 };
 
-// asmjit reports a refused encoding by returning an Error, and compile() below makes several
-// hundred emit calls without checking a single one. A refusal leaves the code buffer exactly as it
-// was and the instruction simply absent, so the block still assembles and still runs -- with
-// whatever followed the hole reading registers and flags that nothing set. That is not a failure
-// mode to leave detected only by whichever test happens to notice the behavior change, so latch it
-// and decline the block; the interpreter covers anything this could not emit.
+// asmjit reports a refused encoding by returning an Error, and compile() makes several hundred emit
+// calls. A refusal leaves the buffer as it was and the instruction absent, so the block still runs
+// with whatever followed the hole reading registers nothing set. Latch it and decline the block.
 class EmitFailureLatch final : public asmjit::ErrorHandler {
  public:
   void handle_error(asmjit::Error, const char*, asmjit::BaseEmitter*) override { failed_ = true; }
@@ -76,13 +69,10 @@ std::optional<CompiledBlock> BlockCompiler::compile(std::span<const iced_x86::In
   code.set_error_handler(&emit_failures);
   asmjit::x86::Assembler a(&code);
 
-  // Windows x64 ABI: EntryFn(state, memory, fault_address_out) arrive in rcx/rdx/r8. A memory
-  // operand needs to call out to seven_jit_mem_read/write, and a `call` may clobber every volatile
-  // register (rax/rcx/rdx/r8/r9/r10/r11) -- so anything that has to survive a call moves into a
-  // non-volatile register up front, which in turn means this function now needs a real
-  // prologue/epilogue (the register-only/immediate-only v1 never needed one at all, since it never
-  // called anything). Applied uniformly to every compiled block, memory operands or not, rather
-  // than maintaining two different EntryFn calling shapes.
+  // Windows x64 ABI: EntryFn(state, memory, fault_address_out) arrives in rcx/rdx/r8. A memory
+  // operand calls out to a trampoline and a call clobbers every volatile register, so anything that
+  // must survive one moves into a non-volatile up front, which is why this needs a real prologue.
+  // Applied uniformly rather than maintaining two calling shapes.
   const auto state = asmjit::x86::rbx;          // seven::CpuState*
   const auto memory_reg = asmjit::x86::rsi;      // seven::Memory*
   const auto fault_out = asmjit::x86::rdi;       // uint64_t* fault_address_out
@@ -108,14 +98,11 @@ std::optional<CompiledBlock> BlockCompiler::compile(std::span<const iced_x86::In
   constexpr std::int32_t kMustStopOffset = 48;
   constexpr std::int32_t kFrameSize = 56;
 
-  // The alignment argument above is the one that already cost a fuzzer run to find, and nothing but
-  // that comment was holding it. Entry rsp is 8 mod 16 and the four pushes move it by a multiple of
-  // 16, so only a frame size that is itself 8 mod 16 puts rsp back on a boundary for the calls this
-  // function makes. The rest pin the frame layout the emitted displacements assume: the first 32
-  // bytes belong to the callee as shadow space, the scratch slot has to hold a whole marshalled
-  // value without running into the target slot, and both the target slot and the must-stop byte
-  // have to stay inside the frame. jit_unwind.hpp's UNWIND_INFO blob also encodes kFrameSize by
-  // hand (UWOP_ALLOC_SMALL info=6 -> 56); changing it here means changing that too.
+  // Entry rsp is 8 mod 16 and the four pushes move it by a multiple of 16, so only a frame size
+  // itself 8 mod 16 realigns rsp for the calls this makes. The rest pin the layout the emitted
+  // displacements assume: 32 bytes of shadow space, a scratch slot wide enough for a marshalled
+  // value, and both the target slot and must-stop byte inside the frame. jit_unwind.hpp's
+  // UNWIND_INFO encodes kFrameSize by hand, so changing it here means changing that too.
   static_assert(kFrameSize % 16 == 8, "a frame this size leaves rsp misaligned at every call site");
   static_assert(kScratchSlotOffset >= 32, "the low 32 bytes are the callee's shadow space");
   static_assert(kScratchSlotOffset + kScratchSlotBytes <= kTargetSlotOffset,
@@ -154,13 +141,9 @@ std::optional<CompiledBlock> BlockCompiler::compile(std::span<const iced_x86::In
   const auto rip_off = static_cast<int32_t>(offsetof(seven::CpuState, rip));
   const auto rsp_off = gpr_off + 4 * 8;  // state->gpr[4] == RSP
 
-  // Computes mem_addr for any of the three MemOperand kinds this compiler resolves. kAbsolute
-  // (RIP-relative) needs no register reads at all -- iced's decoder already folded the
-  // displacement against next_ip into a fixed absolute address at decode time, so it's just as
-  // much a compile-time constant as a direct branch target. kBaseIndexDisp uses scratch_flags (r8)
-  // as a throwaway temp for the index value -- safe because load_address always runs before
-  // anything else touches r8 for this instruction (its real job, holding the flag-merge result,
-  // starts later).
+  // Computes mem_addr for the three MemOperand kinds. kAbsolute needs no register reads, since the
+  // decoder already folded the displacement against next_ip into a constant. kBaseIndexDisp borrows
+  // scratch_flags as a temp, safe because load_address runs before anything else touches r8.
   const auto load_address = [&](const MemOperand& mem) {
     switch (mem.kind) {
       case MemOperand::Kind::kAbsolute:
@@ -178,12 +161,9 @@ std::optional<CompiledBlock> BlockCompiler::compile(std::span<const iced_x86::In
     }
   };
 
-  // JIT-visible fast-path memory TLB: mirrors seven::Memory's public JitTlbSlot layout via offsetof,
-  // the same way gpr_off/rflags_off/rip_off above mirror CpuState's layout. See JitTlbSlot's own
-  // doc comment (memory.hpp) for the invalidation contract this leans on -- Memory clears/gates it
-  // on every operation that could make a cached host_data pointer or permissions byte stale; this
-  // file only ever reads it (fast path) or repopulates one slot at a time (slow path, in the
-  // trampolines below), never invents its own coherence rule.
+  // Fast-path memory TLB, mirroring Memory's public JitTlbSlot layout via offsetof the way the
+  // offsets above mirror CpuState's. Memory owns the invalidation contract; this file only reads a
+  // slot or repopulates one at a time, never inventing its own coherence rule.
   using JitTlbSlot = seven::Memory::JitTlbSlot;
   const auto jit_blocked_off = static_cast<std::int32_t>(offsetof(seven::Memory, jit_fast_path_blocked));
   const auto jit_hits_off = static_cast<std::int32_t>(offsetof(seven::Memory, jit_fast_path_hits));
@@ -195,25 +175,20 @@ std::optional<CompiledBlock> BlockCompiler::compile(std::span<const iced_x86::In
   constexpr std::uint64_t kJitTlbMask = seven::Memory::kJitTlbSize - 1;
   constexpr std::uint8_t kWritePermBit = static_cast<std::uint8_t>(seven::MemoryPermission::write);
   constexpr std::uint8_t kExecutePermBit = static_cast<std::uint8_t>(seven::MemoryPermission::execute);
-  // The fast path below folds the page size into two literals -- `and rax, 0xFFF` for the in-page
-  // offset and `shr rdx, 12` for the page index -- and those two are the entire reason a guest
-  // address cannot reach past the 4096-byte array host_data names. They agree with kPageSize today
-  // by coincidence, not by construction, so a page size change would silently turn the fast path
-  // into an out-of-page host access rather than failing to build. The tlb index is likewise a mask
-  // rather than a modulo, which only indexes in range while the size is a power of two.
+  // The fast path folds the page size into two literals, and those are the entire reason a guest
+  // address cannot reach past the 4096-byte host_data array. They agree with kPageSize by
+  // coincidence, so a page size change would silently make the fast path read out of page. The tlb
+  // index is a mask rather than a modulo, which only stays in range while the size is a power of two.
   static_assert(seven::Memory::kPageSize == 0x1000,
                 "the fast path's 0xFFF offset mask and shr 12 page index are written for 4KB pages");
   static_assert((seven::Memory::kJitTlbSize & (seven::Memory::kJitTlbSize - 1)) == 0,
                 "the jit_tlb index is masked, so the table size has to be a power of two");
 
   // A fault leaves every earlier effect committed, including this instruction's own flag write,
-  // matching how seven_core's handlers set flags before the write-back can fault.
-  //
-  // The jit_tlb fast path falls through to the same slow path on any doubt at all, so correctness
-  // never depends on it firing.
-  // The guest page range this block's own bytes occupy. instrs may be longer than what ends up
-  // compiling, which only makes the range wider than it needs to be -- erring towards stopping the
-  // block one time too many is free, erring the other way is the bug this guards.
+  // matching how seven_core's handlers set flags before the write-back can fault. The jit_tlb fast
+  // path falls through to the slow path on any doubt, so correctness never depends on it firing.
+  // The page range below covers this block's own bytes; instrs may run longer than what compiles,
+  // which only makes it wider than needed.
   const auto block_first_page = instrs.front()->ip() / seven::Memory::kPageSize;
   const auto block_last_byte = instrs.back()->ip() + (instrs.back()->length() - 1);
   const auto block_last_page = block_last_byte < instrs.front()->ip()
@@ -232,12 +207,10 @@ std::optional<CompiledBlock> BlockCompiler::compile(std::span<const iced_x86::In
     const auto slow_path = a.new_label();
     const auto fast_done = a.new_label();
 
-    // The fast path below can only perform a 4- or 8-byte access, and its single-page check is
-    // written in terms of `width`. Those two agree today because classify() never produces any
-    // other width, but nothing enforces that: a 1- or 2-byte form would pass a bounds check that
-    // leaves room for 1 byte and then store 4, and three bytes past the end of PageEntry::data is
-    // that page's own permissions byte. Anything it cannot do exactly, it does not do at all -- the
-    // trampoline handles every width correctly.
+    // The fast path can only do a 4- or 8-byte access and its single-page check is written in terms
+    // of width. They agree only because classify() produces nothing else: a 1-byte form would pass a
+    // check leaving room for 1 and then store 4, and three bytes past PageEntry::data is that page's
+    // permissions byte. Anything it cannot do exactly it does not do at all.
     const bool fast_path_handles_width = (width == 4 || width == 8);
     if (fast_path_handles_width) {
       a.cmp(asmjit::x86::byte_ptr(memory_reg, jit_blocked_off), asmjit::imm(0));
@@ -271,11 +244,10 @@ std::optional<CompiledBlock> BlockCompiler::compile(std::span<const iced_x86::In
       a.j(asmjit::x86::CondCode::kZ, slow_path);
 
       if (is_write) {
-        // Memory::write() bumps code_epoch_ (and the page's own entry->code_epoch) whenever the
-        // written page is also executable -- that's the only signal cache_entry_stale() has to
-        // invalidate a CompiledBlock after self-modifying code. This fast path stores straight into
-        // host_data and never calls write(), so an RWX page must always fall through to the slow-path
-        // trampoline instead, or a write here would silently never invalidate a stale cached block.
+        // Memory::write() bumps the page's code_epoch when the written page is executable, which is
+        // the only signal cache_entry_stale() has after self-modifying code. This path stores straight
+        // into host_data, so an RWX page has to fall through to the trampoline or the write never
+        // invalidates the stale block.
         a.test(asmjit::x86::byte_ptr(asmjit::x86::r8, slot_perm_off), asmjit::imm(kExecutePermBit));
         a.j(asmjit::x86::CondCode::kNZ, slow_path);
       }
@@ -319,11 +291,9 @@ std::optional<CompiledBlock> BlockCompiler::compile(std::span<const iced_x86::In
     a.jmp(epilogue);
     a.bind(ok);
     if (is_write) {
-      // Only this block's own pages matter; a store rewriting another block is caught when that one
-      // is next resolved. Bounds go through call_target rather than immediates because cmp has no
-      // 64-bit immediate form and asmjit silently emits nothing when it refuses the encoding,
-      // leaving the jumps below reading the shr's flags. Both ends of the store are tested, since
-      // one starting on the page below can still straddle into this block.
+      // Only this block's own pages matter; a store rewriting another is caught when that one is next
+      // resolved. Bounds go through call_target because cmp has no 64-bit immediate form and a
+      // refused encoding emits nothing. Both ends are tested, since a store below can straddle in.
       const auto unchanged = a.new_label();
       a.test(asmjit::x86::al, asmjit::imm(kAccessCodeEpochMoved));
       a.j(asmjit::x86::CondCode::kZ, unchanged);
@@ -354,12 +324,10 @@ std::optional<CompiledBlock> BlockCompiler::compile(std::span<const iced_x86::In
     a.bind(fast_done);
   };
 
-  // Emitted after any store: if it landed on an executable page the rest of this block may no
-  // longer be what it was compiled from, so stop and let the caller re-resolve. The high bit marks
-  // it a clean stop rather than a fault.
-  // A non-canonical branch target is a #GP at the branch, rip and rsp untouched. Reporting it down
-  // emit_mem_call's fault channel gets the right reason for free. sar by 47 sign-replicates bits
-  // 63:47, so only a canonical target lands on 0 or -1.
+  // Emitted after any store: if it landed on an executable page the rest of this block may not be
+  // what it was compiled from, so stop and let the caller re-resolve. The high bit marks it a clean
+  // stop rather than a fault. A non-canonical branch target is a #GP at the branch with rip and rsp
+  // untouched, and sar by 47 leaves only a canonical target on 0 or -1.
   const auto emit_canonical_target_check = [&](std::size_t fault_index) {
     const auto ok = a.new_label();
     a.mov(call_target, scratch_dst);
@@ -382,12 +350,9 @@ std::optional<CompiledBlock> BlockCompiler::compile(std::span<const iced_x86::In
     a.bind(keep_going);
   };
 
-  // Calls seven_jit_callout(state, memory_reg, instr_ptr, next_rip). instr_ptr and next_rip are
-  // both compile-time constants (the callout'd instruction's own address/length never change), so
-  // they're baked in as immediates rather than computed. On failure, reports the instruction's own
-  // address as the fault location -- matches what Executor::unsupported() itself reports for the
-  // same StopReason::unsupported_instruction case, since there's no guest memory address to point
-  // at here.
+  // Calls seven_jit_callout(state, memory_reg, instr_ptr, next_rip), the last two baked in as
+  // immediates since they never change. On failure it reports the instruction's own address, which
+  // is what Executor::unsupported() reports for the same case.
   const auto emit_callout_call = [&](const iced_x86::Instruction* instr_ptr, std::uint64_t instr_ip,
                                       std::uint64_t next_rip, std::size_t fault_index) {
     a.mov(asmjit::x86::rcx, state);
@@ -430,12 +395,9 @@ std::optional<CompiledBlock> BlockCompiler::compile(std::span<const iced_x86::In
       const auto dst_reg = is_64 ? scratch_dst : scratch_dst.r32();
       const auto src_reg = is_64 ? scratch_src : scratch_src.r32();
 
-      // Load the operands. Whichever one is memory (at most one can be -- see DescribedInstr) has
-      // to be loaded FIRST, via its call. A call clobbers every volatile register, including
-      // scratch_dst/scratch_src themselves (rax/rdx) -- loading the other, always-a-plain-register
-      // operand before that call would have it stomped the moment the call's argument marshalling
-      // (or the callee) touched the same register. Loading it after the call is safe since nothing
-      // past that point makes another call for this instruction.
+      // Whichever operand is memory (at most one can be) loads first, via its call. A call clobbers
+      // every volatile register including scratch_dst/scratch_src, so loading the plain-register
+      // operand first would have it stomped. After the call is safe, since nothing else calls.
       if (instr.dst_is_memory) {
         load_address(instr.dst_mem);
         emit_mem_call(reinterpret_cast<void*>(&seven_jit_mem_read), instr.width, i);
@@ -468,12 +430,9 @@ std::optional<CompiledBlock> BlockCompiler::compile(std::span<const iced_x86::In
         }
       }
 
-      // ADC/SBB read the carry flag as an input, not just write one -- native EFLAGS.CF is
-      // whatever the host last left it as (and, now, whatever a memory call above left it as
-      // too), so it has to be seeded from the guest's CF right before the op, after every operand
-      // load (including any calls) is done. `bt` sets CF to the tested bit without touching any
-      // GPR, so this doesn't disturb anything the op itself needs. kFlagCF is bit 0 of rflags by
-      // construction (see types.hpp), the same bit `bt reg, 0` tests.
+      // ADC/SBB read the carry flag as an input, and native CF is whatever the host or a memory call
+      // above last left it, so it has to be seeded from guest CF after every operand load. `bt` sets
+      // CF to the tested bit without touching a GPR, and kFlagCF is bit 0 by construction.
       if (instr.op == AluOp::kAdc || instr.op == AluOp::kSbb) {
         a.mov(scratch_rflags, asmjit::x86::qword_ptr(state, rflags_off));
         a.bt(scratch_rflags, 0);
@@ -542,11 +501,9 @@ std::optional<CompiledBlock> BlockCompiler::compile(std::span<const iced_x86::In
       const auto dst_off = gpr_off + static_cast<int32_t>(shift.dst_index) * 8;
       const auto working = (shift.width == 8) ? scratch_dst : scratch_dst.r32();
 
-      // Load the pre-shift value first -- OF (and, for ROL/ROR, the software CF/OF edge bits) need
-      // specific bits of the ORIGINAL operand, and the native shift/rotate below destroys it in
-      // place. Using the full 64-bit view for the bt/set sequence (rather than switching to r32 for
-      // the 32-bit-width case) is safe because a 32-bit load already zero-extends the upper half,
-      // so bit indices 0..(width*8-1) read the same value either way.
+      // Load the pre-shift value first: OF and the ROL/ROR edge bits need the original operand, which
+      // the native shift destroys in place. The full 64-bit view is safe for the bt/set sequence
+      // since a 32-bit load already zero-extends.
       if (shift.width == 8) {
         a.mov(scratch_dst, asmjit::x86::qword_ptr(state, dst_off));
       } else {
@@ -556,11 +513,9 @@ std::optional<CompiledBlock> BlockCompiler::compile(std::span<const iced_x86::In
       const auto msb_bit = asmjit::imm(shift.width * 8 - 1);
       const auto next_msb_bit = asmjit::imm(shift.width * 8 - 2);
 
-      // Computes the OF bit seven's interpreter would write, straight from the pre-shift operand's
-      // edge bits -- never from native hardware, since OF here is either genuinely undefined
-      // (ROL/ROR at masked count > 1, outside the one case real silicon happens to define) or a
-      // libLISA-measured quirk (SHL/SHR/SAR at any count) that this project isn't willing to bet on
-      // matching whatever CPU actually runs the compiled code. See DescribedShift's comment.
+      // Computes the OF bit the interpreter would write, from the pre-shift operand's edge bits and
+      // never from native hardware: OF here is either genuinely undefined or a measured quirk this
+      // project will not bet on matching whatever CPU runs the compiled code.
       switch (shift.op) {
         case ShiftRotateOp::kShl:
           a.bt(scratch_dst, msb_bit);
@@ -604,12 +559,9 @@ std::optional<CompiledBlock> BlockCompiler::compile(std::span<const iced_x86::In
           a.set(asmjit::x86::CondCode::kC, asmjit::x86::dl);
           a.xor_(asmjit::x86::r10b, asmjit::x86::dl);
           break;
-        // RCR's OF formula uses the pre-rotation MSB XORed against the INPUT carry (guest CF
-        // before this rotation), not another operand bit like every other case above -- see
-        // rotate_carry_right in shift.cpp. Just a plain read into dl here, same shape as RCL's
-        // case above -- native CF gets (re-)seeded for the actual rotate in the unconditional
-        // block right below regardless, so there's no reason to try to make this bt double as
-        // that seed (the xor_ that follows would clobber it anyway -- see that block's comment).
+        // RCR's OF uses the pre-rotation MSB xored against the input carry, not another operand bit.
+        // Plain read into dl: native CF is reseeded below regardless, and the xor_ that follows would
+        // clobber anything this tried to leave in it.
         case ShiftRotateOp::kRcr:
           a.bt(scratch_dst, msb_bit);
           a.set(asmjit::x86::CondCode::kC, asmjit::x86::r10b);
@@ -620,14 +572,10 @@ std::optional<CompiledBlock> BlockCompiler::compile(std::span<const iced_x86::In
           break;
       }
 
-      // Both RCL and RCR need native CF seeded from guest CF right before the native rotate --
-      // the OF computation above always ends in an xor_ to combine two bt/set results, and XOR
-      // unconditionally clears CF as an ordinary side effect (real x86 semantics, not a quirk),
-      // so CF can never be trusted to already hold the right value coming out of that switch,
-      // regardless of which op it was or what either case tried to do with `bt` along the way.
-      // Same bt-only idiom ADC/SBB use (see above): sets native CF to the tested bit without
-      // disturbing any GPR, and nothing emitted between here and the native op below touches
-      // flags again.
+      // Both RCL and RCR need native CF seeded from guest CF right before the rotate: the OF
+      // computation above ends in an xor_, which clears CF as an ordinary side effect, so nothing
+      // coming out of that switch can be trusted. Same bt-only idiom ADC/SBB use, and nothing between
+      // here and the native op touches flags again.
       if (shift.op == ShiftRotateOp::kRcl || shift.op == ShiftRotateOp::kRcr) {
         a.mov(scratch_rflags, asmjit::x86::qword_ptr(state, rflags_off));
         a.bt(scratch_rflags, 0);
@@ -695,12 +643,9 @@ std::optional<CompiledBlock> BlockCompiler::compile(std::span<const iced_x86::In
         a.mov(scratch_dst.r32(), asmjit::x86::dword_ptr(state, dst_off));
       }
 
-      // Guest CL is the low byte of guest RCX -- load it straight into native cl, UNMASKED. It
-      // stays unmasked all the way to the native op below: real hardware masks a cl-sourced shift
-      // count by the exact same rule as shift_count_mask (0x1F for 32-bit operands, 0x3F for
-      // 64-bit), so there's no need to pre-mask it ourselves for the native op to be correct --
-      // only the runtime zero-check just below needs a masked copy, computed separately into
-      // scratch_flags so cl itself is never touched.
+      // Guest CL loads straight into native cl, unmasked, and stays that way: hardware masks a
+      // cl-sourced count by the same rule shift_count_mask uses. Only the zero-check below needs a
+      // masked copy, computed separately so cl itself is never touched.
       a.mov(asmjit::x86::cl, asmjit::x86::byte_ptr(state, gpr_off + 8));
       a.movzx(scratch_flags.r32(), asmjit::x86::cl);
       a.and_(scratch_flags.r32(), asmjit::imm(shift_cl.width == 8 ? 0x3Fu : 0x1Fu));
@@ -750,11 +695,8 @@ std::optional<CompiledBlock> BlockCompiler::compile(std::span<const iced_x86::In
           a.set(asmjit::x86::CondCode::kC, asmjit::x86::dl);
           a.xor_(asmjit::x86::r10b, asmjit::x86::dl);
           break;
-        // RCR's OF formula uses the pre-rotation MSB XORed against the INPUT carry (guest CF) --
-        // just a plain read into dl here, same shape as kRcl's case above. Native CF gets
-        // (re-)seeded for the actual rotate in the unconditional block right below regardless of
-        // which op this is (the xor_ that follows would clobber a seed attempted here anyway --
-        // see that block's comment).
+        // RCR's OF uses the pre-rotation MSB xored against the input carry. Plain read into dl:
+        // native CF is reseeded below regardless, and the xor_ would clobber a seed attempted here.
         case ShiftRotateOp::kRcr:
           a.bt(scratch_dst, msb_bit);
           a.set(asmjit::x86::CondCode::kC, asmjit::x86::r10b);
@@ -845,14 +787,10 @@ std::optional<CompiledBlock> BlockCompiler::compile(std::span<const iced_x86::In
     DescribedPushPop push_pop;
     if (describe_push_pop(*instrs[i], push_pop)) {
       if (push_pop.kind == PushPopKind::kPop || push_pop.kind == PushPopKind::kPopMem) {
-        // Matches pop_width's exact ordering: read at the CURRENT rsp first -- a fault here leaves
-        // rsp untouched, exactly like Executor's pop_width returning early before ever touching
-        // gpr[4]. The destination write happens strictly AFTER rsp has already been advanced, same
-        // order as pop_operand_width's own read-then-advance-then-write_operand sequence -- this
-        // matters both for `pop rsp` (aliasing, see below) and for a memory destination that
-        // itself addresses through rsp (e.g. `pop [rsp+8]`): load_address for the destination
-        // below runs after rsp is already advanced in state, so it sees the same post-pop rsp
-        // write_operand_checked would.
+        // Matches pop_width's ordering: read at the current rsp first, so a fault leaves rsp
+        // untouched. The destination write happens strictly after rsp advances, which matters for
+        // `pop rsp` and for a destination addressing through rsp, since load_address then sees the
+        // same post-pop rsp write_operand_checked would.
         a.mov(mem_addr, asmjit::x86::qword_ptr(state, rsp_off));
         emit_mem_call(reinterpret_cast<void*>(&seven_jit_mem_read), 8, i);
         a.add(mem_addr, asmjit::imm(8));
@@ -866,12 +804,10 @@ std::optional<CompiledBlock> BlockCompiler::compile(std::span<const iced_x86::In
           const auto dst_off = gpr_off + static_cast<int32_t>(push_pop.reg_index) * 8;
           a.mov(asmjit::x86::qword_ptr(state, dst_off), scratch_dst);
         } else {
-          // Two orderings have to hold at once here. The destination addresses through the
-          // ALREADY-advanced rsp (`pop [rsp+8]` means 8 above the new one), so rsp has to be
-          // committed before load_address reads it back out of state. But pop_operand_width puts
-          // rsp back when the destination store faults, so it must be the OLD value again by the
-          // time the store runs. Stash the advanced one, commit it for the address computation,
-          // wind it back for the store, and commit it again only once the store has succeeded.
+          // Two orderings at once: the destination addresses through the already-advanced rsp, so it
+          // must be committed before load_address reads it, but pop_operand_width restores rsp when
+          // the store faults, so it must be the old value by then. Stash, commit, wind back, commit
+          // again once the store succeeds.
           a.mov(asmjit::x86::qword_ptr(asmjit::x86::rsp, kTargetSlotOffset), mem_addr);
           a.mov(asmjit::x86::qword_ptr(state, rsp_off), mem_addr);
           // The popped value is still sitting in the scratch slot from the read call above --
@@ -1009,11 +945,9 @@ std::optional<CompiledBlock> BlockCompiler::compile(std::span<const iced_x86::In
           break;
         }
         case BranchKind::kCallIndirect: {
-          // Matches call_rm_width's exact ordering (control_flow_internal.hpp): the target is
-          // read FIRST -- if that faults (a memory-operand target), the stack is never touched at
-          // all, matching read_near_target_width failing before push_width ever runs. Only once
-          // the target is resolved does rsp get decremented and the return address pushed, same
-          // ordering and same fault semantics as the direct-CALL case above.
+          // Matches call_rm_width's ordering: the target is read first, so a faulting memory-operand
+          // target never touches the stack. Only once it resolves does rsp move and the return
+          // address get pushed.
           if (branch.target_is_memory) {
             load_address(branch.target_mem);
             emit_mem_call(reinterpret_cast<void*>(&seven_jit_mem_read), 8, i);
@@ -1042,12 +976,10 @@ std::optional<CompiledBlock> BlockCompiler::compile(std::span<const iced_x86::In
           break;
         }
         case BranchKind::kLoopFamily: {
-          // Matches loop.cpp's decrement_counter/loop_common/jcxz_common exactly: LOOP/LOOPE/LOOPNE
-          // decrement the counter FIRST (write-back happens regardless of whether the branch ends
-          // up taken), then check for zero; only LOOPE/LOOPNE additionally check guest rflags' ZF
-          // -- a value some EARLIER instruction set, unrelated to this decrement's own result, so
-          // it's read from state->rflags rather than trusted from native flags. JECXZ/JRCXZ never
-          // decrement at all, and branch on the OPPOSITE polarity (taken when already zero).
+          // Matches loop.cpp exactly: the counter decrements first and writes back whether or not the
+          // branch is taken, then the zero check. LOOPE/LOOPNE also read guest ZF, which an earlier
+          // instruction set, so it comes from state->rflags rather than native flags. JECXZ/JRCXZ do
+          // not decrement and branch on the opposite polarity.
           const auto taken = a.new_label();
           const auto not_taken = a.new_label();
           const auto done = a.new_label();
@@ -1099,12 +1031,9 @@ std::optional<CompiledBlock> BlockCompiler::compile(std::span<const iced_x86::In
         }
       }
 
-      // A branch is always the last instruction this compile() call emits -- this compiler has no
-      // notion of stitching what comes after it (the fallthrough, the taken target, the return
-      // address) into the SAME native function; see classify_branch's doc comment. state->rip is
-      // already correct at this point (set above on every path that reaches here), so the trailer
-      // below just needs to report full completion and fall into the ordinary epilogue -- no
-      // rip recomputation from instruction lengths, unlike a pure straight-line block.
+      // A branch is always the last instruction compile() emits: nothing stitches the fallthrough or
+      // the taken target into the same native function. state->rip is already correct on every path
+      // reaching here, so the trailer just reports full completion with no rip recomputation.
       ++compiled;
       ends_in_branch = true;
       break;

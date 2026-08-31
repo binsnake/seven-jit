@@ -7,10 +7,8 @@
 
 #include <asmjit/x86.h>
 
-// Windows x64 SEH unwind registration for the functions BlockCompiler emits. Pulled out of the
-// compiler itself because none of it is about codegen: it is entirely about making a compiled
-// frame walkable by the OS, and the reasoning behind the chunking is long enough to bury the
-// emitter it used to sit next to.
+// Windows x64 SEH unwind registration for the functions BlockCompiler emits, split out because none
+// of it is about codegen.
 namespace seven_jit::detail {
 
 // Growable-function-table declarations. Present in <winnt.h> on recent SDKs but guarded behind
@@ -24,16 +22,13 @@ NTSYSAPI VOID NTAPI RtlGrowFunctionTable(PVOID dynamic_table, DWORD new_entry_co
 NTSYSAPI VOID NTAPI RtlDeleteGrowableFunctionTable(PVOID dynamic_table);
 }
 
-// SEH unwind info for compiled blocks; without it a fault under one kills the process past every
-// __except. One UNWIND_INFO covers all of them because the prologue is fixed, so changing the
-// prologue means changing this blob. Growable table rather than per-function RtlAddFunctionTable,
-// whose process-wide lock deadlocks against seven-fuzzer's watchdog stack walk (Mozilla 1263595).
+// Without this a fault under a compiled block kills the process past every __except. One UNWIND_INFO
+// covers all of them since the prologue is fixed, so changing the prologue means changing the blob.
+// Growable table rather than RtlAddFunctionTable, whose lock deadlocks the fuzzer's watchdog walk.
 class UnwindAwareJitRuntime {
  public:
-  // asmjit would otherwise leave one permanently RWX region holding code the guest shaped; dual
-  // mapping puts the writable alias somewhere the executable one cannot be reached from. Probed
-  // rather than assumed, since some hardening policies refuse it, and a failed add() would silently
-  // cost the JIT for the whole run.
+  // asmjit would otherwise leave one permanently RWX region holding guest-shaped code. Probed rather
+  // than assumed, since some hardening policies refuse it and a failed add() costs the whole run.
   UnwindAwareJitRuntime() {
     asmjit::JitAllocator::CreateParams dual{};
     dual.options = asmjit::JitAllocatorOptions::kUseDualMapping;
@@ -130,10 +125,8 @@ class UnwindAwareJitRuntime {
     Chunk c;
     c.entries = std::make_unique<RUNTIME_FUNCTION[]>(kMaxEntriesPerChunk);
 
-    // The shared UNWIND_INFO blob is allocated through the SAME JitAllocator as the compiled
-    // functions themselves specifically so its address is guaranteed to land in the same memory
-    // pool -- a static/global variable's address has no such guarantee relative to wherever the JIT
-    // heap ends up, and UnwindInfoAddress is only a 32-bit RVA.
+    // Allocated through the same JitAllocator as the compiled functions so it lands in the same
+    // pool: UnwindInfoAddress is only a 32-bit RVA, which a static's address cannot guarantee.
     asmjit::CodeHolder uw_code;
     uw_code.init(rt_->environment());
     asmjit::x86::Assembler uw_a(&uw_code);
@@ -160,11 +153,10 @@ class UnwindAwareJitRuntime {
     chunks_.push_back(std::move(c));
   }
 
-  // Dual mapping instead of asmjit's default. Without it the JIT arena is one RWX region for the
-  // life of the process, and its contents are shaped by whatever the guest asked to be compiled,
-  // immediates included. Dual mapping keeps the writable alias at a different address from the
-  // executable one, so nothing that gets a write can reach the code that runs. asmjit only turns
-  // this on by itself where the OS forbids RWX outright, which Windows does not.
+  // Dual mapping instead of asmjit's default, which leaves the JIT arena RWX for the life of the
+  // process holding guest-shaped contents. This keeps the writable alias at a different address from
+  // the executable one. asmjit only enables it by itself where the OS forbids RWX, as Windows does
+  // not.
   static asmjit::JitAllocator::CreateParams jit_params() noexcept {
     asmjit::JitAllocator::CreateParams params{};
     params.options = asmjit::JitAllocatorOptions::kUseDualMapping;

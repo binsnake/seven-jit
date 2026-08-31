@@ -66,12 +66,9 @@ bool resolve_gpr(Register reg, int& width, unsigned& index) {
   return false;
 }
 
-// FS/GS-relative addressing needs a segment base this compiler doesn't apply -- seven's own
-// memory_address() (handler_helpers.cpp) adds state.fs_base/gs_base for those two specifically,
-// everything else (including no prefix at all) is treated as flat/zero. Declining here rather
-// than silently computing the wrong address was a real gap this compiler already had before SIB
-// support existed (nothing checked segment_prefix() at all); worth closing now rather than
-// widening its blast radius by compiling more instructions that could carry it.
+// FS/GS-relative addressing needs a segment base this compiler does not apply; seven's own
+// memory_address() adds fs_base/gs_base for those two and treats everything else as flat. Declining
+// beats silently computing the wrong address.
 bool resolve_memory_operand(const iced_x86::Instruction& instr, MemOperand& out) {
   const auto seg = instr.segment_prefix();
   if (seg == Register::FS || seg == Register::GS) return false;
@@ -207,12 +204,9 @@ bool classify(iced_x86::Code code, FormInfo& form) {
   }
 }
 
-// Attempts to describe one instruction as a supported ALU op: register, immediate, or memory
-// source; register or memory destination; 32- or 64-bit width. Returns false for anything else --
-// callers treat that as "stop compiling here," not an error. At most one of {dst, src} can be
-// memory: for the RM_R/RM_IMM encodings (dst_is_op0) only the destination can be memory (the
-// source, if a register, is always ModRM.reg -- never memory); for the R_RM encodings only the
-// source can be (the destination there is always ModRM.reg).
+// Describes one instruction as a supported ALU op, or returns false, which callers read as "stop
+// compiling here" rather than an error. At most one of dst and src can be memory: the RM_R and
+// RM_IMM encodings put it on the destination, the R_RM encodings on the source.
 bool describe(const iced_x86::Instruction& instr, DescribedInstr& out) {
   FormInfo form;
   if (!classify(instr.code(), form)) return false;
@@ -329,11 +323,8 @@ bool classify_shift(iced_x86::Code code, ShiftRotateOp& op, int& width, bool& co
   }
 }
 
-// masked count == 0 is architecturally a no-op for flags (and, per a seven-fuzzer finding baked
-// into shift_rm/rotate_left/rotate_right, the destination write-back still has to happen for
-// 32-bit zero-extension even though nothing else changes) -- rather than special-case "compile
-// the mov but skip every flag instruction," this just declines to compile that one instruction and
-// lets the interpreter, which already handles it correctly, take it.
+// A masked count of 0 writes no flags but still performs the write-back, for 32-bit zero-extension.
+// Rather than special-case that, decline the instruction and let the interpreter take it.
 bool describe_shift(const iced_x86::Instruction& instr, DescribedShift& out) {
   ShiftRotateOp op;
   int width = 0;
@@ -462,13 +453,9 @@ bool describe_push_pop(const iced_x86::Instruction& instr, DescribedPushPop& out
   }
 }
 
-// Hand-mapped from iced_x86::Code straight to the matching native asmjit::x86::CondCode, rather
-// than trusting iced's own instr.condition_code() helper -- this vendored fork's rflags-info layer
-// is a known-unreliable stub (see the iced_x86 rflags memory note), so anything past raw Code-based
-// decode gets the same "verify against seven's own source, don't trust iced's derived info"
-// treatment already applied everywhere else in this file. Long64 mode only, matching every other
-// addressing/width assumption already baked into this compiler -- REL8/REL32 forms both resolve to
-// the same absolute near_branch64() target, so there's no reason to distinguish them here.
+// Hand-mapped from Code straight to the native CondCode rather than trusting instr.condition_code():
+// this fork's rflags-info layer is a stub, so nothing past raw Code-based decode is trusted. Long64
+// only, and REL8/REL32 both resolve to the same absolute near_branch64() target.
 bool classify_branch(const iced_x86::Instruction& instr, DescribedBranch& out) {
   using Code = iced_x86::Code;
   using CC = asmjit::x86::CondCode;
@@ -517,13 +504,10 @@ bool classify_branch(const iced_x86::Instruction& instr, DescribedBranch& out) {
       }
       return true;
     }
-    // Only the _64_ECX/_64_RCX (LOOP family) and _REL8_64 (JECXZ/JRCXZ) forms are reachable at
-    // all -- compile_at declines any mode but long64, so this compiler's decoder really is always
-    // constructed at bitness 64, which it was not when this comment was first written -- and the
-    // 16/32-bit-suffixed Code values correspond to a 16- or 32-bit-mode DECODER, not an address-size
-    // prefix within 64-bit mode, the exact same reason classify_branch already only matches Jcc's
-    // _REL8_64/_REL32_64 variants above. ECX vs RCX (JECXZ vs JRCXZ, or the two LOOP suffixes) IS
-    // address-size-prefix-driven and both remain fully reachable from a 64-bit decode.
+    // Only the _64_ECX/_64_RCX and _REL8_64 forms are reachable, since compile_at declines any mode
+    // but long64. The 16/32-bit-suffixed Codes mean a 16- or 32-bit DECODER, not an address-size
+    // prefix, the same reason classify_branch only matches Jcc's _64 variants. ECX vs RCX is
+    // prefix-driven and both stay reachable from a 64-bit decode.
     case Code::LOOP_REL8_64_ECX:
       out.kind = BranchKind::kLoopFamily;
       out.loop_kind = LoopFamilyKind::kLoop;
@@ -602,10 +586,8 @@ bool classify_branch(const iced_x86::Instruction& instr, DescribedBranch& out) {
   return false;
 }
 
-// True if any explicit operand is a legacy MMX (MM0-MM7) register. seven::Executor::
-// simd_profile_allows() only reasons about the XMM/YMM/ZMM AVX/AVX-512 profile -- it doesn't gate
-// MMX at all -- and MMX's callout-bridge safety hasn't been separately audited, so it stays
-// excluded outright rather than assumed safe by omission.
+// True if any explicit operand is a legacy MMX register. simd_profile_allows() only reasons about
+// the XMM/YMM/ZMM profile, and MMX's bridge safety has not been audited, so it stays excluded.
 bool touches_mmx_register(const iced_x86::Instruction& instr) {
   for (std::uint32_t i = 0; i < instr.op_count(); ++i) {
     if (instr.op_kind(i) != iced_x86::OpKind::REGISTER) continue;
@@ -615,11 +597,9 @@ bool touches_mmx_register(const iced_x86::Instruction& instr) {
   return false;
 }
 
-// Instructions whose handler can stop for a reason other than a failed memory access. can_fault()
-// misses them since no memory operand is involved, and CompiledBlock's ABI has no way to carry a
-// legitimate stop, so the real StopReason gets reported as unsupported_instruction instead. That was
-// a real bug for HLT, caught by a benchmark whose loop body ended in one. These are the codes
-// confirmed by hand, not an audit of every handler in seven_core.
+// Instructions whose handler can stop for a reason other than a failed access. can_fault() misses
+// them with no memory operand involved, and the block ABI cannot carry a legitimate stop, so the
+// real reason came back as unsupported_instruction. Confirmed by hand, not by a full audit.
 bool terminates_outside_memory_fault(iced_x86::Code code) {
   using Code = iced_x86::Code;
   switch (code) {
@@ -640,14 +620,11 @@ bool terminates_outside_memory_fault(iced_x86::Code code) {
   }
 }
 
-// Instructions that rewrite rip through ctx.control_flow_taken rather than through branch codegen.
-// flow_control() is a hand-rolled stub recognizing only Jcc/JMP/CALL/RET/INT3, so IRET and the
-// fast-syscall returns reported NEXT, passed every callout gate, and got inlined -- the block then
-// kept executing the instructions after them with rip already redirected to a guest-controlled
-// target (IRET pops it straight off the guest stack). A block has to end at any of these.
-//
-// The 16- and 32-bit LOOP/JECXZ forms are listed even though classify_branch claims the 64-bit ones
-// first, so the bridge still refuses them if this compiler is ever reached at another bitness.
+// Instructions that rewrite rip through ctx.control_flow_taken rather than branch codegen.
+// flow_control() only recognizes Jcc/JMP/CALL/RET/INT3, so IRET and the fast-syscall returns
+// reported NEXT, passed every gate and got inlined, leaving the block running on with rip already
+// redirected to a guest-controlled target. The 16- and 32-bit LOOP/JECXZ forms are listed too, so
+// the bridge still refuses them if this is ever reached at another bitness.
 [[nodiscard]] bool redirects_control_flow(iced_x86::Code code) noexcept {
   switch (code) {
     case iced_x86::Code::IRETW: case iced_x86::Code::IRETD: case iced_x86::Code::IRETQ:
@@ -671,14 +648,10 @@ bool terminates_outside_memory_fault(iced_x86::Code code) {
   }
 }
 
-// The bridge's allowlist, named positively. The gates in classify_callout only answer "is this one
-// of the things we know is dangerous", so anything nobody considered was inlined by default -- that
-// is how IRET, the string ops and SYSENTER each got inlined in turn, and 1414 distinct codes reached
-// the bridge during the test suite alone, VMREAD and IN/OUT among them.
-//
-// Being wrong here costs a shorter block and nothing else, since a refusal just ends the block and
-// the interpreter runs the instruction. Being wrong the other way runs a handler mid-block with
-// effects the block never modelled. The old gates stay behind this as belt and braces.
+// The bridge's allowlist, named positively. The gates in classify_callout only ask whether something
+// is known to be dangerous, so anything nobody considered was inlined by default: 1414 distinct codes
+// reached the bridge during the test suite alone. Being wrong here costs a shorter block; being
+// wrong the other way runs a handler mid-block with effects the block never modelled.
 
 // x87 register forms, enumerated rather than inferred because most take no operands at all (FLD1,
 // FSQRT, FCHS). These touch only the x87 register file and status word, which the block never caches
@@ -726,11 +699,9 @@ bool callout_allowlisted(const iced_x86::Instruction& instr) {
       break;
   }
 
-  // Every operand has to name a register file the block models, or be an immediate. This is what
-  // keeps the mnemonic lists below from being widened by an encoding that merely shares a name:
-  // MOV also spells the CR, DR, segment and moffs forms, and none of those belong here. Anything
-  // with a memory operand is already refused by can_fault() further down; refusing it here too
-  // costs nothing and does not rely on that list being complete.
+  // Every operand must name a register file the block models, or be an immediate, so the mnemonic
+  // lists below cannot be widened by an encoding that merely shares a name: MOV also spells the CR,
+  // DR, segment and moffs forms.
   bool touches_fp_or_vector = false;
   for (std::uint32_t i = 0; i < instr.op_count(); ++i) {
     switch (instr.op_kind(i)) {
@@ -759,10 +730,9 @@ bool callout_allowlisted(const iced_x86::Instruction& instr) {
     }
   }
 
-  // An instruction operating on the x87 or vector register files is a compute instruction: the
-  // dangerous ones this exists to exclude (IN/OUT, VMREAD/VMWRITE, LAR/LSL, LLDT/SLDT/VERW, GETSEC,
-  // ENCLV, RDPMC, WRPKRU) all take GPR, immediate or memory operands only, so they fall through to
-  // the enumerated list below and are refused there. Key locker, the one exception, is named above.
+  // Anything touching the x87 or vector files is a compute instruction. The dangerous ones this
+  // excludes all take GPR, immediate or memory operands, so they fall through to the list below.
+  // Key locker is the one exception, named above.
   if (touches_fp_or_vector) return true;
   if (x87_register_form_mnemonic(instr.mnemonic())) return true;
 
@@ -815,10 +785,8 @@ bool callout_allowlisted(const iced_x86::Instruction& instr) {
     default:
       return false;
   }
-  // A mnemonic is coarser than an encoding: MOV alone also spells the CR, DR, segment and moffs
-  // forms, and those reach register files this block does not model at all. Require every operand
-  // to be a general-purpose register or an immediate, so the allowlist above cannot be widened by
-  // an encoding that merely shares a name with something safe.
+  // A mnemonic is coarser than an encoding: MOV also spells the CR, DR, segment and moffs forms.
+  // Requiring GPR or immediate operands keeps the allowlist from widening by shared name.
   for (std::uint32_t i = 0; i < instr.op_count(); ++i) {
     switch (instr.op_kind(i)) {
       case iced_x86::OpKind::REGISTER:
@@ -846,14 +814,11 @@ bool classify_callout(const iced_x86::Instruction& instr) {
   if (iced_x86::InstructionExtensions::flow_control(instr) != iced_x86::FlowControl::NEXT) return false;
   if (redirects_control_flow(instr.code())) return false;
   if (seven::Executor::is_trap_instruction(instr.code())) return false;
-  // Not covered by is_trap_instruction, and it has to be. An invalid opcode carries
-  // TrapKind::invalid_opcode, but step_impl dispatches that one from its own branch rather than
-  // through trap_kind_for_code, so the check above says no and the bridge used to inline it --
-  // calling the handler directly, which never runs the trap hooks. An embedder's hook is allowed to
-  // answer "handled" there and have execution carry on, so skipping it does not merely mislabel the
-  // stop, it discards the embedder's answer. Trap hooks deliberately do not disable the JIT
-  // (block_liveness_eligible), on the grounds that trap-kind instructions are always block-terminal,
-  // which is exactly the invariant this restores.
+  // step_impl dispatches invalid_opcode from its own branch rather than through trap_kind_for_code,
+  // so the check above says no and the bridge inlined it, calling the handler without running the
+  // trap hooks. A hook is allowed to answer "handled" there, so skipping it discards the embedder's
+  // answer. Trap hooks do not disable the JIT, on the grounds that trap-kind instructions are always
+  // block-terminal, which is the invariant this restores.
   if (instr.code() == iced_x86::Code::INVALID) return false;
   if (touches_mmx_register(instr)) return false;
   if (!seven::Executor::simd_profile_allows(instr)) return false;

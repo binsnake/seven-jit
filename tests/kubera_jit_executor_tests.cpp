@@ -144,14 +144,10 @@ TEST(KuberaJitExecutor, CalloutInstructionCompilesInlineAndStaysCachedAcrossVisi
 }
 
 TEST(KuberaJitExecutor, SimdInstructionReachedViaCalloutMatchesInterpreter) {
-  // add eax, ecx ; movaps xmm0, xmm1 (callout -- XMM/YMM/ZMM registers are now callout-eligible,
-  // gated by seven::Executor::simd_profile_allows() the same way step_impl() gates
-  // dispatch_handler() before running a SIMD instruction, see classify_callout) ; sub eax, ebx.
-  // Proves the callout bridge actually dispatches SIMD correctly end to end, not just that it no
-  // longer declines. This build's SEVEN_SIMD_PROFILE is AVX512 (see CMakeLists.txt), so every
-  // XMM/YMM/ZMM width and VEX/EVEX encoding is allowed -- simd_profile_allows() declining under a
-  // narrower compiled-in profile isn't exercised here since that's a compile-time constant this
-  // test binary doesn't control, not a runtime code path.
+  // A SIMD callout between two ALU instructions, gated by simd_profile_allows() the same way
+  // step_impl gates dispatch_handler. This proves the bridge dispatches SIMD end to end rather than
+  // merely no longer declining. The profile here is AVX512, so a narrower one declining is not
+  // exercised: that is a compile-time constant, not a runtime path.
   const std::vector<std::uint8_t> bytes = {
       0x01, 0xC8,        // add eax, ecx
       0x0F, 0x28, 0xC1,  // movaps xmm0, xmm1
@@ -211,13 +207,11 @@ TEST(KuberaJitExecutor, InvalidatesCacheOnSelfModifyingWrite) {
 }
 
 TEST(KuberaJitExecutor, SelfModifyingWriteViaCompiledCodeInvalidatesCache) {
-  // Like InvalidatesCacheOnSelfModifyingWrite, but the write runs as compiled guest code. Its fast
-  // path stores through the cached jit_tlb pointer and bypasses Memory::write(), the only place
-  // code_epoch_ moves, so it takes a SECOND write to the same page to reach that path.
-  //
-  // Each instruction sits alone at the start of a page; the surrounding zero bytes decode as
-  // "add [rax],al" and fault immediately, capping every call at one retired instruction. The large
-  // budget is needed or JitExecutor falls back to the interpreter and never replays the block.
+  // Like InvalidatesCacheOnSelfModifyingWrite, but the write runs as compiled code, whose fast path
+  // stores through the cached pointer and bypasses Memory::write(), the only place code_epoch_ moves,
+  // so it takes a second write to the same page. Each instruction sits alone at the start of a page
+  // so the surrounding zeros fault immediately, and the large budget keeps the block from falling
+  // back to the interpreter.
   constexpr std::size_t kAmpleLimit = 64;
   constexpr std::uint64_t kWarmupPage = kBase + 0x10000;
   constexpr std::uint64_t kPatchPage = kBase + 0x20000;
@@ -431,13 +425,10 @@ TEST(KuberaJitExecutor, MemoryFaultMidBlockMatchesInterpreterAddressRetiredCount
 }
 
 TEST(KuberaJitExecutor, TightLoopStaysInCompiledCodeAcrossIterations) {
-  // sub ecx, 1 ; jne loop_start -- a classic decrement-and-branch loop. Both instructions lift and
-  // compile as ONE block (the interpreter's own lifter already stops right after a branch, so
-  // BlockCompiler never sees a reason to split them), so once compiled, every pass through the
-  // loop -- including the back edge -- runs as a single native call; JitExecutor's cache lookup on
-  // the next rip (kBase, written directly by the compiled JNE) hits the SAME entry every time.
-  // This is the actual payoff of control-flow support: a hot loop stays resident in compiled code
-  // instead of dropping to the interpreter for the branch every single pass.
+  // A decrement-and-branch loop. Both instructions lift as one block, since the lifter already stops
+  // after a branch, so every pass including the back edge runs as a single native call and the cache
+  // lookup on the next rip hits the same entry. This is the payoff of control-flow support: a hot
+  // loop stays resident instead of dropping to the interpreter for the branch.
   const std::vector<std::uint8_t> bytes = {
       0x83, 0xE9, 0x01,  // sub ecx, 1
       0x75, 0xFB,        // jne loop_start (rel8 = -5, back to the sub)
@@ -514,12 +505,9 @@ TEST(KuberaJitExecutor, LoopInstructionStaysInCompiledCodeAcrossIterations) {
 }
 
 TEST(KuberaJitExecutor, CallJumpsToCalleeAndRetReturnsToCallerAcrossSeparateCacheEntries) {
-  // call callee ; add eax, ecx ; int3 (never reached -- just a clean lift boundary)
-  // callee: add eax, ebx ; ret
-  // Exercises the "block graph via cache" idea end to end: CALL and the caller's post-call
-  // instruction land in one cache entry, callee's add+ret land in another, and RET's popped
-  // target correctly routes JitExecutor's next cache lookup back to the caller's entry -- all
-  // through the ordinary rip-keyed cache, no linking between compiled blocks at all.
+  // A call, the caller's post-call instruction, and a callee ending in ret. The block graph comes
+  // entirely from the rip-keyed cache: two entries, with RET's popped target routing the next lookup
+  // back to the caller's, and no linking between compiled blocks at all.
   constexpr std::uint64_t kCallee = kBase + 0x100;
   const std::vector<std::uint8_t> caller_bytes = {
       0xE8, 0xFB, 0x00, 0x00, 0x00,  // call kCallee (disp32 = kCallee - (kBase+5))
@@ -720,12 +708,9 @@ TEST(KuberaJitExecutor, PushPopPrologueEpilogueShapeCompilesAsOneResidentBlock) 
 }
 
 TEST(KuberaJitExecutor, HintCacheEngagesAcrossHotCallReturnLoop) {
-  // call callee ; sub ecx, 1 ; jne loop_start, callee: add eax, ebx ; ret -- lifts into three cache
-  // entries (CALL and RET both end a block, same as the single-call-site test above), but here the
-  // same three entries get revisited every pass, exactly the "hot call-graph boundary" block
-  // chaining targets. Lap 1 is all cache_.find() misses; lap 2's first lookup (back to the
-  // call-site) is also a miss, since that edge hasn't been recorded yet, but every lookup after
-  // that resolves via the successor hint -- converges to 3*kIterations - 4 total hits.
+  // A call inside a loop, lifting into three cache entries revisited every pass: exactly the hot
+  // call-graph boundary block chaining targets. Lap 1 is all misses and lap 2's first lookup is too,
+  // since that edge is not recorded yet, after which every lookup resolves via the hint.
   constexpr std::uint64_t kCallee = kBase + 0x100;
   constexpr std::uint64_t kStack2 = 0x6000;
   const std::vector<std::uint8_t> caller_bytes = {
@@ -881,14 +866,11 @@ TEST(KuberaJitExecutor, RecycleDropsCacheAndStillMatchesInterpreterAfterward) {
   EXPECT_EQ(jit_state.rflags & kAluStatusFlagsMask, interp_state.rflags & kAluStatusFlagsMask);
 }
 
-// The two tests below exist to pin down, through actually-compiled native code rather than just
-// reading block_compiler.cpp's emit_mem_call, that the JIT-visible fast-path memory TLB
-// (seven::Memory::jit_tlb) can never be used to read or write a byte the interpreter's own
-// permission checks would have refused. Both warm a jit_tlb slot for a page via one compiled
-// access, then mutate that page's mapping (reprotect/unmap) -- which Memory documents as always
-// clearing jit_tlb -- and rerun the exact same cached CompiledBlock, so the second access has to
-// go through the fast path's TLB-tag comparison for real, not just the slow path a fresh compile
-// would always take anyway.
+// Both tests below pin down, through compiled code rather than by reading emit_mem_call, that the
+// fast-path TLB can never read or write a byte the interpreter's permission checks would refuse.
+// Each warms a slot with one compiled access, mutates the mapping, and reruns the same cached block,
+// so the second access really goes through the TLB-tag comparison rather than a fresh compile's
+// slow path.
 TEST(KuberaJitExecutor, FastPathWriteIsBlockedAfterReprotectToReadOnly) {
   constexpr std::uint64_t kTarget = 0x2000;
   const std::vector<std::uint8_t> bytes = {0x89, 0x03};  // mov [rbx], eax
@@ -1059,13 +1041,10 @@ TEST(KuberaJitExecutor, CacheEntryIsNotReusedAcrossAnExecutionModeChange) {
 }
 
 TEST(KuberaJitExecutor, ATakenLoopInThirtyTwoBitModeEndsTheBlock) {
-  // classify_branch claims the _64_ECX/_64_RCX and _REL8_64 forms of LOOP/JECXZ/JRCXZ, on the
-  // stated assumption that nothing else is reachable. But compile_at decodes at whatever bitness
-  // state.mode says, and a guest sets state.mode itself with a far jmp/call/retf or sysexit/sysret,
-  // so the 16- and 32-bit forms are reachable too. Those pass every callout gate -- the flow_control
-  // stub calls them NEXT, they have no memory operand so can_fault is false, and they aren't trap
-  // kind -- so the bridge inlined them. The handler set rip to the branch target and reported
-  // success, and the block carried on executing the instructions after the branch anyway.
+  // classify_branch claims only the 64-bit LOOP/JECXZ forms, assuming nothing else is reachable. But
+  // compile_at decodes at whatever bitness state.mode says and a guest sets that itself, so the 16-
+  // and 32-bit forms passed every callout gate and got inlined. The handler set rip to the branch
+  // target and reported success, and the block carried on past the branch.
   const std::vector<std::uint8_t> bytes = {
       0x01, 0xC8,  // add eax, ecx
       0xE2, 0x02,  // loop +2  -> kBase + 6, taken while ecx stays nonzero
@@ -1207,12 +1186,10 @@ TEST(KuberaJitExecutor, AStoreIntoTheBlockStillRunningIsSeenAtAHighGuestAddressT
 }
 
 TEST(KuberaJitExecutor, AStoreStraddlingIntoTheBlocksFirstPageIsSeenByTheRestOfIt) {
-  // The in-block guard compared only the page of the store's FIRST byte against the block's own
-  // page range. A store that starts on the page below the block and runs across the boundary into
-  // it rewrites the block's own bytes while judging itself out of range, so the rest of the block
-  // carried on executing the instructions it was compiled from. Only a straddling access reaches
-  // this: the jit_tlb fast path refuses anything crossing a page, so the store always lands on the
-  // slow path where the guard lives.
+  // The in-block guard compared only the store's first byte against the block's page range, so a
+  // store starting on the page below and running across the boundary rewrote the block while judging
+  // itself out of range. Only a straddling access reaches this, since the fast path refuses anything
+  // crossing a page.
   constexpr std::uint64_t kLowPage = 0x2000;
   constexpr std::uint64_t kCodePage = 0x3000;
   const std::vector<std::uint8_t> bytes = {
@@ -1262,12 +1239,9 @@ TEST(KuberaJitExecutor, AStoreStraddlingIntoTheBlocksFirstPageIsSeenByTheRestOfI
 }
 
 TEST(KuberaJitExecutor, AMaskedSimdStoreIntoTheBlockIsNotInlinedIntoIt) {
-  // maskmovdqu writes up to 16 bytes at [rdi], but the destination is an implicit ES:[rDI] operand
-  // rather than an OpKind::MEMORY one, so can_fault() reported false and the callout bridge happily
-  // inlined it. The rest of the block then kept running the bytes it was compiled from even though
-  // the store had just rewritten them, which the interpreter (re-decoding every instruction) does
-  // not do. Same divergence the plain-store case above covers, reached by a path the SMC guard
-  // could not see.
+  // maskmovdqu writes up to 16 bytes at an implicit ES:[rDI] destination rather than an
+  // OpKind::MEMORY one, so can_fault() reported false and the bridge inlined it. The block then kept
+  // running bytes the store had just rewritten, which the re-decoding interpreter does not.
   const std::vector<std::uint8_t> bytes = {
       0x66, 0x0F, 0xF7, 0xC1,  // maskmovdqu xmm0, xmm1  -- rdi points at the next instruction
       0x01, 0xC8,              // add eax, ecx           -- rewritten to `sub eax, ecx`
@@ -1475,14 +1449,10 @@ TEST(KuberaJitExecutor, AnMmioCallbackReenteringRunCannotRecycleTheBlockItIsInsi
 }
 
 TEST(KuberaJitExecutor, ContextSyncCallbacksKeepTheJitOutOfTheFastPath) {
-  // set_context_read_callback/set_context_write_callback are per-instruction machinery: step_impl
-  // pulls state in before the handler and pushes it back out after. examples/live_context_windows.hpp
-  // uses them to mirror a real suspended thread's registers, so the emulator operates on live state.
-  //
-  // jit_bypass_eligible is supposed to answer "is it safe to run a span without going through
-  // step() at all", but it only asked about hooks, the trap flag and DR7. A compiled block therefore
-  // ran against a CpuState nobody had refreshed and threw away every register write it made, and the
-  // whole live-context bridge quietly did nothing for as long as the block lasted.
+  // The context-sync callbacks are per-instruction machinery: step_impl pulls state in before the
+  // handler and pushes it back after, which is how examples/live_context_windows.hpp mirrors a real
+  // suspended thread. jit_bypass_eligible only asked about hooks, the trap flag and DR7, so a
+  // compiled block ran against a CpuState nobody refreshed and discarded every write it made.
   seven::Memory memory{};
   memory.map(kBase, 0x1000);
   // add rax, rcx ; add rax, rcx ; hlt -- two instructions the compiler covers, then a block end.
@@ -1510,12 +1480,10 @@ TEST(KuberaJitExecutor, ContextSyncCallbacksKeepTheJitOutOfTheFastPath) {
   EXPECT_EQ(state.gpr[0], 105u) << "each instruction must start from the freshly synced rax";
 }
 
-// CacheEntry::successor_hints holds raw CacheEntry* into cache_. Copying or moving a JitExecutor
-// would carry those pointers into a second map while they still name the first one's entries, so
-// the block-chaining fast path would run the wrong executor's compiled code and dangle as soon as
-// the original went away. Nothing declares that today -- it falls out of BlockCompiler deleting its
-// copy constructor, which also suppresses its implicit move. That is load-bearing rather than
-// incidental, so if someone gives BlockCompiler a move constructor this should fail and say why.
+// successor_hints holds raw CacheEntry* into cache_, so copying a JitExecutor would carry those into
+// a second map still naming the first one's entries. Nothing declares that today: it falls out of
+// BlockCompiler deleting its copy constructor, which also suppresses its move. That is load-bearing,
+// so giving BlockCompiler a move constructor should fail here and say why.
 static_assert(!std::is_copy_constructible_v<seven_jit::JitExecutor>,
               "JitExecutor must stay non-copyable: successor_hints would point into the source's cache");
 static_assert(!std::is_move_constructible_v<seven_jit::JitExecutor>,
@@ -1694,13 +1662,11 @@ TEST(KuberaJitExecutor, AFastPathStoreNeverReachesTheMemoryItWasCopiedFrom) {
   EXPECT_EQ(copy_after, original_before + 4) << "the copy's own pages did not get the stores";
 }
 
-// The compiled fast path does its own bounds and permission checks against Memory::jit_tlb instead
-// of calling Memory::read/write, so it is a second, independent implementation of the rule that
-// decides whether a guest address may be touched at all. This sweeps a memory operand across a page
-// boundary under every permission combination, with the tlb both cold and warm, and requires the
-// compiled path to agree with the interpreter on the resulting state, the resulting memory, and the
-// fault itself. A fast path that is more permissive than Memory::has_permission, or that computes a
-// host pointer for an access it should have refused, shows up here as a divergence.
+// The compiled fast path does its own bounds and permission checks rather than calling
+// Memory::read/write, making it a second implementation of the rule deciding whether an address may
+// be touched. This sweeps a memory operand across a page boundary under every permission
+// combination, cold and warm, and requires it to agree with the interpreter on state, memory and the
+// fault itself.
 TEST(KuberaJitExecutor, MemoryOperandsAgreeWithTheInterpreterAcrossPagesAndPermissions) {
   constexpr std::uint64_t kP0 = 0x40000;
   constexpr std::uint64_t kP1 = 0x41000;
@@ -1803,13 +1769,10 @@ TEST(KuberaJitExecutor, MemoryOperandsAgreeWithTheInterpreterAcrossPagesAndPermi
   EXPECT_GT(total_fast_hits, 0u) << "the jit_tlb fast path never fired -- this measured only the trampoline";
 }
 
-// Stack and branch codegen is where a guest-controlled value most directly becomes a next-rip or a
-// host-visible address, and where the compiled ordering (read target, check canonical, push, commit
-// rsp) is hand-matched to the interpreter's helpers rather than derived. This drives every stack and
-// branch form the compiler claims against random rsp values -- inside the stack, on a page edge,
-// unmapped, non-canonical, zero -- and random branch targets, and requires the compiled path to
-// land on the same registers, the same rsp, the same next rip, the same fault, and the same stack
-// bytes as the interpreter.
+// Stack and branch codegen is where a guest-controlled value most directly becomes a next rip, and
+// where the compiled ordering is hand-matched to the interpreter's helpers rather than derived. This
+// drives every form the compiler claims against random rsp values and branch targets, requiring the
+// same registers, rsp, next rip, fault and stack bytes as the interpreter.
 TEST(KuberaJitExecutor, StackAndBranchFormsMatchTheInterpreterUnderHostileRspAndTargets) {
   constexpr std::uint64_t kStackLo = 0x50000;
   constexpr std::uint64_t kData = 0x60000;
@@ -1997,13 +1960,10 @@ TEST(KuberaJitExecutor, AThrowingDeviceReadCallbackAlsoReachesTheEmbedder) {
   EXPECT_THROW({ (void)jit.run(state, memory, 8); }, DeviceThrew);
 }
 
-// Catching the exception is only half of it: the CpuState the embedder catches it with has to make
-// sense. run() rethrows before either of the places it advances state.rip, so a block that already
-// committed instructions ahead of the throwing access came back with rip still at the block start
-// while the registers reflected work past it. An embedder that handles the device error and resumes
-// -- which the test above explicitly says the executor supports -- then re-runs those instructions,
-// so a register gets its effect twice and any earlier device store is re-issued. The interpreter
-// running the same two instructions is the oracle for where rip belongs.
+// Catching the exception is half of it: the CpuState it arrives with has to make sense. run()
+// rethrows before either place it advances rip, so a block that committed instructions ahead of the
+// throwing access came back with rip at the block start and registers past it. An embedder that
+// handles the error and resumes then re-runs those instructions. The interpreter is the oracle.
 TEST(KuberaJitExecutor, AThrowingDeviceLeavesRipWhereTheInterpreterLeavesIt) {
   constexpr std::uint64_t kMmio = 0x8000;
   // add rax, rbx ; add qword ptr [rcx], rdx -- rcx is seeded to the device below rather than loaded
